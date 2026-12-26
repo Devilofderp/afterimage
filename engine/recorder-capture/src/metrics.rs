@@ -1,0 +1,220 @@
+use std::process::Command;
+use std::time::Instant;
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessMetricsSnapshot {
+    pub elapsed_secs: f64,
+    pub process_cpu_percent: f64,
+    pub working_set_mb: f64,
+    pub private_commit_mb: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuSample {
+    pub gpu_util_percent: f64,
+    pub encoder_util_percent: f64,
+    pub vram_used_mb: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionMetricsReport {
+    pub elapsed_secs: f64,
+    pub total_ticks: u64,
+    pub encoded_frames: u64,
+    pub repeated_frames: u64,
+    pub avg_frame_work_ms: f64,
+    pub p99_frame_work_ms: f64,
+    pub max_frame_work_ms: f64,
+    pub avg_process_cpu_percent: f64,
+    pub peak_working_set_mb: f64,
+    pub peak_private_commit_mb: f64,
+    pub gpu_before: Option<GpuSample>,
+    pub gpu_during: Option<GpuSample>,
+}
+
+pub struct MetricsTracker {
+    started_at: Instant,
+    start_cpu_100ns: u64,
+    logical_cores: f64,
+    frame_work_ms: Vec<f64>,
+    peak_ws_mb: f64,
+    peak_private_mb: f64,
+    total_ticks: u64,
+    encoded_frames: u64,
+    repeated_frames: u64,
+    gpu_before: Option<GpuSample>,
+    gpu_during: Option<GpuSample>,
+}
+
+impl MetricsTracker {
+    pub fn start() -> Self {
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get() as f64)
+            .unwrap_or(1.0);
+        let start_cpu_100ns = current_process_cpu_100ns();
+        let gpu_before = sample_nvidia_smi();
+        Self {
+            started_at: Instant::now(),
+            start_cpu_100ns,
+            logical_cores,
+            frame_work_ms: Vec::with_capacity(4096),
+            peak_ws_mb: 0.0,
+            peak_private_mb: 0.0,
+            total_ticks: 0,
+            encoded_frames: 0,
+            repeated_frames: 0,
+            gpu_before,
+            gpu_during: None,
+        }
+    }
+
+    pub fn record_tick(&mut self, work_ms: f64, is_repeat: bool) {
+        self.total_ticks += 1;
+        self.encoded_frames += 1;
+        if is_repeat {
+            self.repeated_frames += 1;
+        }
+        self.frame_work_ms.push(work_ms);
+        if self.total_ticks % 60 == 0 {
+            self.sample_memory();
+        }
+    }
+
+    pub fn sample_gpu_during(&mut self) {
+        self.gpu_during = sample_nvidia_smi();
+    }
+
+    pub fn sample_memory(&mut self) {
+        let (ws, priv_mb) = current_process_memory_mb();
+        if ws > self.peak_ws_mb {
+            self.peak_ws_mb = ws;
+        }
+        if priv_mb > self.peak_private_mb {
+            self.peak_private_mb = priv_mb;
+        }
+    }
+
+    pub fn snapshot(&mut self) -> ProcessMetricsSnapshot {
+        self.sample_memory();
+        let elapsed_secs = self.started_at.elapsed().as_secs_f64().max(0.001);
+        let cpu_delta_secs =
+            (current_process_cpu_100ns().saturating_sub(self.start_cpu_100ns)) as f64 / 10_000_000.0;
+        let process_cpu_percent = (cpu_delta_secs / (elapsed_secs * self.logical_cores)) * 100.0;
+        let (ws, priv_mb) = current_process_memory_mb();
+        ProcessMetricsSnapshot {
+            elapsed_secs,
+            process_cpu_percent,
+            working_set_mb: ws,
+            private_commit_mb: priv_mb,
+        }
+    }
+
+    pub fn finish(mut self) -> SessionMetricsReport {
+        let snap = self.snapshot();
+        if self.gpu_during.is_none() {
+            self.gpu_during = sample_nvidia_smi();
+        }
+        let mut sorted = self.frame_work_ms;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let avg = if sorted.is_empty() {
+            0.0
+        } else {
+            sorted.iter().sum::<f64>() / sorted.len() as f64
+        };
+        let p99 = if sorted.is_empty() {
+            0.0
+        } else {
+            let idx = ((sorted.len() as f64 * 0.99) as usize).min(sorted.len() - 1);
+            sorted[idx]
+        };
+        let max = sorted.last().copied().unwrap_or(0.0);
+
+        SessionMetricsReport {
+            elapsed_secs: snap.elapsed_secs,
+            total_ticks: self.total_ticks,
+            encoded_frames: self.encoded_frames,
+            repeated_frames: self.repeated_frames,
+            avg_frame_work_ms: avg,
+            p99_frame_work_ms: p99,
+            max_frame_work_ms: max,
+            avg_process_cpu_percent: snap.process_cpu_percent,
+            peak_working_set_mb: self.peak_ws_mb.max(snap.working_set_mb),
+            peak_private_commit_mb: self.peak_private_mb.max(snap.private_commit_mb),
+            gpu_before: self.gpu_before,
+            gpu_during: self.gpu_during,
+        }
+    }
+}
+
+fn current_process_cpu_100ns() -> u64 {
+    unsafe {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .is_ok()
+        {
+            filetime_to_u64(kernel) + filetime_to_u64(user)
+        } else {
+            0
+        }
+    }
+}
+
+fn current_process_memory_mb() -> (f64, f64) {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            pmc.cb,
+        )
+        .is_ok()
+        {
+            let ws = pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+            let priv_b = pmc.PrivateUsage as f64 / (1024.0 * 1024.0);
+            (ws, priv_b)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+}
+
+pub fn sample_nvidia_smi() -> Option<GpuSample> {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,utilization.encoder,memory.used",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first_line = text.lines().next()?.trim();
+    let parts: Vec<&str> = first_line.split(',').map(|s| s.trim()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    Some(GpuSample {
+        gpu_util_percent: parts[0].parse().ok()?,
+        encoder_util_percent: parts[1].parse().ok()?,
+        vram_used_mb: parts[2].parse().ok()?,
+    })
+}

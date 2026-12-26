@@ -1,0 +1,547 @@
+mod ffi;
+
+use anyhow::{anyhow, Context, Result};
+use recorder_core::{
+    EncoderBackend, EncoderCapability, RateControl, VideoCodec, VideoQualityConfig,
+};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::Path;
+use std::sync::Once;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows_core::Interface;
+
+static LOG_INIT: Once = Once::new();
+
+fn init_logging_once() {
+    LOG_INIT.call_once(|| unsafe {
+        ffi::ff_bridge_init_logging();
+    });
+}
+
+fn read_err_buf(buf: &[c_char]) -> String {
+    unsafe {
+        CStr::from_ptr(buf.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Shared D3D11VA hardware device wrapper used by FFmpeg encoders so GPU surfaces stay zero-copy.
+pub struct FfmpegHwDevice {
+    raw: *mut ffi::FfHwDevice,
+}
+
+unsafe impl Send for FfmpegHwDevice {}
+unsafe impl Sync for FfmpegHwDevice {}
+
+impl FfmpegHwDevice {
+    pub fn from_d3d11_device(device: &ID3D11Device) -> Result<Self> {
+        init_logging_once();
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_hw_device_create_from_d3d11(
+                device.as_raw(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn lock(&self) -> HwDeviceLockGuard<'_> {
+        unsafe {
+            ffi::ff_hw_device_lock(self.raw);
+        }
+        HwDeviceLockGuard { dev: self }
+    }
+
+    pub fn probe_encoders(&self) -> Vec<EncoderCapability> {
+        let codecs = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+        let mut out = Vec::new();
+        for backend in EncoderBackend::PROBE_ORDER {
+            for codec in codecs {
+                let Some(ffmpeg_name) = codec.ffmpeg_encoder_name(backend) else {
+                    continue;
+                };
+                let Ok(c_name) = CString::new(ffmpeg_name) else {
+                    continue;
+                };
+                let mut zero_copy = 0i32;
+                let mut err_buf = [0 as c_char; 512];
+                let ok = unsafe {
+                    ffi::ff_probe_encoder(
+                        self.raw,
+                        c_name.as_ptr(),
+                        1280,
+                        720,
+                        60,
+                        &mut zero_copy,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                out.push(EncoderCapability {
+                    backend,
+                    codec,
+                    ffmpeg_name: ffmpeg_name.to_string(),
+                    available: ok != 0,
+                    zero_copy_d3d11: zero_copy != 0,
+                    detail: if ok != 0 {
+                        "Ready (zero-copy D3D11VA)".to_string()
+                    } else {
+                        read_err_buf(&err_buf)
+                    },
+                });
+            }
+        }
+        out
+    }
+
+    pub fn select_encoder_name(
+        &self,
+        backend: EncoderBackend,
+        codec: VideoCodec,
+    ) -> Result<(EncoderBackend, &'static str)> {
+        if backend != EncoderBackend::Auto {
+            let name = codec
+                .ffmpeg_encoder_name(backend)
+                .ok_or_else(|| anyhow!("No encoder mapping for {:?} + {:?}", backend, codec))?;
+            return Ok((backend, name));
+        }
+
+        let mut errors = Vec::new();
+        for candidate in EncoderBackend::PROBE_ORDER {
+            let Some(name) = codec.ffmpeg_encoder_name(candidate) else {
+                continue;
+            };
+            let c_name = CString::new(name)?;
+            let mut zero_copy = 0i32;
+            let mut err_buf = [0 as c_char; 512];
+            let ok = unsafe {
+                ffi::ff_probe_encoder(
+                    self.raw,
+                    c_name.as_ptr(),
+                    1280,
+                    720,
+                    60,
+                    &mut zero_copy,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if ok != 0 {
+                return Ok((candidate, name));
+            }
+            errors.push(format!("{}: {}", name, read_err_buf(&err_buf)));
+        }
+        Err(anyhow!(
+            "No hardware encoder available for {} ({})",
+            codec,
+            errors.join("; ")
+        ))
+    }
+}
+
+impl Drop for FfmpegHwDevice {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::ff_hw_device_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+pub struct HwDeviceLockGuard<'a> {
+    dev: &'a FfmpegHwDevice,
+}
+
+impl Drop for HwDeviceLockGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::ff_hw_device_unlock(self.dev.raw);
+        }
+    }
+}
+
+/// Pooled D3D11 NV12 surface acquired from FFmpeg's hardware frames context.
+pub struct AcquiredGpuFrame {
+    raw: *mut ffi::FfHwFrame,
+    texture: ID3D11Texture2D,
+    array_index: u32,
+}
+
+impl AcquiredGpuFrame {
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
+    pub fn array_index(&self) -> u32 {
+        self.array_index
+    }
+
+    fn into_raw(mut self) -> *mut ffi::FfHwFrame {
+        let ptr = self.raw;
+        self.raw = std::ptr::null_mut();
+        ptr
+    }
+}
+
+impl Drop for AcquiredGpuFrame {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::ff_hw_frame_discard(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Owned encoded video packet returned by a `VideoEncoder`.
+pub struct EncodedPacket {
+    raw: *mut ffi::FfPacket,
+    pub pts: i64,
+    pub dts: i64,
+    pub duration: i64,
+    pub is_keyframe: bool,
+    pub size_bytes: usize,
+}
+
+unsafe impl Send for EncodedPacket {}
+
+impl Drop for EncodedPacket {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::ff_packet_free(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Clean vendor-agnostic video encoder abstraction so NVIDIA, AMD, Intel, or future GPUs slot in cleanly.
+pub trait VideoEncoder {
+    fn backend(&self) -> EncoderBackend;
+    fn codec(&self) -> VideoCodec;
+    fn encoder_name(&self) -> &str;
+    fn acquire_gpu_frame(&mut self) -> Result<AcquiredGpuFrame>;
+    fn encode_frame(
+        &mut self,
+        frame: AcquiredGpuFrame,
+        pts: i64,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedPacket>>;
+    fn flush(&mut self) -> Result<Vec<EncodedPacket>>;
+}
+
+pub struct FfmpegHwEncoder {
+    raw: *mut ffi::FfEncoder,
+    backend: EncoderBackend,
+    codec: VideoCodec,
+    encoder_name: String,
+}
+
+unsafe impl Send for FfmpegHwEncoder {}
+
+impl FfmpegHwEncoder {
+    pub fn open(hw_device: &FfmpegHwDevice, video: &VideoQualityConfig) -> Result<Self> {
+        video.validate()?;
+        let resolved = video.effective_codec();
+        if let Some(reason) = &resolved.override_reason {
+            tracing::warn!("{}", reason);
+        }
+        let (backend, encoder_name) =
+            hw_device.select_encoder_name(video.encoder_backend, resolved.codec)?;
+
+        let c_name = CString::new(encoder_name)?;
+        let c_preset = CString::new(video.preset.nvenc_preset_name())?;
+
+        let (rc_mode, qp_or_cq, target_bitrate_kbps, max_bitrate_kbps) = match video.rate_control {
+            RateControl::Cqp { qp } => (ffi::FfRateControlMode::Cqp, qp, 0, 0),
+            RateControl::CqVbr {
+                cq,
+                max_bitrate_kbps,
+            } => (
+                ffi::FfRateControlMode::CqVbr,
+                cq,
+                0,
+                max_bitrate_kbps.unwrap_or(0),
+            ),
+            RateControl::Vbr {
+                target_kbps,
+                max_kbps,
+            } => (ffi::FfRateControlMode::Vbr, 0, target_kbps, max_kbps),
+            RateControl::Cbr { bitrate_kbps } => {
+                (ffi::FfRateControlMode::Cbr, 0, bitrate_kbps, bitrate_kbps)
+            }
+        };
+
+        let gop_size = (video.fps.saturating_mul(video.keyframe_interval_secs.max(1))).max(1);
+        let cfg = ffi::FfEncoderConfig {
+            encoder_name: c_name.as_ptr(),
+            preset_name: c_preset.as_ptr(),
+            width: video.width,
+            height: video.height,
+            fps: video.fps,
+            gop_size,
+            rc_mode,
+            qp_or_cq,
+            target_bitrate_kbps,
+            max_bitrate_kbps,
+        };
+
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_encoder_open(hw_device.raw, &cfg, err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if raw.is_null() {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+
+        Ok(Self {
+            raw,
+            backend,
+            codec: resolved.codec,
+            encoder_name: encoder_name.to_string(),
+        })
+    }
+
+    pub fn open_mkv_muxer(&self, output_path: &Path) -> Result<MkvMuxer> {
+        MkvMuxer::open_with_format(output_path, "matroska", self)
+    }
+
+    pub fn open_mp4_muxer(&self, output_path: &Path) -> Result<MkvMuxer> {
+        MkvMuxer::open_with_format(output_path, "mp4", self)
+    }
+}
+
+unsafe extern "C" fn collect_packet_cb(
+    owned_pkt: *mut ffi::FfPacket,
+    meta: *const ffi::FfPacketMeta,
+    user_data: *mut c_void,
+) {
+    if owned_pkt.is_null() || meta.is_null() || user_data.is_null() {
+        return;
+    }
+    let out = &mut *(user_data as *mut Vec<EncodedPacket>);
+    let m = *meta;
+    out.push(EncodedPacket {
+        raw: owned_pkt,
+        pts: m.pts,
+        dts: m.dts,
+        duration: m.duration,
+        is_keyframe: m.is_keyframe != 0,
+        size_bytes: m.size_bytes.max(0) as usize,
+    });
+}
+
+impl VideoEncoder for FfmpegHwEncoder {
+    fn backend(&self) -> EncoderBackend {
+        self.backend
+    }
+
+    fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    fn acquire_gpu_frame(&mut self) -> Result<AcquiredGpuFrame> {
+        let mut tex_ptr: *mut c_void = std::ptr::null_mut();
+        let mut array_idx: u32 = 0;
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_encoder_acquire_frame(
+                self.raw,
+                &mut tex_ptr,
+                &mut array_idx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() || tex_ptr.is_null() {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        // Borrowed COM pointer owned by AVFrame; clone_from_raw AddRefs so Rust's ID3D11Texture2D drops safely.
+        let texture = unsafe {
+            let borrowed = ID3D11Texture2D::from_raw_borrowed(&tex_ptr)
+                .ok_or_else(|| anyhow!("Acquired D3D11 texture pointer was null"))?;
+            borrowed.clone()
+        };
+        Ok(AcquiredGpuFrame {
+            raw,
+            texture,
+            array_index: array_idx,
+        })
+    }
+
+    fn encode_frame(
+        &mut self,
+        frame: AcquiredGpuFrame,
+        pts: i64,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        let mut packets = Vec::new();
+        let mut err_buf = [0 as c_char; 512];
+        let frame_raw = frame.into_raw();
+        let ret = unsafe {
+            ffi::ff_encoder_encode_frame(
+                self.raw,
+                frame_raw,
+                pts,
+                if force_keyframe { 1 } else { 0 },
+                collect_packet_cb,
+                &mut packets as *mut Vec<EncodedPacket> as *mut c_void,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ret < 0 {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        Ok(packets)
+    }
+
+    fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
+        let mut packets = Vec::new();
+        let mut err_buf = [0 as c_char; 512];
+        let ret = unsafe {
+            ffi::ff_encoder_flush(
+                self.raw,
+                collect_packet_cb,
+                &mut packets as *mut Vec<EncodedPacket> as *mut c_void,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ret < 0 {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        Ok(packets)
+    }
+}
+
+impl Drop for FfmpegHwEncoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::ff_encoder_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+pub struct MkvMuxer {
+    raw: *mut ffi::FfMuxer,
+    path: std::path::PathBuf,
+    packets_written: u64,
+    bytes_written: u64,
+}
+
+unsafe impl Send for MkvMuxer {}
+
+impl MkvMuxer {
+    fn open_with_format(
+        output_path: &Path,
+        format_name: &str,
+        enc: &FfmpegHwEncoder,
+    ) -> Result<Self> {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create output directory {}", parent.display())
+                })?;
+            }
+        }
+        let path_str = output_path
+            .to_str()
+            .ok_or_else(|| anyhow!("Output path is not valid UTF-8: {}", output_path.display()))?;
+        let c_path = CString::new(path_str)?;
+        let c_fmt = CString::new(format_name)?;
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_muxer_open(
+                c_path.as_ptr(),
+                c_fmt.as_ptr(),
+                enc.raw,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(anyhow!(
+                "Failed to open muxer for {}: {}",
+                output_path.display(),
+                read_err_buf(&err_buf)
+            ));
+        }
+        Ok(Self {
+            raw,
+            path: output_path.to_path_buf(),
+            packets_written: 0,
+            bytes_written: 0,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn packets_written(&self) -> u64 {
+        self.packets_written
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    pub fn write_packet(&mut self, pkt: &EncodedPacket, pts_offset: i64) -> Result<()> {
+        let mut err_buf = [0 as c_char; 512];
+        let ret = unsafe {
+            ffi::ff_muxer_write_video_packet(
+                self.raw,
+                pkt.raw,
+                pts_offset,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ret < 0 {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        self.packets_written += 1;
+        self.bytes_written += pkt.size_bytes as u64;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        let mut err_buf = [0 as c_char; 512];
+        let ret = unsafe { ffi::ff_muxer_close(self.raw, err_buf.as_mut_ptr(), err_buf.len()) };
+        self.raw = std::ptr::null_mut();
+        if ret < 0 {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MkvMuxer {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            let mut err_buf = [0 as c_char; 512];
+            unsafe {
+                let _ = ffi::ff_muxer_close(self.raw, err_buf.as_mut_ptr(), err_buf.len());
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}

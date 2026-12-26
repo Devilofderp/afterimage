@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.pdb
+*.mkv
+*.mp4
+*.png
+*.bmp
+*.log
+ffmpeg.local.path
+config.toml
+test-output/
+test-output-release/
+.vs/
+*.user

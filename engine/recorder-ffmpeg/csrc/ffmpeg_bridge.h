@@ -1,0 +1,152 @@
+#ifndef RECORDER_FFMPEG_BRIDGE_H
+#define RECORDER_FFMPEG_BRIDGE_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct FfHwDevice FfHwDevice;
+typedef struct FfEncoder FfEncoder;
+typedef struct FfHwFrame FfHwFrame;
+typedef struct FfPacket FfPacket;
+typedef struct FfMuxer FfMuxer;
+
+typedef enum FfRateControlMode {
+    FF_RC_CQP = 0,
+    FF_RC_CQ_VBR = 1,
+    FF_RC_VBR = 2,
+    FF_RC_CBR = 3
+} FfRateControlMode;
+
+typedef struct FfEncoderConfig {
+    const char *encoder_name;     /* e.g. "h264_nvenc", "hevc_nvenc", "av1_nvenc", "h264_amf" */
+    const char *preset_name;      /* e.g. "p4" */
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps;
+    uint32_t gop_size;
+    FfRateControlMode rc_mode;
+    uint32_t qp_or_cq;            /* CQP QP or CQ-VBR CQ */
+    uint32_t target_bitrate_kbps; /* VBR/CBR target */
+    uint32_t max_bitrate_kbps;    /* VBR/CQ-VBR peak (0 = unlimited) */
+} FfEncoderConfig;
+
+typedef struct FfPacketMeta {
+    int64_t pts;
+    int64_t dts;
+    int64_t duration;
+    int32_t is_keyframe;
+    int32_t size_bytes;
+} FfPacketMeta;
+
+typedef void (*FfPacketCallback)(
+    FfPacket *owned_pkt,
+    const FfPacketMeta *meta,
+    void *user_data
+);
+
+/* Initializes FFmpeg logging level (quiet/warning). */
+void ff_bridge_init_logging(void);
+
+/* Wraps an existing ID3D11Device* (AddRef'd internally) into an FFmpeg AV_HWDEVICE_TYPE_D3D11VA context. */
+FfHwDevice *ff_hw_device_create_from_d3d11(
+    void *d3d11_device,
+    char *err_buf,
+    size_t err_buf_len
+);
+void ff_hw_device_destroy(FfHwDevice *dev);
+
+/* Locks/unlocks the same recursive mutex FFmpeg uses around ID3D11DeviceContext operations. */
+void ff_hw_device_lock(FfHwDevice *dev);
+void ff_hw_device_unlock(FfHwDevice *dev);
+
+/* Probes whether a named hardware encoder opens cleanly with D3D11VA zero-copy NV12 frames. */
+int32_t ff_probe_encoder(
+    FfHwDevice *dev,
+    const char *encoder_name,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    int32_t *out_zero_copy_d3d11,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Opens a zero-copy D3D11VA hardware encoder. */
+FfEncoder *ff_encoder_open(
+    FfHwDevice *dev,
+    const FfEncoderConfig *cfg,
+    char *err_buf,
+    size_t err_buf_len
+);
+void ff_encoder_destroy(FfEncoder *enc);
+
+/* Acquires a pooled D3D11 NV12 frame texture for zero-copy VideoProcessorBlt output. */
+FfHwFrame *ff_encoder_acquire_frame(
+    FfEncoder *enc,
+    void **out_d3d11_texture2d,
+    uint32_t *out_array_index,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Releases an acquired frame without encoding (e.g., on error before submit). */
+void ff_hw_frame_discard(FfHwFrame *frame);
+
+/* Submits the acquired frame (consumes it) to the encoder and emits ready packets via callback. */
+int32_t ff_encoder_encode_frame(
+    FfEncoder *enc,
+    FfHwFrame *frame,
+    int64_t pts,
+    int32_t force_keyframe,
+    FfPacketCallback callback,
+    void *user_data,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Flushes delayed encoder packets at end of session. */
+int32_t ff_encoder_flush(
+    FfEncoder *enc,
+    FfPacketCallback callback,
+    void *user_data,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Frees an owned packet received from FfPacketCallback. */
+void ff_packet_free(FfPacket *pkt);
+
+/* Opens a Matroska (.mkv) or MP4 (.mp4) muxer copying stream parameters from the live encoder. */
+FfMuxer *ff_muxer_open(
+    const char *output_path_utf8,
+    const char *format_name, /* "matroska" or "mp4" */
+    const FfEncoder *enc,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Writes a video packet to the muxer, rebasing timestamps by subtracting pts_offset. */
+int32_t ff_muxer_write_video_packet(
+    FfMuxer *muxer,
+    const FfPacket *pkt,
+    int64_t pts_offset,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Finalizes trailer, closes file handle, and frees the muxer. */
+int32_t ff_muxer_close(
+    FfMuxer *muxer,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RECORDER_FFMPEG_BRIDGE_H */

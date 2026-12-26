@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "engine/recorder-core",
+    "engine/recorder-ffmpeg",
+    "engine/recorder-capture",
+    "engine/recorder-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1.0"
+cc = "1.2"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+windows = "0.62.2"
+windows-core = "0.62.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = false

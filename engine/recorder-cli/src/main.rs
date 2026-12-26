@@ -1,0 +1,739 @@
+mod test_harness;
+
+use anyhow::{anyhow, Result};
+use recorder_capture::{
+    ensure_winrt_initialized, CapturePipeline, CaptureSourceSpec, GpuContext, PipelineSummary,
+    WgcCaptureOptions, WgcCaptureSession,
+};
+use recorder_core::display::virtual_desktop_bounds;
+use recorder_core::{
+    default_config_path, default_recordings_dir, enumerate_monitors, enumerate_windows,
+    find_window_by_title_substring, format_session_filename, get_window_extended_bounds,
+    EncoderBackend, OverlayIncludeStrategy, RateControl, RecorderConfig, VideoCodec,
+    VideoQualityConfig,
+};
+use recorder_ffmpeg::FfmpegHwDevice;
+use std::path::PathBuf;
+use std::time::Duration;
+use test_harness::{CapturedRegion, Rgb, TestWindowHandle, TestWindowPattern};
+use tracing_subscriber::EnvFilter;
+use windows::Win32::Foundation::HWND;
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+fn print_usage() {
+    println!(
+        "recorder-cli (Phase 1 Capture Proof)\n\
+         \n\
+         Subcommands:\n\
+           probe                        Inspect GPU, monitors, portable paths, and hardware encoders\n\
+           list-monitors                List connected monitors and virtual desktop bounds\n\
+           list-windows                 List visible top-level windows\n\
+           record [options]             Record desktop, all-monitors, or a window to MKV\n\
+             --source desktop|all-monitors|window   (default: desktop)\n\
+             --monitor <device-name>    Specific monitor for desktop capture (default: primary)\n\
+             --window <substring>       Window title substring (for --source window)\n\
+             --duration <secs>          Recording length in seconds (default: 5)\n\
+             --output <path.mkv>        Output MKV path\n\
+             --width <px> --height <px> Output size (default: 1920x1080)\n\
+             --fps <n>                  Capture FPS (default: 60)\n\
+             --codec h264|hevc|av1      Requested codec (default: h264; >4096 enforces hevc)\n\
+             --cqp <0..51>              Constant QP value (default: 23)\n\
+             --overlays exclude|secondary|cropped|auto (default: exclude)\n\
+             --border on|off            Windows yellow capture border (default: off)\n\
+           verify-border [--output-dir <dir>]\n\
+           verify-overlays [--output-dir <dir>]\n\
+           verify-switch [--output-dir <dir>] [--segment-secs <n>]\n\
+           verify-all-monitors [--output-dir <dir>] [--duration <secs>]"
+    );
+}
+
+fn find_arg(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
+}
+
+fn parse_codec(s: &str) -> Result<VideoCodec> {
+    match s.to_ascii_lowercase().as_str() {
+        "h264" | "avc" => Ok(VideoCodec::H264),
+        "hevc" | "h265" => Ok(VideoCodec::Hevc),
+        "av1" => Ok(VideoCodec::Av1),
+        other => Err(anyhow!("Unsupported codec '{}'", other)),
+    }
+}
+
+fn print_summary(summary: &PipelineSummary) {
+    println!("\n=== PIPELINE SUMMARY ===");
+    println!("GPU Adapter:       {}", summary.adapter_name);
+    println!("Hardware Encoder:  {}", summary.encoder_name);
+    println!(
+        "Output Format:     {}x{} @ {} FPS",
+        summary.width, summary.height, summary.fps
+    );
+    println!("Elapsed:           {:.2} s", summary.metrics.elapsed_secs);
+    println!(
+        "Frames Encoded:    {} (repeated static frames: {})",
+        summary.metrics.encoded_frames, summary.metrics.repeated_frames
+    );
+    println!(
+        "Frame Work Time:   avg={:.3} ms  p99={:.3} ms  max={:.3} ms  (budget={:.2} ms)",
+        summary.metrics.avg_frame_work_ms,
+        summary.metrics.p99_frame_work_ms,
+        summary.metrics.max_frame_work_ms,
+        1000.0 / summary.fps as f64
+    );
+    println!(
+        "Process Overhead:  CPU={:.2}%  PeakWS={:.1} MB  PeakPrivate={:.1} MB",
+        summary.metrics.avg_process_cpu_percent,
+        summary.metrics.peak_working_set_mb,
+        summary.metrics.peak_private_commit_mb
+    );
+    if let Some(b) = &summary.metrics.gpu_before {
+        println!(
+            "GPU Before:        util={:.0}%  nvenc={:.0}%  vram={:.0} MiB",
+            b.gpu_util_percent, b.encoder_util_percent, b.vram_used_mb
+        );
+    }
+    if let Some(d) = &summary.metrics.gpu_during {
+        println!(
+            "GPU During:        util={:.0}%  nvenc={:.0}%  vram={:.0} MiB",
+            d.gpu_util_percent, d.encoder_util_percent, d.vram_used_mb
+        );
+    }
+    println!("Segments ({}):", summary.segments.len());
+    for (idx, seg) in summary.segments.iter().enumerate() {
+        println!(
+            "  [{}] {} | source='{}' | packets={} | bytes={} | start_pts={} | starts_on_keyframe={}",
+            idx + 1,
+            seg.path.display(),
+            seg.source_label,
+            seg.packets_written,
+            seg.bytes_written,
+            seg.start_pts,
+            seg.first_packet_is_keyframe
+        );
+    }
+}
+
+fn cmd_probe() -> Result<()> {
+    ensure_winrt_initialized();
+    let gpu = GpuContext::new()?;
+    let hw = FfmpegHwDevice::from_d3d11_device(&gpu.device)?;
+    let monitors = enumerate_monitors()?;
+    let vbounds = virtual_desktop_bounds(&monitors);
+    let cfg = RecorderConfig::load_default().unwrap_or_default();
+
+    println!("=== HARDWARE & PORTABLE PATHS ===");
+    println!(
+        "GPU Adapter:        {} ({} MiB dedicated VRAM)",
+        gpu.adapter_name, gpu.dedicated_vram_mb
+    );
+    println!("Default Config:     {}", default_config_path().display());
+    println!(
+        "Portable Save Dir:  {}",
+        default_recordings_dir().display()
+    );
+    println!(
+        "Resolved Save Dir:  {}",
+        cfg.storage.resolved_output_dir().display()
+    );
+    println!(
+        "Virtual Desktop:    {}x{} (origin {},{})",
+        vbounds.width(),
+        vbounds.height(),
+        vbounds.left,
+        vbounds.top
+    );
+    println!("\n=== MONITORS ({}) ===", monitors.len());
+    for m in &monitors {
+        println!(
+            "  {}  primary={}  {}x{} at ({},{})",
+            m.device_name,
+            m.is_primary,
+            m.width(),
+            m.height(),
+            m.bounds.left,
+            m.bounds.top
+        );
+    }
+
+    println!("\n=== HARDWARE ENCODER CAPABILITIES ===");
+    for cap in hw.probe_encoders() {
+        println!(
+            "  {:<12} ({:<24} / {:<11}) available={:<5} zero_copy_d3d11={:<5} {}",
+            cap.ffmpeg_name,
+            cap.backend.display_name(),
+            cap.codec.display_name(),
+            cap.available,
+            cap.zero_copy_d3d11,
+            cap.detail
+        );
+    }
+    Ok(())
+}
+
+fn cmd_list_monitors() -> Result<()> {
+    let monitors = enumerate_monitors()?;
+    let vbounds = virtual_desktop_bounds(&monitors);
+    for m in &monitors {
+        println!(
+            "{} | primary={} | {}x{} | rect=({},{})..({},{})",
+            m.device_name,
+            m.is_primary,
+            m.width(),
+            m.height(),
+            m.bounds.left,
+            m.bounds.top,
+            m.bounds.right,
+            m.bounds.bottom
+        );
+    }
+    println!(
+        "Virtual desktop: {}x{} ({},{})..({},{})",
+        vbounds.width(),
+        vbounds.height(),
+        vbounds.left,
+        vbounds.top,
+        vbounds.right,
+        vbounds.bottom
+    );
+    Ok(())
+}
+
+fn cmd_list_windows() -> Result<()> {
+    let list = enumerate_windows()?;
+    for w in list {
+        println!(
+            "HWND=0x{:X} | pid={:<6} | exe={:<28} | {}x{} | min={} | {}",
+            w.hwnd_raw,
+            w.pid,
+            w.exe_name,
+            w.bounds.width(),
+            w.bounds.height(),
+            w.is_minimized,
+            w.title
+        );
+    }
+    Ok(())
+}
+
+fn cmd_record(args: &[String]) -> Result<()> {
+    ensure_winrt_initialized();
+    let source_arg = find_arg(args, "--source").unwrap_or_else(|| "desktop".to_string());
+    let duration_secs: f64 = find_arg(args, "--duration")
+        .as_deref()
+        .unwrap_or("5")
+        .parse()?;
+    let fps: u32 = find_arg(args, "--fps").as_deref().unwrap_or("60").parse()?;
+    let cqp: u32 = find_arg(args, "--cqp").as_deref().unwrap_or("23").parse()?;
+    let codec = match find_arg(args, "--codec") {
+        Some(c) => parse_codec(&c)?,
+        None => VideoCodec::H264,
+    };
+    let hide_border = match find_arg(args, "--border").as_deref() {
+        Some("on") | Some("true") => false,
+        _ => true,
+    };
+
+    let monitors = enumerate_monitors()?;
+    let vbounds = virtual_desktop_bounds(&monitors);
+
+    let (spec, default_w, default_h) = match source_arg.as_str() {
+        "desktop" => {
+            let mon = if let Some(dev_name) = find_arg(args, "--monitor") {
+                monitors
+                    .iter()
+                    .find(|m| m.device_name.eq_ignore_ascii_case(&dev_name))
+                    .cloned()
+                    .ok_or_else(|| anyhow!("Monitor '{}' not found", dev_name))?
+            } else {
+                monitors
+                    .iter()
+                    .find(|m| m.is_primary)
+                    .or_else(|| monitors.first())
+                    .cloned()
+                    .ok_or_else(|| anyhow!("No monitors detected"))?
+            };
+            (
+                CaptureSourceSpec::Monitor {
+                    monitor: mon,
+                    label: "Desktop".to_string(),
+                },
+                1920u32,
+                1080u32,
+            )
+        }
+        "all-monitors" => {
+            let w = (vbounds.width().max(2) as u32) & !1;
+            let h = (vbounds.height().max(2) as u32) & !1;
+            (
+                CaptureSourceSpec::AllMonitors {
+                    monitors,
+                    label: "AllMonitors".to_string(),
+                },
+                w,
+                h,
+            )
+        }
+        "window" => {
+            let needle = find_arg(args, "--window")
+                .ok_or_else(|| anyhow!("--window <title-substring> is required for --source window"))?;
+            let win = find_window_by_title_substring(&needle)?
+                .ok_or_else(|| anyhow!("No visible window matching '{}'", needle))?;
+            let (include_overlays, strategy) =
+                match find_arg(args, "--overlays").as_deref().unwrap_or("exclude") {
+                    "exclude" => (false, OverlayIncludeStrategy::Auto),
+                    "secondary" => (true, OverlayIncludeStrategy::SecondaryWindowsOnly),
+                    "cropped" => (true, OverlayIncludeStrategy::CroppedMonitorFallback),
+                    "auto" => (true, OverlayIncludeStrategy::Auto),
+                    other => return Err(anyhow!("Invalid --overlays value '{}'", other)),
+                };
+            (
+                CaptureSourceSpec::Window {
+                    hwnd_raw: win.hwnd_raw,
+                    label: win.title.clone(),
+                    include_overlays,
+                    strategy,
+                },
+                1920u32,
+                1080u32,
+            )
+        }
+        other => return Err(anyhow!("Unsupported --source '{}'", other)),
+    };
+
+    let width: u32 = find_arg(args, "--width")
+        .as_deref()
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or(default_w);
+    let height: u32 = find_arg(args, "--height")
+        .as_deref()
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or(default_h);
+
+    let video_cfg = VideoQualityConfig {
+        width,
+        height,
+        fps,
+        codec,
+        encoder_backend: EncoderBackend::Auto,
+        rate_control: RateControl::Cqp { qp: cqp },
+        ..Default::default()
+    };
+
+    let resolved = video_cfg.effective_codec();
+    if let Some(reason) = &resolved.override_reason {
+        println!("[INFO] {}", reason);
+    }
+
+    let output_path = match find_arg(args, "--output") {
+        Some(p) => PathBuf::from(p),
+        None => default_recordings_dir().join(format_session_filename(spec.label(), None)),
+    };
+
+    println!(
+        "Starting capture of '{}' -> {} ({}x{} @ {} FPS, {}, CQP {})",
+        spec.label(),
+        output_path.display(),
+        video_cfg.width,
+        video_cfg.height,
+        video_cfg.fps,
+        resolved.codec,
+        cqp
+    );
+
+    let mut pipeline = CapturePipeline::start(
+        video_cfg,
+        &spec,
+        &output_path,
+        hide_border,
+        Duration::from_secs(3),
+    )?;
+    if let Some(diag) = pipeline.active_diagnostics() {
+        println!("WGC Diagnostics: {:?}", diag);
+    }
+    pipeline.record_for(Duration::from_secs_f64(duration_secs))?;
+    let summary = pipeline.finish()?;
+    print_summary(&summary);
+    Ok(())
+}
+
+fn cmd_verify_border(args: &[String]) -> Result<()> {
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/border".to_string()),
+    );
+    std::fs::create_dir_all(&out_dir)?;
+
+    let gpu = GpuContext::new()?;
+    let test_win = TestWindowHandle::spawn_main(
+        "Recorder Border Test Window",
+        420,
+        220,
+        960,
+        540,
+        TestWindowPattern::Solid(Rgb { r: 25, g: 110, b: 220 }),
+    )?;
+    let hwnd = HWND(test_win.hwnd_raw() as *mut _);
+    let bounds = get_window_extended_bounds(hwnd)?;
+    let pad = 20i32;
+    let cap_x = (bounds.left - pad).max(0);
+    let cap_y = (bounds.top - pad).max(0);
+    let cap_w = bounds.width() + pad * 2;
+    let cap_h = bounds.height() + pad * 2;
+
+    println!("=== BORDER VERIFICATION (UNPACKAGED DESKTOP .EXE) ===");
+    println!(
+        "Test window bounds: ({},{})..({},{}) [{}x{}]",
+        bounds.left,
+        bounds.top,
+        bounds.right,
+        bounds.bottom,
+        bounds.width(),
+        bounds.height()
+    );
+
+    // Baseline BEFORE WGC starts
+    let baseline_img = CapturedRegion::capture_screen_rect(cap_x, cap_y, cap_w, cap_h)?;
+    let (base_y, base_tot) = baseline_img.count_yellow_border_pixels(pad as u32, 6);
+    baseline_img.save_bmp(&out_dir.join("00_baseline_no_capture.bmp"))?;
+    println!(
+        "[Baseline (no WGC)]             yellow_border_px={}/{}",
+        base_y, base_tot
+    );
+
+    // Pass A: IsBorderRequired = true
+    {
+        let sess_on = WgcCaptureSession::for_window(
+            &gpu,
+            hwnd,
+            WgcCaptureOptions {
+                capture_cursor: false,
+                hide_capture_border: false,
+                include_secondary_windows: false,
+            },
+        )?;
+        let start = std::time::Instant::now();
+        while !sess_on.has_frame() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        let img = CapturedRegion::capture_screen_rect(cap_x, cap_y, cap_w, cap_h)?;
+        let (y_on, tot_on) = img.count_yellow_border_pixels(pad as u32, 6);
+        img.save_bmp(&out_dir.join("01_border_required_true.bmp"))?;
+        let d = sess_on.diagnostics();
+        println!(
+            "[IsBorderRequired=true]         set_ok={} readback={:?} err={:?} frames={} yellow_border_px={}/{}",
+            d.is_border_required_set_ok,
+            d.is_border_required_readback,
+            d.is_border_required_error,
+            sess_on.frame_count(),
+            y_on,
+            tot_on
+        );
+    }
+
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Pass B: IsBorderRequired = false
+    {
+        let sess_off = WgcCaptureSession::for_window(
+            &gpu,
+            hwnd,
+            WgcCaptureOptions {
+                capture_cursor: false,
+                hide_capture_border: true,
+                include_secondary_windows: false,
+            },
+        )?;
+        let start = std::time::Instant::now();
+        while !sess_off.has_frame() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        let img = CapturedRegion::capture_screen_rect(cap_x, cap_y, cap_w, cap_h)?;
+        let (y_off, tot_off) = img.count_yellow_border_pixels(pad as u32, 6);
+        img.save_bmp(&out_dir.join("02_border_required_false.bmp"))?;
+        let d = sess_off.diagnostics();
+        println!(
+            "[IsBorderRequired=false]        set_ok={} readback={:?} err={:?} frames={} yellow_border_px={}/{}",
+            d.is_border_required_set_ok,
+            d.is_border_required_readback,
+            d.is_border_required_error,
+            sess_off.frame_count(),
+            y_off,
+            tot_off
+        );
+    }
+
+    println!("Saved border inspection BMPs to {}", out_dir.display());
+    Ok(())
+}
+
+fn cmd_verify_overlays(args: &[String]) -> Result<()> {
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/overlays".to_string()),
+    );
+    std::fs::create_dir_all(&out_dir)?;
+
+    // Base target window: vivid cyan (RGB 0, 210, 230) at (360, 200), size 960x540,
+    // with Overlay 1 (LEFT quadrant): same-thread owned popup tool window, vivid MAGENTA (255, 0, 255).
+    let base = TestWindowHandle::spawn_main_with_owned_popup(
+        "Recorder Overlay Base Window",
+        360,
+        200,
+        960,
+        540,
+        Rgb { r: 0, g: 210, b: 230 },
+        87,
+        140,
+        280,
+        240,
+        Rgb { r: 255, g: 0, b: 255 },
+    )?;
+    let base_bounds = get_window_extended_bounds(HWND(base.hwnd_raw() as *mut _))?;
+
+    // Overlay 2 (RIGHT quadrant): unowned top-most layered click-through window (Discord/Game Bar style),
+    // vivid YELLOW (255, 220, 0)
+    let _unowned_overlay = TestWindowHandle::spawn_unowned_topmost_overlay(
+        "Recorder Unowned Topmost Overlay",
+        base_bounds.left + 560,
+        base_bounds.top + 140,
+        280,
+        240,
+        Rgb { r: 255, g: 220, b: 0 },
+    )?;
+
+    println!("=== OVERLAY INCLUDE / EXCLUDE VERIFICATION ===");
+    println!(
+        "Base window (CYAN 0,210,230): ({},{})..({},{})",
+        base_bounds.left, base_bounds.top, base_bounds.right, base_bounds.bottom
+    );
+    println!("Overlay 1 (MAGENTA 255,0,255): owned popup tool window (left quadrant)");
+    println!("Overlay 2 (YELLOW 255,220,0):  unowned topmost layered window (right quadrant)");
+
+    let modes = [
+        (
+            "01_overlay_exclude.mkv",
+            false,
+            OverlayIncludeStrategy::Auto,
+            "Exclude (window capture, IncludeSecondaryWindows=false)",
+        ),
+        (
+            "02_overlay_secondary_windows.mkv",
+            true,
+            OverlayIncludeStrategy::SecondaryWindowsOnly,
+            "Include via Win11 24H2 IncludeSecondaryWindows=true",
+        ),
+        (
+            "03_overlay_cropped_monitor.mkv",
+            true,
+            OverlayIncludeStrategy::CroppedMonitorFallback,
+            "Include via Cropped-Monitor Fallback",
+        ),
+    ];
+
+    for (filename, include_overlays, strategy, desc) in modes {
+        let out_path = out_dir.join(filename);
+        let spec = CaptureSourceSpec::Window {
+            hwnd_raw: base.hwnd_raw(),
+            label: "OverlayTest".to_string(),
+            include_overlays,
+            strategy,
+        };
+        let video_cfg = VideoQualityConfig::default();
+        let mut pipeline =
+            CapturePipeline::start(video_cfg, &spec, &out_path, true, Duration::from_secs(3))?;
+        let diag = pipeline.active_diagnostics();
+        pipeline.record_for(Duration::from_secs(2))?;
+        let summary = pipeline.finish()?;
+        println!(
+            "\n[{}] -> {}",
+            desc,
+            out_path.display()
+        );
+        if let Some(d) = diag {
+            println!(
+                "  WGC: include_secondary_windows(req={}, set_ok={}, readback={:?}, err={:?}), is_border_required(set_ok={}, readback={:?})",
+                d.include_secondary_windows_requested,
+                d.include_secondary_windows_set_ok,
+                d.include_secondary_windows_readback,
+                d.include_secondary_windows_error,
+                d.is_border_required_set_ok,
+                d.is_border_required_readback
+            );
+        }
+        if let Some(seg) = summary.segments.first() {
+            println!(
+                "  Encoded: {} packets, {} bytes, starts_on_keyframe={}",
+                seg.packets_written, seg.bytes_written, seg.first_packet_is_keyframe
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_verify_switch(args: &[String]) -> Result<()> {
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/switch".to_string()),
+    );
+    let seg_secs: u64 = find_arg(args, "--segment-secs")
+        .as_deref()
+        .unwrap_or("4")
+        .parse()?;
+    std::fs::create_dir_all(&out_dir)?;
+
+    let monitors = enumerate_monitors()?;
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .ok_or_else(|| anyhow!("No monitor detected"))?;
+
+    // 4:3 animated window (1024x768) so we also verify aspect-preserving GPU pillarboxing without stretch!
+    let anim_win = TestWindowHandle::spawn_main(
+        "Recorder Animated Switch Window",
+        400,
+        140,
+        1024,
+        768,
+        TestWindowPattern::AnimatedBar,
+    )?;
+
+    let desktop_spec = CaptureSourceSpec::Monitor {
+        monitor: primary,
+        label: "Desktop".to_string(),
+    };
+    let window_spec = CaptureSourceSpec::Window {
+        hwnd_raw: anim_win.hwnd_raw(),
+        label: "AnimatedTestWindow".to_string(),
+        include_overlays: false,
+        strategy: OverlayIncludeStrategy::Auto,
+    };
+
+    let seg1 = out_dir.join("switch_01_desktop.mkv");
+    let seg2 = out_dir.join("switch_02_window.mkv");
+    let seg3 = out_dir.join("switch_03_desktop.mkv");
+
+    println!("=== SEAMLESS SOURCE SWITCH VERIFICATION ===");
+    println!(
+        "Segment duration: {} s each | Output: 1920x1080 @ 60 FPS H.264 CQP 23",
+        seg_secs
+    );
+
+    let video_cfg = VideoQualityConfig::default();
+    let mut pipeline = CapturePipeline::start(
+        video_cfg,
+        &desktop_spec,
+        &seg1,
+        true,
+        Duration::from_secs(3),
+    )?;
+    pipeline.record_for(Duration::from_secs(seg_secs))?;
+
+    let sw1 = pipeline.switch_source(&window_spec, &seg2, Duration::from_secs(3))?;
+    println!(
+        "Switch 1 (Desktop -> Window): wait_first_frame={:.2} ms | split_trigger_pts={} -> {}",
+        sw1.wait_for_first_frame_ms,
+        sw1.split_trigger_pts,
+        sw1.new_file_path.display()
+    );
+    pipeline.record_for(Duration::from_secs(seg_secs))?;
+
+    let sw2 = pipeline.switch_source(&desktop_spec, &seg3, Duration::from_secs(3))?;
+    println!(
+        "Switch 2 (Window -> Desktop): wait_first_frame={:.2} ms | split_trigger_pts={} -> {}",
+        sw2.wait_for_first_frame_ms,
+        sw2.split_trigger_pts,
+        sw2.new_file_path.display()
+    );
+    pipeline.record_for(Duration::from_secs(seg_secs))?;
+
+    let summary = pipeline.finish()?;
+    print_summary(&summary);
+    Ok(())
+}
+
+fn cmd_verify_all_monitors(args: &[String]) -> Result<()> {
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/all-monitors".to_string()),
+    );
+    let dur_secs: u64 = find_arg(args, "--duration")
+        .as_deref()
+        .unwrap_or("3")
+        .parse()?;
+    std::fs::create_dir_all(&out_dir)?;
+
+    let monitors = enumerate_monitors()?;
+    let vbounds = virtual_desktop_bounds(&monitors);
+    let width = (vbounds.width().max(2) as u32) & !1;
+    let height = (vbounds.height().max(2) as u32) & !1;
+
+    // Request H.264 deliberately to verify >4096 px auto-enforces HEVC!
+    let video_cfg = VideoQualityConfig {
+        width,
+        height,
+        fps: 60,
+        codec: VideoCodec::H264,
+        ..Default::default()
+    };
+    let resolved = video_cfg.effective_codec();
+    println!("=== ALL-MONITORS (>4096 PX HEVC ENFORCEMENT) TEST ===");
+    println!(
+        "Virtual Desktop: {}x{} | Requested: {} | Effective: {} ({:?})",
+        width, height, video_cfg.codec, resolved.codec, resolved.override_reason
+    );
+
+    let spec = CaptureSourceSpec::AllMonitors {
+        monitors,
+        label: "AllMonitors".to_string(),
+    };
+    let out_path = out_dir.join("all_monitors_hevc.mkv");
+    let mut pipeline =
+        CapturePipeline::start(video_cfg, &spec, &out_path, true, Duration::from_secs(3))?;
+    pipeline.record_for(Duration::from_secs(dur_secs))?;
+    let summary = pipeline.finish()?;
+    print_summary(&summary);
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    init_tracing();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        return Ok(());
+    }
+    let sub = args[1].as_str();
+    let rest = &args[2..];
+
+    match sub {
+        "probe" => cmd_probe(),
+        "list-monitors" => cmd_list_monitors(),
+        "list-windows" => cmd_list_windows(),
+        "record" => cmd_record(rest),
+        "verify-border" => cmd_verify_border(rest),
+        "verify-overlays" => cmd_verify_overlays(rest),
+        "verify-switch" => cmd_verify_switch(rest),
+        "verify-all-monitors" => cmd_verify_all_monitors(rest),
+        "--help" | "-h" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(anyhow!("Unknown subcommand '{}'. Run with --help.", other)),
+    }
+}
