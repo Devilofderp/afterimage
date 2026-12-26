@@ -1,0 +1,23 @@
+pub mod auto_recorder;
+pub mod db;
+pub mod detection;
+pub mod game_matcher;
+pub mod storage;
+
+pub use auto_recorder::{
+    build_desktop_source_spec, resolve_next_target, AutoRecorder, DesiredTarget,
+    EngineStatusSnapshot, GameTarget,
+};
+pub use db::{
+    GamePlaytimeStat, NewRecordingEntry, PlaySessionRecord, RecorderDb, RecordingEntry,
+    RecordingKind,
+};
+pub use detection::{WinEventWatcher, WindowEvent, WindowEventKind};
+pub use game_matcher::{
+    parse_steam_library_folders_vdf, DetectedGame, DiscoveredLibraries, GameMatcher,
+};
+pub use storage::{
+    enforce_storage_cleanup, enforce_storage_cleanup_with_cap_bytes, ensure_storage_writable,
+    inspect_storage_status, query_drive_space, CleanupReport, StorageStatus,
+    MIN_REQUIRED_FREE_BYTES,
+};

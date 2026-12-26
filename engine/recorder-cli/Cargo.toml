@@ -8,6 +8,7 @@ anyhow.workspace = true
 recorder-audio = { path = "../recorder-audio" }
 recorder-capture = { path = "../recorder-capture" }
 recorder-core = { path = "../recorder-core" }
+recorder-engine = { path = "../recorder-engine" }
 recorder-ffmpeg = { path = "../recorder-ffmpeg" }
 tracing.workspace = true
 tracing-subscriber.workspace = true

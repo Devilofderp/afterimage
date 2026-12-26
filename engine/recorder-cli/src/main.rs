@@ -57,7 +57,8 @@ fn print_usage() {
            verify-overlays [--output-dir <dir>]\n\
            verify-switch [--output-dir <dir>] [--segment-secs <n>]\n\
            verify-all-monitors [--output-dir <dir>] [--duration <secs>]\n\
-           verify-audio [--output-dir <dir>] [--duration <secs>]"
+           verify-audio [--output-dir <dir>] [--duration <secs>]\n\
+           verify-auto [--output-dir <dir>]"
     );
 }
 
@@ -745,6 +746,7 @@ fn main() -> Result<()> {
         "verify-switch" => cmd_verify_switch(rest),
         "verify-all-monitors" => cmd_verify_all_monitors(rest),
         "verify-audio" => cmd_verify_audio(rest),
+        "verify-auto" => cmd_verify_auto(rest),
         "--help" | "-h" | "help" => {
             print_usage();
             Ok(())
@@ -913,5 +915,114 @@ fn cmd_verify_audio(args: &[String]) -> Result<()> {
     live_pipe.record_for(Duration::from_secs(2))?;
     let live_summary = live_pipe.finish()?;
     print_summary(&live_summary);
+    Ok(())
+}
+
+fn cmd_verify_auto(args: &[String]) -> Result<()> {
+    use recorder_engine::{AutoRecorder, GameMatcher, RecorderDb};
+
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/auto".to_string()),
+    );
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir)?;
+
+    let mut cfg = RecorderConfig::default();
+    cfg.recording.desktop_fallback_enabled = true;
+    cfg.storage.output_dir = Some(out_dir.clone());
+    cfg.detection
+        .always_record
+        .push("Recorder Simulated Game Window".to_string());
+
+    let matcher = GameMatcher::new(cfg.detection.clone());
+    println!("=== PHASE 3 AUTOMATIC RECORDING & PLAYTIME VERIFICATION ===");
+    println!(
+        "Discovered Steam common dirs: {:?}",
+        matcher.libraries().steam_common_dirs
+    );
+    println!("Discovered Riot dirs:         {:?}", matcher.libraries().riot_dirs);
+    println!(
+        "Discovered Epic manifests:    {}",
+        matcher.libraries().epic_manifests.len()
+    );
+
+    let db_path = out_dir.join("verify_auto.db");
+    let db = RecorderDb::open(&db_path)?;
+    let mut auto = AutoRecorder::new(cfg, db);
+
+    // 1. Start in Desktop fallback mode for ~2 seconds
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(2) {
+        auto.tick(None)?;
+    }
+    let st_desk = auto.status_snapshot(0.0, 0.0);
+    println!(
+        "After Desktop phase: state={} source={:?}",
+        st_desk.state, st_desk.active_source_label
+    );
+
+    // 2. Spawn simulated game window (triggers SetWinEventHook foreground -> automatic swap to Game MKV + playtime session)
+    {
+        let _game_win = TestWindowHandle::spawn_main(
+            "Recorder Simulated Game Window",
+            380,
+            160,
+            1024,
+            768,
+            TestWindowPattern::AnimatedBar,
+        )?;
+        let t1 = std::time::Instant::now();
+        while t1.elapsed() < Duration::from_secs(3) {
+            auto.tick(None)?;
+        }
+        let st_game = auto.status_snapshot(0.0, 0.0);
+        println!(
+            "During Game phase:   state={} game={:?} source={:?}",
+            st_game.state, st_game.active_game_name, st_game.active_source_label
+        );
+    }
+
+    // 3. Game window closed -> automatically falls back to Desktop MKV and ends playtime session
+    let t2 = std::time::Instant::now();
+    while t2.elapsed() < Duration::from_secs(2) {
+        auto.tick(None)?;
+    }
+    let st_back = auto.status_snapshot(0.0, 0.0);
+    println!(
+        "After Game closed:   state={} source={:?}",
+        st_back.state, st_back.active_source_label
+    );
+
+    auto.stop_all_recording()?;
+
+    let recs = auto.db().list_recordings(None)?;
+    let stats = auto.db().list_game_playtime()?;
+    println!("\nRecorded Sessions in SQLite ({}):", recs.len());
+    for r in &recs {
+        println!(
+            "  id={} kind={:?} game='{}' dur={:.2}s tracks={} size={} path={}",
+            r.id, r.kind, r.game_name, r.duration_secs, r.audio_tracks, r.file_size_bytes, r.file_path
+        );
+    }
+    println!("\nPlaytime Stats in SQLite ({}):", stats.len());
+    for s in &stats {
+        println!(
+            "  game='{}' total={}s focused={}s sessions={}",
+            s.name, s.total_seconds, s.focused_seconds, s.session_count
+        );
+    }
+
+    anyhow::ensure!(
+        recs.len() >= 3,
+        "Expected >= 3 split MKV segments (Desktop -> Game -> Desktop), got {}",
+        recs.len()
+    );
+    anyhow::ensure!(
+        !stats.is_empty() && stats[0].total_seconds >= 2,
+        "Expected playtime >= 2s tracked in SQLite, got {:?}",
+        stats
+    );
+    println!("PHASE 3 LIVE AUTO-RECORDING + PLAYTIME VERIFICATION PASSED!");
     Ok(())
 }
