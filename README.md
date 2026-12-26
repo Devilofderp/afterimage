@@ -1,20 +1,30 @@
 # Personal Game Recorder
 
-A lightweight, anti-cheat-safe automatic game and desktop recorder for Windows 11.
+A lightweight, anti-cheat-safe automatic game and desktop recorder for Windows 11 with 5-track WASAPI audio, in-memory replay buffer clips, playtime tracking, built-in `libmpv` viewer/trimmer, and a Raw Input keyboard overlay.
+
+## Highlights
+
+- **Zero-Copy GPU Capture:** Windows Graphics Capture (WGC) -> D3D11 VideoProcessor scaling -> NVENC/AMF/QSV/MF hardware encoding directly on the GPU. No DLL injection, no game hooks, no game memory reads, and no custom drivers.
+- **5-Track Multi-Track Audio:** Track 1 Full Mix (default for Discord/players), Track 2 Microphone, Track 3 Game (WASAPI process loopback targeting the game executable, never launchers), Track 4 Voice (Discord + configurable apps), Track 5 Desktop/Music (excluding `SteelSeriesSonar.exe` playback to prevent mic echo).
+- **Automatic Game Detection & Playtime:** Event-driven `SetWinEventHook` detection across Steam, Riot, Epic, and custom folders with Always/Never-Record lists, optional desktop fallback (Primary / Active / Specific / All Monitors), alt-tab stay-on-game, local SQLite playtime (total + focused), and automatic oldest-session storage cleanup that never deletes clips.
+- **Hotkey Clips:** Continuous in-memory GOP replay buffer up to 5 minutes under a hard RAM cap that persists across game <-> desktop switches, with global `RegisterHotKey` bindings for 15s, 30s, 1m, 2m, and 5m MP4 clips.
+- **Built-In Viewer & Lightweight Editor:** Embedded `libmpv` playback with live per-track mute & volume mixing, exact frame-accurate trim handles, and Discord-ready H.264/AAC MP4 export (original file is never modified).
+- **Keyboard Overlay:** Windows Raw Input only (never logs or saves keys), independent "Show on screen" (`WDA_EXCLUDEFROMCAPTURE` so it never doubles) and "Burn into recording" GPU pipeline toggles, hidden during desktop mode by default, with 3 visual presets (Obsidian Crimson, Minimal Glass, Compact Keys).
 
 ## Architecture
 
-- **Engine (Rust, `engine/`):** Background capture, GPU scaling, hardware video encoding, and MKV/MP4 muxing using public Windows Graphics Capture (WGC), D3D11, and FFmpeg LGPL shared libraries. No DLL injection, no game memory access, and no custom drivers.
-- **Desktop App (C# WPF, planned in Phase 5):** Library, settings, playtime summary, and clip viewer/trimmer communicating with the engine over a local pipe.
+- **`recorder-engine.exe` (Rust, `engine/`):** Persistent background tray engine handling capture, encoding, multi-track audio, replay buffer, SQLite DB, Raw Input overlay, power/display/drive recovery, and a local Windows Named Pipe (`\\.\pipe\GameRecorderEngine_v1`).
+- **`GameRecorder.exe` (C# WPF on .NET 10, `app/GameRecorder.App/`):** Desktop UI for Library, Viewer & Editor, Playtime, and Settings. Automatically starts `recorder-engine.exe` if needed; closing the window leaves background recording active in the tray.
 
-## Building
+## Building & Packaging
 
-1. Install Rust (MSVC toolchain) and Windows 10/11 SDK (10.0.26100.0 or later).
-2. Download an FFmpeg LGPL shared build (`include/`, `lib/`, `bin/*.dll`) and set `FFMPEG_DIR` (or place the path in a local, untracked `ffmpeg.local.path` file at the repo root).
-3. Run:
+1. Install Rust (MSVC toolchain), Windows 10/11 SDK (10.0.26100.0+), and the .NET 10 SDK.
+2. Download an FFmpeg LGPL shared build (`include/`, `lib/`, `bin/*.dll`) and set `FFMPEG_DIR` (or create an untracked `ffmpeg.local.path` at the repo root).
+3. Download a `libmpv` x64 shared build (`libmpv-2.dll`) and set `LIBMPV_DIR` (or create an untracked `libmpv.local.path` at the repo root).
+4. Build a self-contained portable release folder in `dist/`:
 
 ```powershell
-cargo build --release
+.\scripts\package-dist.ps1
 ```
 
-Required FFmpeg LGPL DLLs are copied next to the built executables automatically.
+5. Double-click `dist\GameRecorder.exe` to run locally, or zip the entire `dist\` folder to share. Configuration is stored portably in `%LOCALAPPDATA%\GameRecorder\config.toml` (or alongside the executable if a local `config.toml` is placed in the folder), and recordings default to `%USERPROFILE%\Videos\GameRecorder`.

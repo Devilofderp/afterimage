@@ -218,6 +218,9 @@ pub struct AutoRecorder {
     last_notification: Option<String>,
     last_sanity_check: Instant,
     last_cleanup_check: Instant,
+    last_drive_check: Instant,
+    retry_after: Option<Instant>,
+    consecutive_errors: u32,
     file_seq_counter: u32,
 }
 
@@ -243,7 +246,42 @@ impl AutoRecorder {
             last_notification: None,
             last_sanity_check: Instant::now(),
             last_cleanup_check: Instant::now(),
+            last_drive_check: Instant::now(),
+            retry_after: None,
+            consecutive_errors: 0,
             file_seq_counter: 0,
+        }
+    }
+
+    pub fn handle_display_change(&mut self) {
+        if self.pipeline.is_some() {
+            tracing::info!("Display configuration changed; gracefully splitting and rebuilding capture");
+            let _ = self.stop_pipeline();
+            self.current_target = DesiredTarget::Idle;
+            self.retry_after = Some(Instant::now() + Duration::from_millis(600));
+        }
+    }
+
+    pub fn handle_storage_device_change(&mut self) {
+        let base = self.cfg.storage.resolved_output_dir();
+        match ensure_storage_writable(&base, MIN_REQUIRED_FREE_BYTES) {
+            Ok(_) => {
+                if self.paused_for_storage {
+                    tracing::info!("Storage drive '{}' is back online; resuming recording", base.display());
+                    self.paused_for_storage = false;
+                    self.last_warning = None;
+                    self.last_notification = Some(format!("Storage drive '{}' reconnected.", base.display()));
+                }
+            }
+            Err(e) => {
+                if self.active_file_path.is_some() {
+                    tracing::warn!("Storage drive removed or full mid-recording ({}); closing segment cleanly", e);
+                    let _ = self.stop_pipeline();
+                    self.current_target = DesiredTarget::Idle;
+                }
+                self.paused_for_storage = true;
+                self.last_warning = Some(e.to_string());
+            }
         }
     }
 
@@ -333,6 +371,13 @@ impl AutoRecorder {
             std::thread::sleep(Duration::from_millis(50));
             return Ok(());
         }
+        if let Some(until) = self.retry_after {
+            if Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(25));
+                return Ok(());
+            }
+            self.retry_after = None;
+        }
 
         let events = self.watcher.drain_events();
         let mut need_eval = !events.is_empty()
@@ -363,16 +408,52 @@ impl AutoRecorder {
         // Step one capture frame if pipeline is active; otherwise sleep briefly so idle CPU stays ~0%.
         if let Some(pipe) = self.pipeline.as_mut() {
             if let Err(e) = pipe.step_frame(false) {
-                tracing::warn!("Capture tick error ({}); recovering", e);
-                self.last_warning = Some(format!("Capture interrupted: {}", e));
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                let backoff_ms = (500u64 << self.consecutive_errors.min(4)).min(5000);
+                tracing::warn!(
+                    "Capture tick error ({}); recovering cleanly after {} ms",
+                    e,
+                    backoff_ms
+                );
+                self.last_warning = Some(format!("Capture interrupted ({}); recovering...", e));
                 let _ = self.stop_pipeline();
                 self.current_target = DesiredTarget::Idle;
+                self.retry_after = Some(Instant::now() + Duration::from_millis(backoff_ms));
             } else {
+                self.consecutive_errors = 0;
                 let completed = pipe.take_completed_segments();
                 self.record_completed_segments(completed);
             }
         } else {
             std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Mid-recording disk health check every 10s (detects full disk or unplugged USB drive before corruption).
+        if self.last_drive_check.elapsed() >= Duration::from_secs(10) {
+            self.last_drive_check = Instant::now();
+            if self.active_file_path.is_some() || self.paused_for_storage {
+                let base = self.cfg.storage.resolved_output_dir();
+                if let Err(e) = ensure_storage_writable(&base, MIN_REQUIRED_FREE_BYTES) {
+                    // Attempt automatic oldest-session cleanup once before pausing.
+                    let _ = enforce_storage_cleanup(
+                        &self.cfg.storage,
+                        &self.db,
+                        self.active_file_path.as_deref(),
+                    );
+                    if let Err(e2) = ensure_storage_writable(&base, MIN_REQUIRED_FREE_BYTES) {
+                        if self.active_file_path.is_some() {
+                            tracing::warn!("Disk full or drive unplugged ({}); finalizing segment safely", e2);
+                            let _ = self.stop_pipeline();
+                            self.current_target = DesiredTarget::Idle;
+                        }
+                        self.paused_for_storage = true;
+                        self.last_warning = Some(e.to_string());
+                    }
+                } else if self.paused_for_storage {
+                    self.paused_for_storage = false;
+                    self.last_warning = None;
+                }
+            }
         }
 
         // Periodic storage cleanup every 30s.

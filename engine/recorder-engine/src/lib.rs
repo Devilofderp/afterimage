@@ -5,6 +5,7 @@ pub mod detection;
 pub mod game_matcher;
 pub mod hotkeys;
 pub mod ipc;
+pub mod power;
 pub mod replay;
 pub mod storage;
 pub mod tray;
@@ -26,6 +27,7 @@ pub use hotkeys::{
     play_clip_saved_chime, GlobalHotkeyManager, HotkeyRegistrationStatus, HotkeyTrigger,
 };
 pub use ipc::{send_ipc_request, IpcRequest, IpcResponse, IpcServer, PendingIpcCall, IPC_PIPE_NAME};
+pub use power::{SystemEvent, SystemEventWatcher};
 pub use replay::{
     prepare_clip_write, write_clip_snapshot, ClipSnapshot, ReplayBuffer, ReplayBufferStats,
     SavedClipInfo, SharedReplayBuffer,

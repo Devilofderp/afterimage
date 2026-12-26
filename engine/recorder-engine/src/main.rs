@@ -16,8 +16,8 @@ use recorder_engine::{
     enforce_storage_cleanup, ensure_storage_writable, is_start_with_windows_enabled,
     play_clip_saved_chime, prepare_clip_write, set_start_with_windows, write_clip_snapshot,
     AutoRecorder, GlobalHotkeyManager, IpcResponse, IpcServer, NewRecordingEntry, PendingIpcCall,
-    RecorderDb, RecordingKind, SharedReplayBuffer, TrayCommand, TrayController, TrayVisualState,
-    MIN_REQUIRED_FREE_BYTES,
+    RecorderDb, RecordingKind, SharedReplayBuffer, SystemEvent, SystemEventWatcher, TrayCommand,
+    TrayController, TrayVisualState, MIN_REQUIRED_FREE_BYTES,
 };
 use recorder_ffmpeg::{
     export_trimmed_mp4, generate_thumbnail_bmp, probe_media_file, FfmpegHwDevice,
@@ -738,6 +738,7 @@ fn main() -> Result<()> {
     let hotkeys = GlobalHotkeyManager::start(cfg.hotkeys.bindings.clone());
     let _raw_input_tracker = RawInputKeyTracker::start();
     let keyboard_hud = OnScreenKeyboardWindow::start(cfg.keyboard_overlay.clone());
+    let system_events = SystemEventWatcher::start();
     let tray = TrayController::start();
     let fast_status: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let ipc = IpcServer::start(Arc::clone(&fast_status));
@@ -767,6 +768,36 @@ fn main() -> Result<()> {
     let mut last_tray_recording = false;
 
     while !should_exit {
+        // Handle Windows sleep/resume, screen lock/unlock, monitor/display changes, and USB drive disconnect/arrival.
+        for sev in system_events.drain_events() {
+            match sev {
+                SystemEvent::SleepSuspend => {
+                    tracing::info!("System suspending to sleep; finalizing active recording");
+                    auto.pause_for_system_event("Paused while PC is asleep");
+                }
+                SystemEvent::SleepResume => {
+                    tracing::info!("System resumed from sleep; restoring automatic capture");
+                    cached_hw = None;
+                    auto.resume_from_system_event();
+                }
+                SystemEvent::SessionLocked => {
+                    tracing::info!("Windows session locked; finalizing active recording");
+                    auto.pause_for_system_event("Paused while screen is locked");
+                }
+                SystemEvent::SessionUnlocked => {
+                    tracing::info!("Windows session unlocked; resuming automatic capture");
+                    auto.resume_from_system_event();
+                }
+                SystemEvent::DisplayChanged => {
+                    cached_hw = None;
+                    auto.handle_display_change();
+                }
+                SystemEvent::DeviceRemoved | SystemEvent::DeviceArrived => {
+                    auto.handle_storage_device_change();
+                }
+            }
+        }
+
         let obs_factory = || replay.make_observer();
         if let Err(e) = auto.tick(Some(&obs_factory)) {
             tracing::warn!("Engine tick warning: {}", e);

@@ -1,0 +1,18 @@
+Personal Game Recorder — Third-Party Software Notices
+=====================================================
+
+This portable release dynamically links the following open-source libraries:
+
+1. FFmpeg (LGPL v2.1 or later)
+   - Files: avcodec-63.dll, avformat-63.dll, avutil-61.dll, swresample-7.dll, swscale-10.dll
+   - Website: https://ffmpeg.org/
+   - License: GNU Lesser General Public License (LGPL) v2.1+
+   - These DLLs are dynamically linked and may be replaced with any binary-compatible FFmpeg build.
+
+2. libmpv (mpv)
+   - File: libmpv-2.dll
+   - Website: https://mpv.io/
+   - Windows shared binary build from https://github.com/shinchiro/mpv-winbuild-cmake
+
+3. SQLite (Public Domain, bundled via rusqlite)
+   - Website: https://www.sqlite.org/
