@@ -202,7 +202,8 @@ impl Drop for AcquiredGpuFrame {
     }
 }
 
-/// Owned encoded video packet returned by a `VideoEncoder`.
+/// Owned encoded video or audio packet returned by an encoder.
+/// Cloning shares the underlying AVBuffer ref-counted payload (zero data copy).
 pub struct EncodedPacket {
     raw: *mut ffi::FfPacket,
     pub pts: i64,
@@ -213,6 +214,22 @@ pub struct EncodedPacket {
 }
 
 unsafe impl Send for EncodedPacket {}
+unsafe impl Sync for EncodedPacket {}
+
+impl Clone for EncodedPacket {
+    fn clone(&self) -> Self {
+        let raw = unsafe { ffi::ff_packet_clone(self.raw) };
+        assert!(!raw.is_null(), "ff_packet_clone failed (out of memory)");
+        Self {
+            raw,
+            pts: self.pts,
+            dts: self.dts,
+            duration: self.duration,
+            is_keyframe: self.is_keyframe,
+            size_bytes: self.size_bytes,
+        }
+    }
+}
 
 impl Drop for EncodedPacket {
     fn drop(&mut self) {
@@ -313,11 +330,29 @@ impl FfmpegHwEncoder {
     }
 
     pub fn open_mkv_muxer(&self, output_path: &Path) -> Result<MkvMuxer> {
-        MkvMuxer::open_with_format(output_path, "matroska", self)
+        MkvMuxer::open_multi(output_path, "matroska", self, &[], &[])
     }
 
     pub fn open_mp4_muxer(&self, output_path: &Path) -> Result<MkvMuxer> {
-        MkvMuxer::open_with_format(output_path, "mp4", self)
+        MkvMuxer::open_multi(output_path, "mp4", self, &[], &[])
+    }
+
+    pub fn open_mkv_muxer_with_audio(
+        &self,
+        output_path: &Path,
+        audio_encoders: &[&FfmpegAudioEncoder],
+        track_titles: &[&str],
+    ) -> Result<MkvMuxer> {
+        MkvMuxer::open_multi(output_path, "matroska", self, audio_encoders, track_titles)
+    }
+
+    pub fn open_mp4_muxer_with_audio(
+        &self,
+        output_path: &Path,
+        audio_encoders: &[&FfmpegAudioEncoder],
+        track_titles: &[&str],
+    ) -> Result<MkvMuxer> {
+        MkvMuxer::open_multi(output_path, "mp4", self, audio_encoders, track_titles)
     }
 }
 
@@ -370,7 +405,6 @@ impl VideoEncoder for FfmpegHwEncoder {
         if raw.is_null() || tex_ptr.is_null() {
             return Err(anyhow!("{}", read_err_buf(&err_buf)));
         }
-        // Borrowed COM pointer owned by AVFrame; clone_from_raw AddRefs so Rust's ID3D11Texture2D drops safely.
         let texture = unsafe {
             let borrowed = ID3D11Texture2D::from_raw_borrowed(&tex_ptr)
                 .ok_or_else(|| anyhow!("Acquired D3D11 texture pointer was null"))?;
@@ -440,20 +474,136 @@ impl Drop for FfmpegHwEncoder {
     }
 }
 
+/// LGPL built-in AAC audio encoder (stereo f32 input -> planar FLTP AAC packets).
+pub struct FfmpegAudioEncoder {
+    raw: *mut ffi::FfAudioEncoder,
+    sample_rate: u32,
+    channels: u32,
+    frame_size: u32,
+}
+
+unsafe impl Send for FfmpegAudioEncoder {}
+
+impl FfmpegAudioEncoder {
+    pub fn open_aac(sample_rate: u32, channels: u32, bitrate_kbps: u32) -> Result<Self> {
+        init_logging_once();
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_audio_encoder_open(
+                sample_rate,
+                channels,
+                bitrate_kbps.saturating_mul(1000),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        let frame_size = unsafe { ffi::ff_audio_encoder_frame_size(raw) };
+        Ok(Self {
+            raw,
+            sample_rate,
+            channels,
+            frame_size,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    pub fn frame_size(&self) -> u32 {
+        self.frame_size
+    }
+
+    /// Encodes one exact AAC frame (`frame_size` frames * `channels` interleaved f32 samples).
+    pub fn encode_interleaved_f32(
+        &mut self,
+        interleaved: &[f32],
+        pts_samples: i64,
+    ) -> Result<Vec<EncodedPacket>> {
+        let expected_len = (self.frame_size * self.channels) as usize;
+        anyhow::ensure!(
+            interleaved.len() == expected_len,
+            "Expected {} interleaved f32 samples ({} frames x {} ch), got {}",
+            expected_len,
+            self.frame_size,
+            self.channels,
+            interleaved.len()
+        );
+        let mut packets = Vec::new();
+        let mut err_buf = [0 as c_char; 512];
+        let ret = unsafe {
+            ffi::ff_audio_encoder_encode_f32(
+                self.raw,
+                interleaved.as_ptr(),
+                self.frame_size,
+                pts_samples,
+                collect_packet_cb,
+                &mut packets as *mut Vec<EncodedPacket> as *mut c_void,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ret < 0 {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        Ok(packets)
+    }
+
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
+        let mut packets = Vec::new();
+        let mut err_buf = [0 as c_char; 512];
+        let ret = unsafe {
+            ffi::ff_audio_encoder_flush(
+                self.raw,
+                collect_packet_cb,
+                &mut packets as *mut Vec<EncodedPacket> as *mut c_void,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ret < 0 {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        Ok(packets)
+    }
+}
+
+impl Drop for FfmpegAudioEncoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::ff_audio_encoder_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
 pub struct MkvMuxer {
     raw: *mut ffi::FfMuxer,
     path: std::path::PathBuf,
-    packets_written: u64,
+    video_packets_written: u64,
+    audio_packets_written: u64,
     bytes_written: u64,
+    audio_track_count: u32,
 }
 
 unsafe impl Send for MkvMuxer {}
 
 impl MkvMuxer {
-    fn open_with_format(
+    pub fn open_multi(
         output_path: &Path,
         format_name: &str,
         enc: &FfmpegHwEncoder,
+        audio_encoders: &[&FfmpegAudioEncoder],
+        track_titles: &[&str],
     ) -> Result<Self> {
         if let Some(parent) = output_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -467,12 +617,34 @@ impl MkvMuxer {
             .ok_or_else(|| anyhow!("Output path is not valid UTF-8: {}", output_path.display()))?;
         let c_path = CString::new(path_str)?;
         let c_fmt = CString::new(format_name)?;
+
+        let aenc_ptrs: Vec<*const ffi::FfAudioEncoder> =
+            audio_encoders.iter().map(|e| e.raw as *const _).collect();
+        let c_titles: Vec<CString> = (0..audio_encoders.len())
+            .map(|i| {
+                let title = track_titles.get(i).copied().unwrap_or("");
+                CString::new(title).unwrap_or_else(|_| CString::new("").unwrap())
+            })
+            .collect();
+        let title_ptrs: Vec<*const c_char> = c_titles.iter().map(|s| s.as_ptr()).collect();
+
         let mut err_buf = [0 as c_char; 512];
         let raw = unsafe {
-            ffi::ff_muxer_open(
+            ffi::ff_muxer_open_multi(
                 c_path.as_ptr(),
                 c_fmt.as_ptr(),
                 enc.raw,
+                if aenc_ptrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    aenc_ptrs.as_ptr()
+                },
+                if title_ptrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    title_ptrs.as_ptr()
+                },
+                audio_encoders.len() as u32,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -487,8 +659,10 @@ impl MkvMuxer {
         Ok(Self {
             raw,
             path: output_path.to_path_buf(),
-            packets_written: 0,
+            video_packets_written: 0,
+            audio_packets_written: 0,
             bytes_written: 0,
+            audio_track_count: audio_encoders.len() as u32,
         })
     }
 
@@ -497,7 +671,15 @@ impl MkvMuxer {
     }
 
     pub fn packets_written(&self) -> u64 {
-        self.packets_written
+        self.video_packets_written
+    }
+
+    pub fn audio_packets_written(&self) -> u64 {
+        self.audio_packets_written
+    }
+
+    pub fn audio_track_count(&self) -> u32 {
+        self.audio_track_count
     }
 
     pub fn bytes_written(&self) -> u64 {
@@ -518,7 +700,32 @@ impl MkvMuxer {
         if ret < 0 {
             return Err(anyhow!("{}", read_err_buf(&err_buf)));
         }
-        self.packets_written += 1;
+        self.video_packets_written += 1;
+        self.bytes_written += pkt.size_bytes as u64;
+        Ok(())
+    }
+
+    pub fn write_audio_packet(
+        &mut self,
+        audio_track_index: u32,
+        pkt: &EncodedPacket,
+        pts_offset_samples: i64,
+    ) -> Result<()> {
+        let mut err_buf = [0 as c_char; 512];
+        let ret = unsafe {
+            ffi::ff_muxer_write_audio_packet(
+                self.raw,
+                audio_track_index,
+                pkt.raw,
+                pts_offset_samples,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ret < 0 {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        self.audio_packets_written += 1;
         self.bytes_written += pkt.size_bytes as u64;
         Ok(())
     }

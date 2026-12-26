@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 parking_lot.workspace = true
+recorder-audio = { path = "../recorder-audio" }
 recorder-core = { path = "../recorder-core" }
 recorder-ffmpeg = { path = "../recorder-ffmpeg" }
 tracing.workspace = true

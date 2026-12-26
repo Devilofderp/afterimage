@@ -1,6 +1,10 @@
 mod test_harness;
 
 use anyhow::{anyhow, Result};
+use recorder_audio::{
+    active_audio_session_pids, classify_audio_pids, enumerate_capture_devices,
+    enumerate_render_devices, snapshot_process_tree, AudioTrackId, AUDIO_SAMPLE_RATE,
+};
 use recorder_capture::{
     ensure_winrt_initialized, CapturePipeline, CaptureSourceSpec, GpuContext, PipelineSummary,
     WgcCaptureOptions, WgcCaptureSession,
@@ -9,7 +13,7 @@ use recorder_core::display::virtual_desktop_bounds;
 use recorder_core::{
     default_config_path, default_recordings_dir, enumerate_monitors, enumerate_windows,
     find_window_by_title_substring, format_session_filename, get_window_extended_bounds,
-    EncoderBackend, OverlayIncludeStrategy, RateControl, RecorderConfig, VideoCodec,
+    AudioConfig, EncoderBackend, OverlayIncludeStrategy, RateControl, RecorderConfig, VideoCodec,
     VideoQualityConfig,
 };
 use recorder_ffmpeg::FfmpegHwDevice;
@@ -35,6 +39,7 @@ fn print_usage() {
            probe                        Inspect GPU, monitors, portable paths, and hardware encoders\n\
            list-monitors                List connected monitors and virtual desktop bounds\n\
            list-windows                 List visible top-level windows\n\
+           list-audio                   List audio capture/render devices and active audio sessions\n\
            record [options]             Record desktop, all-monitors, or a window to MKV\n\
              --source desktop|all-monitors|window   (default: desktop)\n\
              --monitor <device-name>    Specific monitor for desktop capture (default: primary)\n\
@@ -45,12 +50,14 @@ fn print_usage() {
              --fps <n>                  Capture FPS (default: 60)\n\
              --codec h264|hevc|av1      Requested codec (default: h264; >4096 enforces hevc)\n\
              --cqp <0..51>              Constant QP value (default: 23)\n\
+             --audio on|off             5-track WASAPI AAC audio (default: on)\n\
              --overlays exclude|secondary|cropped|auto (default: exclude)\n\
              --border on|off            Windows yellow capture border (default: off)\n\
            verify-border [--output-dir <dir>]\n\
            verify-overlays [--output-dir <dir>]\n\
            verify-switch [--output-dir <dir>] [--segment-secs <n>]\n\
-           verify-all-monitors [--output-dir <dir>] [--duration <secs>]"
+           verify-all-monitors [--output-dir <dir>] [--duration <secs>]\n\
+           verify-audio [--output-dir <dir>] [--duration <secs>]"
     );
 }
 
@@ -110,11 +117,13 @@ fn print_summary(summary: &PipelineSummary) {
     println!("Segments ({}):", summary.segments.len());
     for (idx, seg) in summary.segments.iter().enumerate() {
         println!(
-            "  [{}] {} | source='{}' | packets={} | bytes={} | start_pts={} | starts_on_keyframe={}",
+            "  [{}] {} | source='{}' | v_pkts={} | a_pkts={} ({} tracks) | bytes={} | start_pts={} | starts_on_keyframe={}",
             idx + 1,
             seg.path.display(),
             seg.source_label,
             seg.packets_written,
+            seg.audio_packets_written,
+            seg.audio_track_count,
             seg.bytes_written,
             seg.start_pts,
             seg.first_packet_is_keyframe
@@ -241,6 +250,10 @@ fn cmd_record(args: &[String]) -> Result<()> {
         Some("on") | Some("true") => false,
         _ => true,
     };
+    let audio_enabled = match find_arg(args, "--audio").as_deref() {
+        Some("off") | Some("false") => false,
+        _ => true,
+    };
 
     let monitors = enumerate_monitors()?;
     let vbounds = virtual_desktop_bounds(&monitors);
@@ -351,10 +364,14 @@ fn cmd_record(args: &[String]) -> Result<()> {
         cqp
     );
 
-    let mut pipeline = CapturePipeline::start(
+    let mut audio_cfg = AudioConfig::default();
+    audio_cfg.enabled = audio_enabled;
+
+    let mut pipeline = CapturePipeline::start_with_audio(
         video_cfg,
+        audio_cfg,
         &spec,
-        &output_path,
+        Some(&output_path),
         hide_border,
         Duration::from_secs(3),
     )?;
@@ -646,19 +663,15 @@ fn cmd_verify_switch(args: &[String]) -> Result<()> {
 
     let sw1 = pipeline.switch_source(&window_spec, &seg2, Duration::from_secs(3))?;
     println!(
-        "Switch 1 (Desktop -> Window): wait_first_frame={:.2} ms | split_trigger_pts={} -> {}",
-        sw1.wait_for_first_frame_ms,
-        sw1.split_trigger_pts,
-        sw1.new_file_path.display()
+        "Switch 1 (Desktop -> Window): wait_first_frame={:.2} ms | split_trigger_pts={} -> {:?}",
+        sw1.wait_for_first_frame_ms, sw1.split_trigger_pts, sw1.new_file_path
     );
     pipeline.record_for(Duration::from_secs(seg_secs))?;
 
     let sw2 = pipeline.switch_source(&desktop_spec, &seg3, Duration::from_secs(3))?;
     println!(
-        "Switch 2 (Window -> Desktop): wait_first_frame={:.2} ms | split_trigger_pts={} -> {}",
-        sw2.wait_for_first_frame_ms,
-        sw2.split_trigger_pts,
-        sw2.new_file_path.display()
+        "Switch 2 (Window -> Desktop): wait_first_frame={:.2} ms | split_trigger_pts={} -> {:?}",
+        sw2.wait_for_first_frame_ms, sw2.split_trigger_pts, sw2.new_file_path
     );
     pipeline.record_for(Duration::from_secs(seg_secs))?;
 
@@ -725,15 +738,180 @@ fn main() -> Result<()> {
         "probe" => cmd_probe(),
         "list-monitors" => cmd_list_monitors(),
         "list-windows" => cmd_list_windows(),
+        "list-audio" => cmd_list_audio(),
         "record" => cmd_record(rest),
         "verify-border" => cmd_verify_border(rest),
         "verify-overlays" => cmd_verify_overlays(rest),
         "verify-switch" => cmd_verify_switch(rest),
         "verify-all-monitors" => cmd_verify_all_monitors(rest),
+        "verify-audio" => cmd_verify_audio(rest),
         "--help" | "-h" | "help" => {
             print_usage();
             Ok(())
         }
         other => Err(anyhow!("Unknown subcommand '{}'. Run with --help.", other)),
     }
+}
+
+fn cmd_list_audio() -> Result<()> {
+    println!("=== MICROPHONE / CAPTURE DEVICES ===");
+    for d in enumerate_capture_devices()? {
+        println!(
+            "  {} [default={}] id={}",
+            d.name, d.is_default, d.id
+        );
+    }
+    println!("\n=== RENDER / OUTPUT DEVICES ===");
+    for d in enumerate_render_devices()? {
+        println!(
+            "  {} [default={}] id={}",
+            d.name, d.is_default, d.id
+        );
+    }
+    let active = active_audio_session_pids();
+    let tree = snapshot_process_tree();
+    let cfg = AudioConfig::default();
+    let assign = classify_audio_pids(
+        &active,
+        &tree,
+        None,
+        &cfg.voice_app_executables,
+        cfg.exclude_sonar_playback,
+        std::process::id(),
+    );
+    println!("\n=== ACTIVE AUDIO SESSIONS ({}) ===", active.len());
+    for pid in &active {
+        let exe = tree
+            .get(pid)
+            .map(|n| n.exe_name_lower.as_str())
+            .unwrap_or("<unknown>");
+        println!("  pid={:<6} exe={}", pid, exe);
+    }
+    println!(
+        "\nClassification: game={:?} voice={:?} desktop={:?}",
+        assign.game_pid, assign.voice_pids, assign.desktop_pids
+    );
+    Ok(())
+}
+
+fn synth_sine_stereo(freq_hz: f32, amp: f32, num_frames: usize, phase_offset_frames: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(num_frames * 2);
+    for i in 0..num_frames {
+        let t = (phase_offset_frames + i) as f32 / AUDIO_SAMPLE_RATE as f32;
+        let v = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amp;
+        out.push(v);
+        out.push(v);
+    }
+    out
+}
+
+fn cmd_verify_audio(args: &[String]) -> Result<()> {
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/audio".to_string()),
+    );
+    let dur_secs: u64 = find_arg(args, "--duration")
+        .as_deref()
+        .unwrap_or("4")
+        .parse()?;
+    std::fs::create_dir_all(&out_dir)?;
+
+    let monitors = enumerate_monitors()?;
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .ok_or_else(|| anyhow!("No monitor detected"))?;
+
+    let desktop_spec = CaptureSourceSpec::Monitor {
+        monitor: primary,
+        label: "Desktop".to_string(),
+    };
+    let out_path = out_dir.join("verify_5track_audio.mkv");
+
+    let mut det_audio_cfg = AudioConfig::default();
+    det_audio_cfg.enabled = true;
+    det_audio_cfg.record_mic = false;
+    det_audio_cfg.record_game = false;
+    det_audio_cfg.record_voice = false;
+    det_audio_cfg.record_desktop = false;
+
+    println!("=== PHASE 2 MULTI-TRACK AUDIO VERIFICATION ===");
+    println!("Pass 1: Deterministic 5-track separation, silence-gap fill, and QPC sync -> {}", out_path.display());
+
+    let mut pipeline = CapturePipeline::start_with_audio(
+        VideoQualityConfig::default(),
+        det_audio_cfg,
+        &desktop_spec,
+        Some(&out_path),
+        true,
+        Duration::from_secs(3),
+    )?;
+
+    let total_samples = (dur_secs as usize) * (AUDIO_SAMPLE_RATE as usize);
+    let mic_buf = pipeline.audio_test_track_buffer(AudioTrackId::Mic).unwrap();
+    let game_buf = pipeline.audio_test_track_buffer(AudioTrackId::Game).unwrap();
+    let voice_buf = pipeline.audio_test_track_buffer(AudioTrackId::Voice).unwrap();
+    let desk_buf = pipeline.audio_test_track_buffer(AudioTrackId::Desktop).unwrap();
+
+    // Inject distinct tones per track:
+    // Track 2 (Mic):     330 Hz continuous
+    // Track 3 (Game):    523 Hz with a 1.0s deliberate silence gap in [1.0s .. 2.0s)
+    // Track 4 (Voice):   784 Hz continuous
+    // Track 5 (Desktop): 1046 Hz continuous
+    mic_buf.push_at_exact_sample(0, &synth_sine_stereo(330.0, 0.25, total_samples, 0));
+    let sr = AUDIO_SAMPLE_RATE as usize;
+    game_buf.push_at_exact_sample(0, &synth_sine_stereo(523.0, 0.25, sr, 0));
+    if total_samples > 2 * sr {
+        game_buf.push_at_exact_sample(
+            (2 * sr) as i64,
+            &synth_sine_stereo(523.0, 0.25, total_samples - 2 * sr, 2 * sr),
+        );
+    }
+    voice_buf.push_at_exact_sample(0, &synth_sine_stereo(784.0, 0.25, total_samples, 0));
+    desk_buf.push_at_exact_sample(0, &synth_sine_stereo(1046.0, 0.25, total_samples, 0));
+
+    pipeline.record_for(Duration::from_secs(dur_secs))?;
+    let summary = pipeline.finish()?;
+    print_summary(&summary);
+
+    // Pass 2: Real live WASAPI Mic + Process Loopback capture + mid-recording MKV split!
+    let live_seg1 = out_dir.join("live_wasapi_01_desktop.mkv");
+    let live_seg2 = out_dir.join("live_wasapi_02_window.mkv");
+    let anim_win = TestWindowHandle::spawn_main(
+        "Recorder Audio Live Switch Window",
+        400,
+        140,
+        960,
+        540,
+        TestWindowPattern::AnimatedBar,
+    )?;
+    let window_spec = CaptureSourceSpec::Window {
+        hwnd_raw: anim_win.hwnd_raw(),
+        label: "LiveAudioWindow".to_string(),
+        include_overlays: false,
+        strategy: OverlayIncludeStrategy::Auto,
+    };
+
+    println!("\nPass 2: Live WASAPI 5-track Mic + Process Loopback + mid-recording MKV split");
+    let live_audio_cfg = AudioConfig::default();
+    let mut live_pipe = CapturePipeline::start_with_audio(
+        VideoQualityConfig::default(),
+        live_audio_cfg,
+        &desktop_spec,
+        Some(&live_seg1),
+        true,
+        Duration::from_secs(3),
+    )?;
+    live_pipe.record_for(Duration::from_secs(2))?;
+    let sw = live_pipe.switch_source(&window_spec, &live_seg2, Duration::from_secs(3))?;
+    println!(
+        "Live audio switch wait={:.2} ms split_pts={}",
+        sw.wait_for_first_frame_ms, sw.split_trigger_pts
+    );
+    live_pipe.record_for(Duration::from_secs(2))?;
+    let live_summary = live_pipe.finish()?;
+    print_summary(&live_summary);
+    Ok(())
 }

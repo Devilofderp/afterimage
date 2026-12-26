@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "engine/recorder-core",
     "engine/recorder-ffmpeg",
+    "engine/recorder-audio",
     "engine/recorder-capture",
     "engine/recorder-cli",
 ]
@@ -17,6 +18,7 @@ cc = "1.2"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

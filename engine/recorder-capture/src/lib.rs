@@ -6,6 +6,8 @@ pub mod wgc;
 
 pub use d3d11::{compute_letterbox_rect, GpuContext, GpuScaler};
 pub use metrics::{GpuSample, MetricsTracker, ProcessMetricsSnapshot, SessionMetricsReport};
-pub use pipeline::{CapturePipeline, CompletedSegment, PipelineSummary, SwitchResult};
+pub use pipeline::{
+    CapturePipeline, CompletedSegment, PacketObserver, PipelineSummary, SwitchResult,
+};
 pub use source::{ActiveSource, CaptureSourceSpec};
 pub use wgc::{ensure_winrt_initialized, WgcCaptureOptions, WgcCaptureSession, WgcSessionDiagnostics};

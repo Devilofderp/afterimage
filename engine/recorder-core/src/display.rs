@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE,
     WS_EX_TOOLWINDOW,
 };
 
@@ -229,11 +229,16 @@ pub fn is_window_minimized(hwnd: HWND) -> bool {
     unsafe { IsIconic(hwnd).as_bool() }
 }
 
-fn query_process_exe_name(pid: u32) -> String {
+pub fn is_window_valid(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+pub fn query_process_exe_path(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
-        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
@@ -244,17 +249,89 @@ fn query_process_exe_name(pid: u32) -> String {
         )
         .is_ok();
         let _ = windows::Win32::Foundation::CloseHandle(handle);
-        if !ok {
-            return String::new();
+        if !ok || len == 0 {
+            return None;
         }
-        let full = OsString::from_wide(&buf[..len as usize])
-            .to_string_lossy()
-            .into_owned();
-        std::path::Path::new(&full)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or(full)
+        Some(std::path::PathBuf::from(OsString::from_wide(
+            &buf[..len as usize],
+        )))
     }
+}
+
+pub fn query_process_exe_name(pid: u32) -> String {
+    let Some(path) = query_process_exe_path(pid) else {
+        return String::new();
+    };
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+pub fn get_window_info(hwnd: HWND) -> Option<WindowInfo> {
+    if hwnd.0.is_null() || !is_window_valid(hwnd) {
+        return None;
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return None;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        let title_len = GetWindowTextLengthW(hwnd);
+        let title = if title_len > 0 {
+            let mut buf = vec![0u16; (title_len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            if copied > 0 {
+                OsString::from_wide(&buf[..copied as usize])
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let bounds = get_window_extended_bounds(hwnd).unwrap_or(Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        });
+        let exe_name = query_process_exe_name(pid);
+        let is_minimized = IsIconic(hwnd).as_bool();
+        Some(WindowInfo {
+            hwnd_raw: hwnd.0 as isize,
+            title,
+            pid,
+            exe_name,
+            bounds,
+            is_minimized,
+        })
+    }
+}
+
+pub fn get_foreground_window_info() -> Option<WindowInfo> {
+    let fg = unsafe { GetForegroundWindow() };
+    get_window_info(fg)
 }
 
 pub fn enumerate_windows() -> Result<Vec<WindowInfo>> {

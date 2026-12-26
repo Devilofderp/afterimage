@@ -1,5 +1,5 @@
 use chrono::Local;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
@@ -31,22 +31,45 @@ pub fn default_recordings_dir() -> PathBuf {
     PathBuf::from("Recordings")
 }
 
-/// Resolves the configuration file path.
-/// If a `config.toml` exists next to the executable (portable install), it takes precedence;
-/// otherwise `%LOCALAPPDATA%\GameRecorder\config.toml` is used.
-pub fn default_config_path() -> PathBuf {
+/// Resolves the persistent app data directory (portable sibling folder if `config.toml` exists next to exe,
+/// otherwise `%LOCALAPPDATA%\GameRecorder`).
+pub fn default_data_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let portable = dir.join("config.toml");
-            if portable.exists() {
-                return portable;
+            if dir.join("config.toml").exists() || dir.join("portable.flag").exists() {
+                return dir.to_path_buf();
             }
         }
     }
     if let Some(local_app_data) = known_folder_path(&FOLDERID_LocalAppData) {
-        return local_app_data.join(APP_FOLDER_NAME).join("config.toml");
+        return local_app_data.join(APP_FOLDER_NAME);
     }
-    PathBuf::from("config.toml")
+    PathBuf::from(".")
+}
+
+/// Resolves the configuration file path.
+pub fn default_config_path() -> PathBuf {
+    default_data_dir().join("config.toml")
+}
+
+/// Resolves the local SQLite database path.
+pub fn default_database_path() -> PathBuf {
+    default_data_dir().join("recorder.db")
+}
+
+/// Resolves the thumbnail cache directory.
+pub fn default_thumbnails_dir() -> PathBuf {
+    default_data_dir().join("thumbnails")
+}
+
+/// Subfolder for full session recordings inside the chosen recordings base directory.
+pub fn sessions_dir(base: &Path) -> PathBuf {
+    base.join("Sessions")
+}
+
+/// Subfolder for hotkey & exported clips inside the chosen recordings base directory.
+pub fn clips_dir(base: &Path) -> PathBuf {
+    base.join("Clips")
 }
 
 /// Sanitizes a game or source label for safe Windows filenames.
@@ -79,4 +102,11 @@ pub fn format_session_filename(source_label: &str, sequence_suffix: Option<u32>)
         Some(n) if n > 0 => format!("{}_{}_{:02}.mkv", safe, stamp, n),
         _ => format!("{}_{}.mkv", safe, stamp),
     }
+}
+
+/// Builds a timestamped MP4 clip filename, e.g. `League_of_Legends_clip_30s_2026-12-25_16-45-00.mp4`.
+pub fn format_clip_filename(source_label: &str, duration_secs: u32) -> String {
+    let safe = sanitize_filename(source_label);
+    let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
+    format!("{}_clip_{}s_{}.mp4", safe, duration_secs, stamp)
 }

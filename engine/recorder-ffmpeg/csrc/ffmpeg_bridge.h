@@ -8,8 +8,11 @@
 extern "C" {
 #endif
 
+#define FF_MAX_AUDIO_TRACKS 8
+
 typedef struct FfHwDevice FfHwDevice;
 typedef struct FfEncoder FfEncoder;
+typedef struct FfAudioEncoder FfAudioEncoder;
 typedef struct FfHwFrame FfHwFrame;
 typedef struct FfPacket FfPacket;
 typedef struct FfMuxer FfMuxer;
@@ -117,13 +120,59 @@ int32_t ff_encoder_flush(
     size_t err_buf_len
 );
 
-/* Frees an owned packet received from FfPacketCallback. */
+/* Opens an LGPL built-in AAC audio encoder (stereo float planar, global header). */
+FfAudioEncoder *ff_audio_encoder_open(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t bitrate_bps,
+    char *err_buf,
+    size_t err_buf_len
+);
+uint32_t ff_audio_encoder_frame_size(const FfAudioEncoder *enc);
+uint32_t ff_audio_encoder_sample_rate(const FfAudioEncoder *enc);
+void ff_audio_encoder_destroy(FfAudioEncoder *enc);
+
+/* Encodes exactly `num_frames` interleaved f32 samples (channels interleaved) at `pts_samples`. */
+int32_t ff_audio_encoder_encode_f32(
+    FfAudioEncoder *enc,
+    const float *interleaved_f32,
+    uint32_t num_frames,
+    int64_t pts_samples,
+    FfPacketCallback callback,
+    void *user_data,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Flushes delayed AAC audio encoder packets. */
+int32_t ff_audio_encoder_flush(
+    FfAudioEncoder *enc,
+    FfPacketCallback callback,
+    void *user_data,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Frees or ref-count clones an owned packet received from FfPacketCallback. */
+FfPacket *ff_packet_clone(const FfPacket *pkt);
 void ff_packet_free(FfPacket *pkt);
 
-/* Opens a Matroska (.mkv) or MP4 (.mp4) muxer copying stream parameters from the live encoder. */
-FfMuxer *ff_muxer_open(
+/* Opens a Matroska (.mkv) or MP4 (.mp4) muxer with 1 video stream and 0..FF_MAX_AUDIO_TRACKS audio streams. */
+FfMuxer *ff_muxer_open_multi(
     const char *output_path_utf8,
     const char *format_name, /* "matroska" or "mp4" */
+    const FfEncoder *enc,
+    const FfAudioEncoder *const *audio_encs,
+    const char *const *audio_track_titles,
+    uint32_t num_audio_tracks,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Video-only convenience wrapper around ff_muxer_open_multi. */
+FfMuxer *ff_muxer_open(
+    const char *output_path_utf8,
+    const char *format_name,
     const FfEncoder *enc,
     char *err_buf,
     size_t err_buf_len
@@ -134,6 +183,16 @@ int32_t ff_muxer_write_video_packet(
     FfMuxer *muxer,
     const FfPacket *pkt,
     int64_t pts_offset,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+/* Writes an audio packet for `audio_track_index` (0-based among audio streams), rebasing by pts_offset_samples. */
+int32_t ff_muxer_write_audio_packet(
+    FfMuxer *muxer,
+    uint32_t audio_track_index,
+    const FfPacket *pkt,
+    int64_t pts_offset_samples,
     char *err_buf,
     size_t err_buf_len
 );

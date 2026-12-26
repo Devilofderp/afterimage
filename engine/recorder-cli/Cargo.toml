@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+recorder-audio = { path = "../recorder-audio" }
 recorder-capture = { path = "../recorder-capture" }
 recorder-core = { path = "../recorder-core" }
 recorder-ffmpeg = { path = "../recorder-ffmpeg" }

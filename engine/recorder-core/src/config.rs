@@ -193,6 +193,9 @@ pub struct StorageConfig {
     /// Automatically delete the oldest full session recordings when exceeding the cap.
     /// Saved clips are never automatically deleted.
     pub auto_delete_oldest_sessions: bool,
+    /// Optional retention window in days for full session recordings (None = keep until cap).
+    /// Saved clips are never automatically deleted.
+    pub retention_days: Option<u32>,
 }
 
 impl Default for StorageConfig {
@@ -201,6 +204,7 @@ impl Default for StorageConfig {
             output_dir: None,
             max_storage_gb: 300,
             auto_delete_oldest_sessions: true,
+            retention_days: None,
         }
     }
 }
@@ -218,7 +222,6 @@ impl StorageConfig {
     }
 }
 
-/// Placeholder settings for Phase 2 multi-track audio so config files stay forward-compatible.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
@@ -227,15 +230,203 @@ pub struct AudioConfig {
     pub voice_app_executables: Vec<String>,
     /// Always exclude SteelSeriesSonar.exe playback stream to prevent mic echo when Sonar is active.
     pub exclude_sonar_playback: bool,
+    pub sample_rate: u32,
+    pub bitrate_kbps: u32,
+    pub record_mic: bool,
+    pub record_game: bool,
+    pub record_voice: bool,
+    pub record_desktop: bool,
+    /// Optional per-track gain multipliers applied in Track 1 Full Mix (1.0 = unity).
+    pub mic_gain: f32,
+    pub game_gain: f32,
+    pub voice_gain: f32,
+    pub desktop_gain: f32,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             mic_device_id: None,
             voice_app_executables: vec!["Discord.exe".to_string()],
             exclude_sonar_playback: true,
+            sample_rate: 48_000,
+            bitrate_kbps: 192,
+            record_mic: true,
+            record_game: true,
+            record_voice: true,
+            record_desktop: true,
+            mic_gain: 1.0,
+            game_gain: 1.0,
+            voice_gain: 1.0,
+            desktop_gain: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DetectionConfig {
+    pub scan_steam_libraries: bool,
+    pub scan_riot_games: bool,
+    pub scan_epic_games: bool,
+    pub custom_game_folders: Vec<PathBuf>,
+    pub always_record: Vec<String>,
+    pub never_record: Vec<String>,
+}
+
+impl Default for DetectionConfig {
+    fn default() -> Self {
+        Self {
+            scan_steam_libraries: true,
+            scan_riot_games: true,
+            scan_epic_games: true,
+            custom_game_folders: Vec::new(),
+            always_record: Vec::new(),
+            never_record: Vec::new(),
+        }
+    }
+}
+
+/// Win32 modifier bitmask compatible with RegisterHotKey (MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipHotkeyBinding {
+    pub duration_secs: u32,
+    pub modifiers: u32,
+    pub vk_code: u32,
+    pub display: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub bindings: Vec<ClipHotkeyBinding>,
+    /// Hard RAM cap for the in-memory GOP replay buffer (default 768 MB).
+    pub replay_buffer_max_mb: u32,
+    pub sound_confirmation: bool,
+    pub toast_confirmation: bool,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        // MOD_ALT = 0x0001; VK_F6 = 0x75 .. VK_F10 = 0x79
+        Self {
+            bindings: vec![
+                ClipHotkeyBinding {
+                    duration_secs: 15,
+                    modifiers: 0x0001,
+                    vk_code: 0x75,
+                    display: "Alt+F6".to_string(),
+                    enabled: true,
+                },
+                ClipHotkeyBinding {
+                    duration_secs: 30,
+                    modifiers: 0x0001,
+                    vk_code: 0x76,
+                    display: "Alt+F7".to_string(),
+                    enabled: true,
+                },
+                ClipHotkeyBinding {
+                    duration_secs: 60,
+                    modifiers: 0x0001,
+                    vk_code: 0x77,
+                    display: "Alt+F8".to_string(),
+                    enabled: true,
+                },
+                ClipHotkeyBinding {
+                    duration_secs: 120,
+                    modifiers: 0x0001,
+                    vk_code: 0x78,
+                    display: "Alt+F9".to_string(),
+                    enabled: true,
+                },
+                ClipHotkeyBinding {
+                    duration_secs: 300,
+                    modifiers: 0x0001,
+                    vk_code: 0x79,
+                    display: "Alt+F10".to_string(),
+                    enabled: true,
+                },
+            ],
+            replay_buffer_max_mb: 768,
+            sound_confirmation: true,
+            toast_confirmation: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardOverlayStyle {
+    ObsidianCrimson,
+    MinimalGlass,
+    CompactKeys,
+}
+
+impl Default for KeyboardOverlayStyle {
+    fn default() -> Self {
+        Self::ObsidianCrimson
+    }
+}
+
+impl KeyboardOverlayStyle {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ObsidianCrimson => "Obsidian Crimson",
+            Self::MinimalGlass => "Minimal Glass",
+            Self::CompactKeys => "Compact Keys",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyboardOverlayConfig {
+    /// Show the transparent click-through overlay live on screen (excluded from capture via WDA_EXCLUDEFROMCAPTURE).
+    pub show_on_screen: bool,
+    /// Composite the keyboard overlay directly into recorded frames in the GPU pipeline.
+    pub burn_into_recording: bool,
+    /// Hide the keyboard overlay while recording desktop mode so typed passwords never appear.
+    pub disable_in_desktop_mode: bool,
+    pub style: KeyboardOverlayStyle,
+    /// Horizontal anchor as fraction of screen width (0.0..1.0).
+    pub position_x_pct: f32,
+    /// Vertical anchor as fraction of screen height (0.0..1.0).
+    pub position_y_pct: f32,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+impl Default for KeyboardOverlayConfig {
+    fn default() -> Self {
+        Self {
+            show_on_screen: false,
+            burn_into_recording: false,
+            disable_in_desktop_mode: true,
+            style: KeyboardOverlayStyle::ObsidianCrimson,
+            position_x_pct: 0.03,
+            position_y_pct: 0.78,
+            scale: 1.0,
+            opacity: 0.92,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub start_with_windows: bool,
+    pub minimize_to_tray: bool,
+    pub show_tray_notifications: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            start_with_windows: false,
+            minimize_to_tray: true,
+            show_tray_notifications: true,
         }
     }
 }
@@ -248,6 +439,10 @@ pub struct RecorderConfig {
     pub video: VideoQualityConfig,
     pub storage: StorageConfig,
     pub audio: AudioConfig,
+    pub detection: DetectionConfig,
+    pub hotkeys: HotkeysConfig,
+    pub keyboard_overlay: KeyboardOverlayConfig,
+    pub general: GeneralConfig,
 }
 
 impl RecorderConfig {
@@ -267,6 +462,12 @@ impl RecorderConfig {
             .with_context(|| format!("Failed to parse TOML config {}", path.display()))?;
         cfg.video.validate()?;
         Ok(cfg)
+    }
+
+    pub fn save_default(&self) -> Result<PathBuf> {
+        let path = default_config_path();
+        self.save_to(&path)?;
+        Ok(path)
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -307,7 +508,12 @@ mod tests {
         assert_eq!(cfg.storage.max_storage_gb, 300);
         assert!(cfg.storage.auto_delete_oldest_sessions);
         assert!(cfg.storage.clips_never_auto_deleted());
+        assert!(cfg.audio.enabled);
         assert!(cfg.audio.exclude_sonar_playback);
+        assert_eq!(cfg.hotkeys.bindings.len(), 5);
+        assert_eq!(cfg.hotkeys.replay_buffer_max_mb, 768);
+        assert!(cfg.keyboard_overlay.disable_in_desktop_mode);
+        assert!(!cfg.general.start_with_windows);
     }
 
     #[test]
@@ -317,5 +523,7 @@ mod tests {
         let parsed: RecorderConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.video.width, 1920);
         assert_eq!(parsed.storage.max_storage_gb, 300);
+        assert_eq!(parsed.hotkeys.bindings.len(), 5);
+        assert_eq!(parsed.keyboard_overlay.style, KeyboardOverlayStyle::ObsidianCrimson);
     }
 }

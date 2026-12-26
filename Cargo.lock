@@ -282,11 +282,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "recorder-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "parking_lot",
+ "recorder-core",
+ "recorder-ffmpeg",
+ "serde",
+ "tracing",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "recorder-capture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "parking_lot",
+ "recorder-audio",
  "recorder-core",
  "recorder-ffmpeg",
  "tracing",
@@ -299,6 +314,7 @@ name = "recorder-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "recorder-audio",
  "recorder-capture",
  "recorder-core",
  "recorder-ffmpeg",

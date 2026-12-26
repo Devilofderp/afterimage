@@ -11,6 +11,11 @@ pub struct FfEncoder {
 }
 
 #[repr(C)]
+pub struct FfAudioEncoder {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 pub struct FfHwFrame {
     _private: [u8; 0],
 }
@@ -124,12 +129,47 @@ extern "C" {
         err_buf_len: usize,
     ) -> i32;
 
+    pub fn ff_audio_encoder_open(
+        sample_rate: u32,
+        channels: u32,
+        bitrate_bps: u32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut FfAudioEncoder;
+    pub fn ff_audio_encoder_frame_size(enc: *const FfAudioEncoder) -> u32;
+    #[allow(dead_code)]
+    pub fn ff_audio_encoder_sample_rate(enc: *const FfAudioEncoder) -> u32;
+    pub fn ff_audio_encoder_destroy(enc: *mut FfAudioEncoder);
+
+    pub fn ff_audio_encoder_encode_f32(
+        enc: *mut FfAudioEncoder,
+        interleaved_f32: *const f32,
+        num_frames: u32,
+        pts_samples: i64,
+        callback: FfPacketCallback,
+        user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
+
+    pub fn ff_audio_encoder_flush(
+        enc: *mut FfAudioEncoder,
+        callback: FfPacketCallback,
+        user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
+
+    pub fn ff_packet_clone(pkt: *const FfPacket) -> *mut FfPacket;
     pub fn ff_packet_free(pkt: *mut FfPacket);
 
-    pub fn ff_muxer_open(
+    pub fn ff_muxer_open_multi(
         output_path_utf8: *const c_char,
         format_name: *const c_char,
         enc: *const FfEncoder,
+        audio_encs: *const *const FfAudioEncoder,
+        audio_track_titles: *const *const c_char,
+        num_audio_tracks: u32,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> *mut FfMuxer;
@@ -138,6 +178,15 @@ extern "C" {
         muxer: *mut FfMuxer,
         pkt: *const FfPacket,
         pts_offset: i64,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
+
+    pub fn ff_muxer_write_audio_packet(
+        muxer: *mut FfMuxer,
+        audio_track_index: u32,
+        pkt: *const FfPacket,
+        pts_offset_samples: i64,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> i32;
