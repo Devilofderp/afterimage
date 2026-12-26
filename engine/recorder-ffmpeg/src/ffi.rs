@@ -69,6 +69,17 @@ pub type FfPacketCallback = unsafe extern "C" fn(
     user_data: *mut c_void,
 );
 
+#[repr(C)]
+pub struct FfMediaInfo {
+    pub duration_secs: f64,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub audio_tracks: u32,
+    pub video_codec: [c_char; 32],
+    pub audio_titles: [[c_char; 64]; 8],
+}
+
 extern "C" {
     pub fn ff_bridge_init_logging();
 
@@ -193,6 +204,22 @@ extern "C" {
 
     pub fn ff_muxer_close(
         muxer: *mut FfMuxer,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
+
+    pub fn ff_probe_media_info(
+        input_path_utf8: *const c_char,
+        out_info: *mut FfMediaInfo,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
+
+    pub fn ff_generate_thumbnail_bmp(
+        input_path_utf8: *const c_char,
+        output_bmp_utf8: *const c_char,
+        thumb_width: u32,
+        thumb_height: u32,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> i32;

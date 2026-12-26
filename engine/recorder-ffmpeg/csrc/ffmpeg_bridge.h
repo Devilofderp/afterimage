@@ -204,6 +204,32 @@ int32_t ff_muxer_close(
     size_t err_buf_len
 );
 
+typedef struct FfMediaInfo {
+    double duration_secs;
+    double fps;
+    uint32_t width;
+    uint32_t height;
+    uint32_t audio_tracks;
+    char video_codec[32];
+    char audio_titles[FF_MAX_AUDIO_TRACKS][64];
+} FfMediaInfo;
+
+int32_t ff_probe_media_info(
+    const char *input_path_utf8,
+    FfMediaInfo *out_info,
+    char *err_buf,
+    size_t err_buf_len
+);
+
+int32_t ff_generate_thumbnail_bmp(
+    const char *input_path_utf8,
+    const char *output_bmp_utf8,
+    uint32_t thumb_width,
+    uint32_t thumb_height,
+    char *err_buf,
+    size_t err_buf_len
+);
+
 #ifdef __cplusplus
 }
 #endif

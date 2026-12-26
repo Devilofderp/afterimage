@@ -12,3 +12,6 @@ test-output/
 test-output-release/
 .vs/
 *.user
+app/**/bin/
+app/**/obj/
+dist/

@@ -752,3 +752,96 @@ impl Drop for MkvMuxer {
         }
     }
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MediaFileInfo {
+    pub duration_secs: f64,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub audio_tracks: u32,
+    pub video_codec: String,
+    pub audio_titles: Vec<String>,
+}
+
+pub fn probe_media_file(path: &Path) -> Result<MediaFileInfo> {
+    init_logging_once();
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| anyhow!("Non-UTF8 media path: {}", path.display()))?;
+    let c_path = CString::new(path_str)?;
+    let mut info: ffi::FfMediaInfo = unsafe { std::mem::zeroed() };
+    let mut err_buf = [0 as c_char; 512];
+    let ret = unsafe {
+        ffi::ff_probe_media_info(
+            c_path.as_ptr(),
+            &mut info,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if ret < 0 {
+        return Err(anyhow!("{}", read_err_buf(&err_buf)));
+    }
+    let video_codec = unsafe {
+        CStr::from_ptr(info.video_codec.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let count = (info.audio_tracks as usize).min(8);
+    let mut audio_titles = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = unsafe {
+            CStr::from_ptr(info.audio_titles[i].as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        };
+        audio_titles.push(t);
+    }
+    Ok(MediaFileInfo {
+        duration_secs: info.duration_secs,
+        fps: info.fps,
+        width: info.width,
+        height: info.height,
+        audio_tracks: info.audio_tracks,
+        video_codec,
+        audio_titles,
+    })
+}
+
+pub fn generate_thumbnail_bmp(
+    input_media: &Path,
+    output_bmp: &Path,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    init_logging_once();
+    if let Some(parent) = output_bmp.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let in_str = input_media
+        .to_str()
+        .ok_or_else(|| anyhow!("Non-UTF8 input path: {}", input_media.display()))?;
+    let out_str = output_bmp
+        .to_str()
+        .ok_or_else(|| anyhow!("Non-UTF8 output path: {}", output_bmp.display()))?;
+    let c_in = CString::new(in_str)?;
+    let c_out = CString::new(out_str)?;
+    let mut err_buf = [0 as c_char; 512];
+    let ret = unsafe {
+        ffi::ff_generate_thumbnail_bmp(
+            c_in.as_ptr(),
+            c_out.as_ptr(),
+            width,
+            height,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if ret != 0 {
+        return Err(anyhow!("{}", read_err_buf(&err_buf)));
+    }
+    Ok(())
+}

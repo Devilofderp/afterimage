@@ -1,0 +1,456 @@
+use parking_lot::Mutex;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+    WM_USER, WNDCLASSW,
+};
+use windows_core::PCWSTR;
+
+const WM_TRAY_ICON: u32 = WM_USER + 100;
+const WM_TRAY_UPDATE: u32 = WM_USER + 101;
+const WM_TRAY_BALLOON: u32 = WM_USER + 102;
+const TRAY_UID: u32 = 0x5245;
+
+const CMD_OPEN_UI: usize = 1001;
+const CMD_TOGGLE_RECORD: usize = 1002;
+const CMD_CLIP_15: usize = 1010;
+const CMD_CLIP_30: usize = 1011;
+const CMD_CLIP_60: usize = 1012;
+const CMD_CLIP_120: usize = 1013;
+const CMD_CLIP_300: usize = 1014;
+const CMD_TOGGLE_DESKTOP: usize = 1020;
+const CMD_TOGGLE_OVERLAYS: usize = 1021;
+const CMD_EXIT_ENGINE: usize = 1099;
+
+#[derive(Debug, Clone)]
+pub enum TrayCommand {
+    OpenApp,
+    ToggleRecording,
+    SaveClip(u32),
+    ToggleDesktopMode,
+    ToggleOverlays,
+    ExitEngine,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrayVisualState {
+    pub is_recording: bool,
+    pub tooltip: String,
+    pub desktop_fallback_enabled: bool,
+    pub include_overlays: bool,
+}
+
+struct SharedTrayState {
+    visual: Mutex<TrayVisualState>,
+    balloon: Mutex<Option<(String, String)>>,
+    tx: Mutex<Option<Sender<TrayCommand>>>,
+}
+
+static SHARED_TRAY: OnceLock<Arc<SharedTrayState>> = OnceLock::new();
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn copy_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+    dst.fill(0);
+    for (i, ch) in text.encode_utf16().take(N.saturating_sub(1)).enumerate() {
+        dst[i] = ch;
+    }
+}
+
+/// Creates a crisp 32x32 obsidian-crimson tray icon in memory (zero external .ico files needed).
+unsafe fn create_tray_icon(recording: bool) -> HICON {
+    const W: i32 = 32;
+    const H: i32 = 32;
+    let mut bgra = vec![0u8; (W * H * 4) as usize];
+    let cx = 15.5f32;
+    let cy = 15.5f32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * W + x) * 4) as usize;
+            if dist <= 14.5 {
+                if dist >= 11.8 {
+                    // Sharp crimson outer ring
+                    bgra[idx] = 0x26; // B
+                    bgra[idx + 1] = 0x26; // G
+                    bgra[idx + 2] = 0xDC; // R
+                    bgra[idx + 3] = 0xFF;
+                } else if recording && dist <= 6.8 {
+                    // Bright live crimson recording dot
+                    bgra[idx] = 0x44;
+                    bgra[idx + 1] = 0x44;
+                    bgra[idx + 2] = 0xEF;
+                    bgra[idx + 3] = 0xFF;
+                } else if !recording && dist <= 5.0 {
+                    // Muted steel center dot when idle
+                    bgra[idx] = 0xA8;
+                    bgra[idx + 1] = 0x9C;
+                    bgra[idx + 2] = 0x94;
+                    bgra[idx + 3] = 0xFF;
+                } else {
+                    // Obsidian interior (#0D0E12)
+                    bgra[idx] = 0x12;
+                    bgra[idx + 1] = 0x0E;
+                    bgra[idx + 2] = 0x0D;
+                    bgra[idx + 3] = 0xFF;
+                }
+            }
+        }
+    }
+
+    let color_bmp = CreateBitmap(W, H, 1, 32, Some(bgra.as_ptr() as *const _));
+    let mask_bytes = vec![0u8; (W * H / 8) as usize];
+    let mask_bmp = CreateBitmap(W, H, 1, 1, Some(mask_bytes.as_ptr() as *const _));
+
+    let ii = ICONINFO {
+        fIcon: true.into(),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let hicon = CreateIconIndirect(&ii).unwrap_or_default();
+    let _ = DeleteObject(color_bmp.into());
+    let _ = DeleteObject(mask_bmp.into());
+    hicon
+}
+
+struct TrayIcons {
+    idle_raw: isize,
+    recording_raw: isize,
+}
+
+static TRAY_ICONS: OnceLock<Mutex<Option<TrayIcons>>> = OnceLock::new();
+
+unsafe fn tray_icon_handle(recording: bool) -> HICON {
+    let slot = TRAY_ICONS.get_or_init(|| {
+        Mutex::new(Some(TrayIcons {
+            idle_raw: create_tray_icon(false).0 as isize,
+            recording_raw: create_tray_icon(true).0 as isize,
+        }))
+    });
+    if let Some(icons) = slot.lock().as_ref() {
+        let raw = if recording {
+            icons.recording_raw
+        } else {
+            icons.idle_raw
+        };
+        HICON(raw as *mut _)
+    } else {
+        HICON::default()
+    }
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let vis = SHARED_TRAY
+        .get()
+        .map(|s| s.visual.lock().clone())
+        .unwrap_or_default();
+
+    let add_item = |id: usize, label: &str, checked: Option<bool>| {
+        let wide = to_wide_null(label);
+        let mut flags = MF_STRING;
+        if let Some(c) = checked {
+            flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
+        }
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
+    };
+
+    add_item(CMD_OPEN_UI, "Open Game Recorder", None);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(
+        CMD_TOGGLE_RECORD,
+        if vis.is_recording {
+            "Stop Recording"
+        } else {
+            "Start Desktop Recording"
+        },
+        None,
+    );
+    add_item(CMD_CLIP_15, "Save Clip (15s)", None);
+    add_item(CMD_CLIP_30, "Save Clip (30s)", None);
+    add_item(CMD_CLIP_60, "Save Clip (1m)", None);
+    add_item(CMD_CLIP_120, "Save Clip (2m)", None);
+    add_item(CMD_CLIP_300, "Save Clip (5m)", None);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(
+        CMD_TOGGLE_DESKTOP,
+        "Auto Desktop Fallback",
+        Some(vis.desktop_fallback_enabled),
+    );
+    add_item(
+        CMD_TOGGLE_OVERLAYS,
+        "Include Third-Party Overlays",
+        Some(vis.include_overlays),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(CMD_EXIT_ENGINE, "Exit Recorder Engine", None);
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, Some(0), hwnd, None);
+    let _ = DestroyMenu(menu);
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY_ICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_RBUTTONUP {
+                show_tray_context_menu(hwnd);
+            } else if ev == WM_LBUTTONDBLCLK {
+                if let Some(shared) = SHARED_TRAY.get() {
+                    if let Some(tx) = shared.tx.lock().as_ref() {
+                        let _ = tx.send(TrayCommand::OpenApp);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_UPDATE => {
+            if let Some(shared) = SHARED_TRAY.get() {
+                let vis = shared.visual.lock().clone();
+                let mut nid = NOTIFYICONDATAW::default();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = TRAY_UID;
+                nid.uFlags = NIF_ICON | NIF_TIP;
+                nid.hIcon = tray_icon_handle(vis.is_recording);
+                copy_wide_fixed(&mut nid.szTip, &vis.tooltip);
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_BALLOON => {
+            if let Some(shared) = SHARED_TRAY.get() {
+                if let Some((title, body)) = shared.balloon.lock().take() {
+                    let mut nid = NOTIFYICONDATAW::default();
+                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = TRAY_UID;
+                    nid.uFlags = NIF_INFO;
+                    nid.dwInfoFlags = NIIF_INFO;
+                    copy_wide_fixed(&mut nid.szInfoTitle, &title);
+                    copy_wide_fixed(&mut nid.szInfo, &body);
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd_id = wparam.0 & 0xFFFF;
+            let cmd = match cmd_id {
+                CMD_OPEN_UI => Some(TrayCommand::OpenApp),
+                CMD_TOGGLE_RECORD => Some(TrayCommand::ToggleRecording),
+                CMD_CLIP_15 => Some(TrayCommand::SaveClip(15)),
+                CMD_CLIP_30 => Some(TrayCommand::SaveClip(30)),
+                CMD_CLIP_60 => Some(TrayCommand::SaveClip(60)),
+                CMD_CLIP_120 => Some(TrayCommand::SaveClip(120)),
+                CMD_CLIP_300 => Some(TrayCommand::SaveClip(300)),
+                CMD_TOGGLE_DESKTOP => Some(TrayCommand::ToggleDesktopMode),
+                CMD_TOGGLE_OVERLAYS => Some(TrayCommand::ToggleOverlays),
+                CMD_EXIT_ENGINE => Some(TrayCommand::ExitEngine),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                if let Some(shared) = SHARED_TRAY.get() {
+                    if let Some(tx) = shared.tx.lock().as_ref() {
+                        let _ = tx.send(c);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Manages the persistent Windows System Tray icon for `recorder-engine.exe`.
+pub struct TrayController {
+    rx: Receiver<TrayCommand>,
+    hwnd_raw: isize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TrayController {
+    pub fn start() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let shared = SHARED_TRAY.get_or_init(|| {
+            Arc::new(SharedTrayState {
+                visual: Mutex::new(TrayVisualState {
+                    is_recording: false,
+                    tooltip: "Game Recorder — Ready".to_string(),
+                    desktop_fallback_enabled: false,
+                    include_overlays: false,
+                }),
+                balloon: Mutex::new(None),
+                tx: Mutex::new(None),
+            })
+        });
+        *shared.tx.lock() = Some(tx);
+
+        let (hwnd_tx, hwnd_rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("tray-icon-thread".to_string())
+            .spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                let class_name = to_wide_null("GameRecorderTrayHiddenWnd");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(tray_wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let Ok(hwnd) = CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(class_name.as_ptr()),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance.into()),
+                    None,
+                ) else {
+                    let _ = hwnd_tx.send(0isize);
+                    return;
+                };
+
+                let mut nid = NOTIFYICONDATAW::default();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = TRAY_UID;
+                nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                nid.uCallbackMessage = WM_TRAY_ICON;
+                nid.hIcon = tray_icon_handle(false);
+                copy_wide_fixed(&mut nid.szTip, "Game Recorder — Ready");
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+                let _ = hwnd_tx.send(hwnd.0 as isize);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if let Some(slot) = TRAY_ICONS.get() {
+                    if let Some(icons) = slot.lock().take() {
+                        let _ = DestroyIcon(HICON(icons.idle_raw as *mut _));
+                        let _ = DestroyIcon(HICON(icons.recording_raw as *mut _));
+                    }
+                }
+            })
+            .ok();
+
+        let hwnd_raw = hwnd_rx.recv().unwrap_or(0);
+        Self {
+            rx,
+            hwnd_raw,
+            thread,
+        }
+    }
+
+    pub fn update_state(&self, state: TrayVisualState) {
+        if let Some(shared) = SHARED_TRAY.get() {
+            *shared.visual.lock() = state;
+        }
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd_raw as *mut _)),
+                    WM_TRAY_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        if let Some(shared) = SHARED_TRAY.get() {
+            *shared.balloon.lock() = Some((title.to_string(), body.to_string()));
+        }
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd_raw as *mut _)),
+                    WM_TRAY_BALLOON,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn drain_commands(&self) -> Vec<TrayCommand> {
+        let mut out = Vec::new();
+        while let Ok(c) = self.rx.try_recv() {
+            out.push(c);
+        }
+        out
+    }
+}
+
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        if let Some(shared) = SHARED_TRAY.get() {
+            *shared.tx.lock() = None;
+        }
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd_raw as *mut _)),
+                    WM_DESTROY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                let _ = DestroyWindow(HWND(self.hwnd_raw as *mut _));
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}

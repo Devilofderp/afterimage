@@ -3,6 +3,10 @@ name = "recorder-engine"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "recorder-engine"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
@@ -22,6 +26,7 @@ windows = { workspace = true, features = [
     "Win32_Media_Audio",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Power",

@@ -1,0 +1,704 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::Result;
+use chrono::Local;
+use parking_lot::Mutex;
+use recorder_audio::{enumerate_capture_devices, enumerate_render_devices};
+use recorder_capture::{ensure_winrt_initialized, GpuContext};
+use recorder_core::{
+    clips_dir, default_database_path, default_thumbnails_dir, enumerate_monitors,
+    enumerate_windows, format_clip_filename, sessions_dir, KeyboardOverlayStyle, RecorderConfig,
+};
+use recorder_engine::{
+    enforce_storage_cleanup, ensure_storage_writable, is_start_with_windows_enabled,
+    play_clip_saved_chime, prepare_clip_write, set_start_with_windows, write_clip_snapshot,
+    AutoRecorder, GlobalHotkeyManager, IpcResponse, IpcServer, NewRecordingEntry, PendingIpcCall,
+    RecorderDb, RecordingKind, SharedReplayBuffer, TrayCommand, TrayController, TrayVisualState,
+    MIN_REQUIRED_FREE_BYTES,
+};
+use recorder_ffmpeg::{generate_thumbnail_bmp, probe_media_file, FfmpegHwDevice};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing_subscriber::EnvFilter;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows_core::HSTRING;
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+struct ClipCompletedMsg {
+    entry: NewRecordingEntry,
+    toast_title: String,
+    toast_body: String,
+}
+
+fn hash_path_for_thumb(path: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().to_ascii_lowercase().hash(&mut h);
+    format!("thumb_{:016x}.bmp", h.finish())
+}
+
+fn spawn_thumbnail_job(media_path: PathBuf, thumb_dir: PathBuf, tx_done: Sender<(PathBuf, PathBuf)>) {
+    let _ = std::thread::Builder::new()
+        .name("thumb-gen".to_string())
+        .spawn(move || {
+            let out = thumb_dir.join(hash_path_for_thumb(&media_path));
+            if out.exists() {
+                let _ = tx_done.send((media_path, out));
+                return;
+            }
+            if generate_thumbnail_bmp(&media_path, &out, 320, 180).is_ok() && out.exists() {
+                let _ = tx_done.send((media_path, out));
+            }
+        });
+}
+
+fn sync_disk_folder_into_db(db: &RecorderDb, output_base: &Path) {
+    let _ = db.prune_missing_files();
+    let existing: HashSet<String> = db
+        .list_recordings(None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.file_path.to_ascii_lowercase())
+        .collect();
+
+    let scan_dirs = [
+        (sessions_dir(output_base), RecordingKind::Session),
+        (clips_dir(output_base), RecordingKind::Clip),
+    ];
+
+    for (dir, kind) in scan_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "mkv" | "mp4") {
+                continue;
+            }
+            let key = path.to_string_lossy().to_ascii_lowercase();
+            if existing.contains(&key) {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.len() < 4096 {
+                continue;
+            }
+            let Ok(info) = probe_media_file(&path) else {
+                continue;
+            };
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Recording".to_string());
+            let game_name = stem
+                .split("_clip_")
+                .next()
+                .unwrap_or(&stem)
+                .split("_20")
+                .next()
+                .unwrap_or(&stem)
+                .replace('_', " ")
+                .trim()
+                .to_string();
+            let started_at = meta
+                .modified()
+                .ok()
+                .map(|t| {
+                    let dt: chrono::DateTime<Local> = t.into();
+                    dt.to_rfc3339()
+                })
+                .unwrap_or_else(|| Local::now().to_rfc3339());
+            let _ = db.upsert_recording(&NewRecordingEntry {
+                file_path: path,
+                kind,
+                game_name: if game_name.is_empty() {
+                    "Recording".to_string()
+                } else {
+                    game_name
+                },
+                started_at,
+                ended_at: None,
+                duration_secs: info.duration_secs,
+                file_size_bytes: meta.len(),
+                width: info.width,
+                height: info.height,
+                fps: info.fps.round().max(1.0) as u32,
+                codec: info.video_codec,
+                audio_tracks: info.audio_tracks,
+                thumbnail_path: None,
+            });
+        }
+    }
+}
+
+fn launch_desktop_app() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidates = [
+                dir.join("GameRecorder.exe"),
+                dir.join("..\\..\\app\\GameRecorder.App\\bin\\Release\\net10.0-windows\\GameRecorder.exe"),
+                dir.join("..\\..\\app\\GameRecorder.App\\bin\\Debug\\net10.0-windows\\GameRecorder.exe"),
+            ];
+            for c in candidates {
+                if c.is_file() {
+                    let _ = std::process::Command::new(c).spawn();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn probe_hardware_json() -> Value {
+    let gpu_res = GpuContext::new();
+    let monitors = enumerate_monitors().unwrap_or_default();
+    let mon_json: Vec<Value> = monitors
+        .iter()
+        .map(|m| {
+            json!({
+                "device_name": m.device_name,
+                "is_primary": m.is_primary,
+                "width": m.width(),
+                "height": m.height(),
+                "left": m.bounds.left,
+                "top": m.bounds.top,
+            })
+        })
+        .collect();
+
+    match gpu_res {
+        Ok(gpu) => {
+            let encoders = FfmpegHwDevice::from_d3d11_device(&gpu.device)
+                .map(|hw| hw.probe_encoders())
+                .unwrap_or_default();
+            json!({
+                "adapter_name": gpu.adapter_name,
+                "dedicated_vram_mb": gpu.dedicated_vram_mb,
+                "encoders": encoders,
+                "monitors": mon_json,
+            })
+        }
+        Err(e) => json!({
+            "adapter_name": format!("GPU probe error: {}", e),
+            "dedicated_vram_mb": 0,
+            "encoders": [],
+            "monitors": mon_json,
+        }),
+    }
+}
+
+fn trigger_save_clip(
+    auto: &mut AutoRecorder,
+    replay: &SharedReplayBuffer,
+    duration_secs: u32,
+    clip_done_tx: &Sender<ClipCompletedMsg>,
+    tray: &TrayController,
+) -> Result<String> {
+    let cfg = auto.config().clone();
+    if !cfg.recording.enable_hotkey_clips {
+        anyhow::bail!("Hotkey clips / replay buffer is disabled in Settings");
+    }
+    let Some(pipe) = auto.pipeline() else {
+        anyhow::bail!("No active recording or replay buffer running yet");
+    };
+
+    let base_dir = cfg.storage.resolved_output_dir();
+    ensure_storage_writable(&base_dir, MIN_REQUIRED_FREE_BYTES)?;
+
+    let active_label = pipe.active_source_label().to_string();
+    let fname = format_clip_filename(&active_label, duration_secs);
+    let out_path = clips_dir(&base_dir).join(fname);
+
+    let (muxer, snap, snap_ms) = prepare_clip_write(pipe, replay, duration_secs, &out_path)?;
+    let width = pipe.video_config().width;
+    let height = pipe.video_config().height;
+    let fps = pipe.video_config().fps;
+    let codec = pipe.encoder_name().to_string();
+    let play_chime = cfg.hotkeys.sound_confirmation;
+    let show_toast = cfg.hotkeys.toast_confirmation;
+    let tx = clip_done_tx.clone();
+
+    if play_chime {
+        play_clip_saved_chime();
+    }
+
+    let out_display = out_path.to_string_lossy().into_owned();
+    let _ = std::thread::Builder::new()
+        .name("clip-writer".to_string())
+        .spawn(move || {
+            match write_clip_snapshot(muxer, snap, snap_ms) {
+                Ok(info) => {
+                    let now = Local::now().to_rfc3339();
+                    let thumb_dir = default_thumbnails_dir();
+                    let thumb_out = thumb_dir.join(hash_path_for_thumb(&info.path));
+                    let thumb = if generate_thumbnail_bmp(&info.path, &thumb_out, 320, 180).is_ok()
+                    {
+                        Some(thumb_out)
+                    } else {
+                        None
+                    };
+                    let entry = NewRecordingEntry {
+                        file_path: info.path.clone(),
+                        kind: RecordingKind::Clip,
+                        game_name: info.source_label.clone(),
+                        started_at: now.clone(),
+                        ended_at: Some(now),
+                        duration_secs: info.duration_secs,
+                        file_size_bytes: info.file_size_bytes,
+                        width,
+                        height,
+                        fps,
+                        codec,
+                        audio_tracks: info.audio_tracks,
+                        thumbnail_path: thumb,
+                    };
+                    let body = format!(
+                        "Saved {:.0}s clip for {} ({:.1} MB)",
+                        info.duration_secs,
+                        info.source_label,
+                        info.file_size_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    let _ = tx.send(ClipCompletedMsg {
+                        entry,
+                        toast_title: if show_toast {
+                            "Clip Saved".to_string()
+                        } else {
+                            String::new()
+                        },
+                        toast_body: body,
+                    });
+                }
+                Err(e) => {
+                    tracing::error!("Failed to write clip MP4: {}", e);
+                }
+            }
+        });
+
+    if show_toast {
+        tray.show_balloon("Saving Clip...", &format!("Capturing last {}s of {}", duration_secs, active_label));
+    }
+    auto.set_notification(Some(format!("Saving {}s clip ({})...", duration_secs, active_label)));
+    Ok(out_display)
+}
+
+fn handle_ipc_call(
+    call: PendingIpcCall,
+    auto: &mut AutoRecorder,
+    replay: &SharedReplayBuffer,
+    hotkeys: &GlobalHotkeyManager,
+    tray: &TrayController,
+    clip_done_tx: &Sender<ClipCompletedMsg>,
+    thumb_done_tx: &Sender<(PathBuf, PathBuf)>,
+    thumbs_in_flight: &mut HashSet<String>,
+    cached_hw: &mut Option<Value>,
+    should_exit: &mut bool,
+) {
+    let id = call.req.id;
+    let params = call.req.params;
+    let resp = match call.req.method.as_str() {
+        "GetStatus" => {
+            let rb = replay.stats();
+            let snap = auto.status_snapshot(rb.buffered_secs, rb.used_bytes as f64 / (1024.0 * 1024.0));
+            IpcResponse::ok(id, serde_json::to_value(snap).unwrap_or(Value::Null))
+        }
+        "GetConfig" => {
+            let mut cfg = auto.config().clone();
+            cfg.general.start_with_windows = is_start_with_windows_enabled();
+            IpcResponse::ok(id, serde_json::to_value(cfg).unwrap_or(Value::Null))
+        }
+        "UpdateConfig" => match serde_json::from_value::<RecorderConfig>(params) {
+            Ok(new_cfg) => {
+                if let Err(e) = new_cfg.video.validate() {
+                    IpcResponse::err(id, e.to_string())
+                } else {
+                    if let Err(e) = new_cfg.save_default() {
+                        IpcResponse::err(id, format!("Failed to save config: {}", e))
+                    } else {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = set_start_with_windows(new_cfg.general.start_with_windows, &exe);
+                        }
+                        hotkeys.update_bindings(new_cfg.hotkeys.bindings.clone());
+                        replay.set_limits(
+                            new_cfg.video.fps,
+                            300,
+                            (new_cfg.hotkeys.replay_buffer_max_mb as usize) * 1024 * 1024,
+                        );
+                        auto.update_config(new_cfg.clone());
+                        IpcResponse::ok(id, serde_json::to_value(new_cfg).unwrap_or(Value::Null))
+                    }
+                }
+            }
+            Err(e) => IpcResponse::err(id, format!("Invalid config JSON: {}", e)),
+        },
+        "ProbeHardware" => {
+            let refresh = params
+                .get("refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if refresh || cached_hw.is_none() {
+                *cached_hw = Some(probe_hardware_json());
+            }
+            IpcResponse::ok(id, cached_hw.clone().unwrap_or(Value::Null))
+        }
+        "ListAudioDevices" => {
+            let capture = enumerate_capture_devices().unwrap_or_default();
+            let render = enumerate_render_devices().unwrap_or_default();
+            IpcResponse::ok(id, json!({ "capture": capture, "render": render }))
+        }
+        "ListWindows" => {
+            let wins = enumerate_windows().unwrap_or_default();
+            let list: Vec<Value> = wins
+                .into_iter()
+                .map(|w| {
+                    json!({
+                        "hwnd": w.hwnd_raw,
+                        "pid": w.pid,
+                        "title": w.title,
+                        "exe_name": w.exe_name,
+                        "width": w.bounds.width(),
+                        "height": w.bounds.height(),
+                        "is_minimized": w.is_minimized,
+                    })
+                })
+                .collect();
+            IpcResponse::ok(id, json!(list))
+        }
+        "ListRecordings" => {
+            let scan_disk = params
+                .get("scan_disk")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if scan_disk {
+                sync_disk_folder_into_db(auto.db(), &auto.config().storage.resolved_output_dir());
+            }
+            let kind_filter = params.get("kind").and_then(|v| v.as_str()).map(RecordingKind::parse);
+            match auto.db().list_recordings(kind_filter) {
+                Ok(recs) => {
+                    let thumb_dir = default_thumbnails_dir();
+                    for rec in &recs {
+                        let missing_thumb = rec
+                            .thumbnail_path
+                            .as_ref()
+                            .map(|p| !Path::new(p).exists())
+                            .unwrap_or(true);
+                        if missing_thumb && thumbs_in_flight.insert(rec.file_path.clone()) {
+                            spawn_thumbnail_job(
+                                PathBuf::from(&rec.file_path),
+                                thumb_dir.clone(),
+                                thumb_done_tx.clone(),
+                            );
+                        }
+                    }
+                    IpcResponse::ok(id, serde_json::to_value(recs).unwrap_or(Value::Null))
+                }
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
+        "ProbeMedia" => {
+            let path = params
+                .get("file_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match probe_media_file(Path::new(path)) {
+                Ok(info) => IpcResponse::ok(id, serde_json::to_value(info).unwrap_or(Value::Null)),
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
+        "DeleteRecording" => {
+            let rec_id = params.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let delete_file = params
+                .get("delete_file")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match auto.db().delete_recording_by_id(rec_id) {
+                Ok(Some(rec)) => {
+                    if delete_file {
+                        let _ = std::fs::remove_file(&rec.file_path);
+                    }
+                    if let Some(tp) = rec.thumbnail_path {
+                        let _ = std::fs::remove_file(tp);
+                    }
+                    IpcResponse::ok(id, json!({ "deleted": true }))
+                }
+                Ok(None) => IpcResponse::err(id, "Recording not found"),
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
+        "TogglePinRecording" => {
+            let rec_id = params.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let pinned = params
+                .get("pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match auto.db().set_recording_pinned(rec_id, pinned) {
+                Ok(()) => IpcResponse::ok(id, json!({ "pinned": pinned })),
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
+        "GetPlaytimeStats" => {
+            let games = auto.db().list_game_playtime().unwrap_or_default();
+            let recent = auto.db().list_recent_play_sessions(40).unwrap_or_default();
+            IpcResponse::ok(id, json!({ "games": games, "recent_sessions": recent }))
+        }
+        "StartDesktopRecording" => {
+            auto.start_manual_desktop();
+            IpcResponse::ok(id, json!({ "started": true }))
+        }
+        "StopRecording" => match auto.stop_all_recording() {
+            Ok(()) => IpcResponse::ok(id, json!({ "stopped": true })),
+            Err(e) => IpcResponse::err(id, e.to_string()),
+        },
+        "SaveClip" => {
+            let dur = params
+                .get("duration_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30) as u32;
+            match trigger_save_clip(auto, replay, dur, clip_done_tx, tray) {
+                Ok(path) => IpcResponse::ok(id, json!({ "path": path, "duration_secs": dur })),
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
+        "ToggleDesktopMode" => {
+            let mut cfg = auto.config().clone();
+            cfg.recording.desktop_fallback_enabled = !cfg.recording.desktop_fallback_enabled;
+            let _ = cfg.save_default();
+            let val = cfg.recording.desktop_fallback_enabled;
+            auto.update_config(cfg);
+            IpcResponse::ok(id, json!({ "desktop_fallback_enabled": val }))
+        }
+        "ToggleOverlays" => {
+            let mut cfg = auto.config().clone();
+            cfg.overlays.include_third_party_overlays = !cfg.overlays.include_third_party_overlays;
+            let _ = cfg.save_default();
+            let val = cfg.overlays.include_third_party_overlays;
+            auto.update_config(cfg);
+            IpcResponse::ok(id, json!({ "include_third_party_overlays": val }))
+        }
+        "ToggleKeyboardOnScreen" => {
+            let mut cfg = auto.config().clone();
+            cfg.keyboard_overlay.show_on_screen = !cfg.keyboard_overlay.show_on_screen;
+            let _ = cfg.save_default();
+            let val = cfg.keyboard_overlay.show_on_screen;
+            auto.update_config(cfg);
+            IpcResponse::ok(id, json!({ "show_on_screen": val }))
+        }
+        "ToggleKeyboardBurnIn" => {
+            let mut cfg = auto.config().clone();
+            cfg.keyboard_overlay.burn_into_recording = !cfg.keyboard_overlay.burn_into_recording;
+            let _ = cfg.save_default();
+            let val = cfg.keyboard_overlay.burn_into_recording;
+            auto.update_config(cfg);
+            IpcResponse::ok(id, json!({ "burn_into_recording": val }))
+        }
+        "SetKeyboardStyle" => {
+            let style_str = params
+                .get("style")
+                .and_then(|v| v.as_str())
+                .unwrap_or("obsidian_crimson");
+            let style = match style_str {
+                "minimal_glass" => KeyboardOverlayStyle::MinimalGlass,
+                "compact_keys" => KeyboardOverlayStyle::CompactKeys,
+                _ => KeyboardOverlayStyle::ObsidianCrimson,
+            };
+            let mut cfg = auto.config().clone();
+            cfg.keyboard_overlay.style = style;
+            let _ = cfg.save_default();
+            auto.update_config(cfg);
+            IpcResponse::ok(id, json!({ "style": style }))
+        }
+        "TriggerCleanup" => match enforce_storage_cleanup(&auto.config().storage, auto.db(), None) {
+            Ok(rep) => IpcResponse::ok(
+                id,
+                json!({
+                    "deleted_count": rep.deleted_files.len(),
+                    "freed_bytes": rep.freed_bytes,
+                }),
+            ),
+            Err(e) => IpcResponse::err(id, e.to_string()),
+        },
+        "ShutdownEngine" => {
+            *should_exit = true;
+            IpcResponse::ok(id, json!({ "shutting_down": true }))
+        }
+        other => IpcResponse::err(id, format!("Unknown IPC method '{}'", other)),
+    };
+    let _ = call.reply_tx.send(resp);
+}
+
+fn main() -> Result<()> {
+    init_tracing();
+    ensure_winrt_initialized();
+
+    // Ensure only one background recorder engine runs per user session.
+    let mutex_name = HSTRING::from("Local\\GameRecorderEngineSingleton_v1");
+    let single_mutex = unsafe { CreateMutexW(None, false, &mutex_name) };
+    if let Ok(handle) = single_mutex {
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Ok(());
+        }
+    }
+
+    let cfg = RecorderConfig::load_default().unwrap_or_default();
+    let db = RecorderDb::open(&default_database_path())?;
+    sync_disk_folder_into_db(&db, &cfg.storage.resolved_output_dir());
+
+    let replay = SharedReplayBuffer::new(
+        cfg.video.fps,
+        300,
+        (cfg.hotkeys.replay_buffer_max_mb as usize) * 1024 * 1024,
+    );
+    let hotkeys = GlobalHotkeyManager::start(cfg.hotkeys.bindings.clone());
+    let tray = TrayController::start();
+    let fast_status: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let ipc = IpcServer::start(Arc::clone(&fast_status));
+
+    let mut auto = AutoRecorder::new(cfg, db);
+    let (clip_done_tx, clip_done_rx): (Sender<ClipCompletedMsg>, Receiver<ClipCompletedMsg>) =
+        mpsc::channel();
+    let (thumb_done_tx, thumb_done_rx): (Sender<(PathBuf, PathBuf)>, Receiver<(PathBuf, PathBuf)>) =
+        mpsc::channel();
+    let mut thumbs_in_flight: HashSet<String> = HashSet::new();
+    let mut cached_hw: Option<Value> = None;
+
+    let mut should_exit = false;
+    let mut last_status_pub = Instant::now() - Duration::from_secs(1);
+    let mut last_tray_recording = false;
+
+    while !should_exit {
+        let obs_factory = || replay.make_observer();
+        if let Err(e) = auto.tick(Some(&obs_factory)) {
+            tracing::warn!("Engine tick warning: {}", e);
+        }
+
+        // Drain completed clip writes from background threads.
+        while let Ok(done) = clip_done_rx.try_recv() {
+            let _ = auto.db().upsert_recording(&done.entry);
+            auto.set_notification(Some(done.toast_body.clone()));
+            if !done.toast_title.is_empty() && auto.config().general.show_tray_notifications {
+                tray.show_balloon(&done.toast_title, &done.toast_body);
+            }
+        }
+
+        // Drain completed thumbnail jobs and persist paths to SQLite.
+        while let Ok((media_path, thumb_path)) = thumb_done_rx.try_recv() {
+            let key = media_path.to_string_lossy().into_owned();
+            thumbs_in_flight.remove(&key);
+            if let Ok(recs) = auto.db().list_recordings(None) {
+                if let Some(r) = recs.iter().find(|r| r.file_path.eq_ignore_ascii_case(&key)) {
+                    let _ = auto.db().set_recording_thumbnail(r.id, &thumb_path);
+                }
+            }
+        }
+
+        // Handle global clip hotkeys.
+        for trig in hotkeys.drain_triggers() {
+            if let Err(e) = trigger_save_clip(&mut auto, &replay, trig.duration_secs, &clip_done_tx, &tray) {
+                tracing::warn!("Clip hotkey ({}) failed: {}", trig.display, e);
+                auto.set_warning(Some(e.to_string()));
+            }
+        }
+
+        // Handle system tray commands.
+        for cmd in tray.drain_commands() {
+            match cmd {
+                TrayCommand::OpenApp => launch_desktop_app(),
+                TrayCommand::ToggleRecording => {
+                    if auto.pipeline().is_some() {
+                        let _ = auto.stop_all_recording();
+                    } else {
+                        auto.start_manual_desktop();
+                    }
+                }
+                TrayCommand::SaveClip(secs) => {
+                    let _ = trigger_save_clip(&mut auto, &replay, secs, &clip_done_tx, &tray);
+                }
+                TrayCommand::ToggleDesktopMode => {
+                    let mut c = auto.config().clone();
+                    c.recording.desktop_fallback_enabled = !c.recording.desktop_fallback_enabled;
+                    let _ = c.save_default();
+                    auto.update_config(c);
+                }
+                TrayCommand::ToggleOverlays => {
+                    let mut c = auto.config().clone();
+                    c.overlays.include_third_party_overlays = !c.overlays.include_third_party_overlays;
+                    let _ = c.save_default();
+                    auto.update_config(c);
+                }
+                TrayCommand::ExitEngine => {
+                    should_exit = true;
+                }
+            }
+        }
+
+        // Handle Named Pipe IPC requests from WPF desktop app.
+        for call in ipc.drain_calls() {
+            handle_ipc_call(
+                call,
+                &mut auto,
+                &replay,
+                &hotkeys,
+                &tray,
+                &clip_done_tx,
+                &thumb_done_tx,
+                &mut thumbs_in_flight,
+                &mut cached_hw,
+                &mut should_exit,
+            );
+        }
+
+        // Refresh fast status snapshot & tray visual state every ~100ms.
+        if last_status_pub.elapsed() >= Duration::from_millis(100) {
+            last_status_pub = Instant::now();
+            let rb = replay.stats();
+            let snap = auto.status_snapshot(
+                rb.buffered_secs,
+                rb.used_bytes as f64 / (1024.0 * 1024.0),
+            );
+            let is_rec = snap.is_recording;
+            if is_rec != last_tray_recording || last_status_pub.elapsed() < Duration::from_millis(10) {
+                last_tray_recording = is_rec;
+                let tooltip = if let Some(src) = &snap.active_source_label {
+                    format!("Game Recorder — Recording {}", src)
+                } else {
+                    "Game Recorder — Ready".to_string()
+                };
+                tray.update_state(TrayVisualState {
+                    is_recording: is_rec,
+                    tooltip,
+                    desktop_fallback_enabled: snap.desktop_fallback_enabled,
+                    include_overlays: snap.include_third_party_overlays,
+                });
+            }
+            *fast_status.lock() = serde_json::to_value(snap).ok();
+        }
+    }
+
+    let _ = auto.stop_all_recording();
+    Ok(())
+}
