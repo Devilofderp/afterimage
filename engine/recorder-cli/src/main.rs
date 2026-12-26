@@ -59,7 +59,8 @@ fn print_usage() {
            verify-all-monitors [--output-dir <dir>] [--duration <secs>]\n\
            verify-audio [--output-dir <dir>] [--duration <secs>]\n\
            verify-auto [--output-dir <dir>]\n\
-           verify-clips [--output-dir <dir>]"
+           verify-clips [--output-dir <dir>]\n\
+           verify-export --input <path> --output <path.mp4> --start <sec> --end <sec>"
     );
 }
 
@@ -749,6 +750,7 @@ fn main() -> Result<()> {
         "verify-audio" => cmd_verify_audio(rest),
         "verify-auto" => cmd_verify_auto(rest),
         "verify-clips" => cmd_verify_clips(rest),
+        "verify-export" => cmd_verify_export(rest),
         "--help" | "-h" | "help" => {
             print_usage();
             Ok(())
@@ -1159,5 +1161,51 @@ fn cmd_verify_clips(args: &[String]) -> Result<()> {
         clip_info.snapshot_ms
     );
     println!("PHASE 4 REPLAY BUFFER & CLIP VERIFICATION PASSED!");
+    Ok(())
+}
+
+fn cmd_verify_export(args: &[String]) -> Result<()> {
+    let input = PathBuf::from(
+        find_arg(args, "--input")
+            .unwrap_or_else(|| "test-output/audio/verify_5track_audio.mkv".to_string()),
+    );
+    let output = PathBuf::from(
+        find_arg(args, "--output")
+            .unwrap_or_else(|| "test-output/export/trimmed_mix.mp4".to_string()),
+    );
+    let start: f64 = find_arg(args, "--start")
+        .as_deref()
+        .unwrap_or("0.50")
+        .parse()?;
+    let end: f64 = find_arg(args, "--end")
+        .as_deref()
+        .unwrap_or("2.75")
+        .parse()?;
+
+    // Track 1 (Full Mix)=0.0, Track 2 (Mic 330Hz)=0.0 muted, Track 3 (Game 523Hz)=1.0,
+    // Track 4 (Voice 784Hz)=0.5, Track 5 (Desktop 1046Hz)=0.0 muted
+    let gains = [0.0f32, 0.0, 1.0, 0.5, 0.0];
+    let t0 = std::time::Instant::now();
+    let mut last_pct = -1i32;
+    recorder_ffmpeg::export_trimmed_mp4(&input, &output, start, end, &gains, |pct| {
+        let p = pct as i32;
+        if p >= last_pct + 25 || p == 100 {
+            last_pct = p;
+            println!("  Export progress: {}%", p);
+        }
+    })?;
+    let elapsed = t0.elapsed().as_secs_f64();
+    let info = recorder_ffmpeg::probe_media_file(&output)?;
+    println!(
+        "Exported {} in {:.2}s | {}x{} @ {:.1}fps {} | dur={:.3}s | audio_tracks={}",
+        output.display(),
+        elapsed,
+        info.width,
+        info.height,
+        info.fps,
+        info.video_codec,
+        info.duration_secs,
+        info.audio_tracks
+    );
     Ok(())
 }

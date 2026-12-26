@@ -114,10 +114,12 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/ffmpeg_bridge.h");
     println!("cargo:rerun-if-changed=csrc/ffmpeg_bridge.c");
     println!("cargo:rerun-if-changed=csrc/ffmpeg_media.c");
+    println!("cargo:rerun-if-changed=csrc/ffmpeg_editor.c");
 
     cc::Build::new()
         .file("csrc/ffmpeg_bridge.c")
         .file("csrc/ffmpeg_media.c")
+        .file("csrc/ffmpeg_editor.c")
         .include("csrc")
         .include(&include_dir)
         .define("COBJMACROS", None)

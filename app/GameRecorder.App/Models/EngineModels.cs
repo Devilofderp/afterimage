@@ -407,6 +407,24 @@ public sealed class MediaFileInfoDto
     public List<string> AudioTitles { get; set; } = new();
 }
 
+public sealed class ExportJobStatusDto
+{
+    [JsonPropertyName("job_id")]
+    public ulong JobId { get; set; }
+
+    [JsonPropertyName("active")]
+    public bool Active { get; set; }
+
+    [JsonPropertyName("percent")]
+    public float Percent { get; set; }
+
+    [JsonPropertyName("output_path")]
+    public string? OutputPath { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+}
+
 // ==================== FULL CONFIG DTO ====================
 
 public sealed class DesktopTargetDto

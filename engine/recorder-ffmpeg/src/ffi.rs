@@ -223,4 +223,17 @@ extern "C" {
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> i32;
+
+    pub fn ff_export_trimmed_mp4(
+        input_path_utf8: *const c_char,
+        output_path_utf8: *const c_char,
+        start_secs: f64,
+        end_secs: f64,
+        audio_track_gains: *const f32,
+        num_audio_gains: u32,
+        progress_cb: Option<unsafe extern "C" fn(f32, *mut c_void)>,
+        user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
 }

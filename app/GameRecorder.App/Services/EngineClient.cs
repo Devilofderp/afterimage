@@ -206,4 +206,29 @@ public sealed class EngineClient
 
     public Task<JsonElement> TriggerCleanupAsync(CancellationToken ct = default) =>
         CallRawAsync("TriggerCleanup", null, 10000, ct);
+
+    public Task<JsonElement> ExportTrimmedClipAsync(
+        string sourcePath,
+        string gameName,
+        double startSecs,
+        double endSecs,
+        float[] audioTrackGains,
+        string? outputPath = null,
+        CancellationToken ct = default) =>
+        CallRawAsync(
+            "ExportTrimmedClip",
+            new
+            {
+                source_path = sourcePath,
+                game_name = gameName,
+                start_secs = startSecs,
+                end_secs = endSecs,
+                audio_track_gains = audioTrackGains,
+                output_path = outputPath,
+            },
+            10000,
+            ct);
+
+    public Task<ExportJobStatusDto> GetExportStatusAsync(CancellationToken ct = default) =>
+        CallAsync<ExportJobStatusDto>("GetExportStatus", null, 3000, ct);
 }

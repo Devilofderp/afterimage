@@ -845,3 +845,68 @@ pub fn generate_thumbnail_bmp(
     }
     Ok(())
 }
+
+/// Frame-accurate trim + multi-track audio mix export into a Discord-compatible H.264/AAC MP4 (`+faststart`).
+/// Never modifies the source recording file.
+pub fn export_trimmed_mp4<F>(
+    input_media: &Path,
+    output_mp4: &Path,
+    start_secs: f64,
+    end_secs: f64,
+    audio_track_gains: &[f32],
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(f32),
+{
+    init_logging_once();
+    if let Some(parent) = output_mp4.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    anyhow::ensure!(
+        !input_media.eq(output_mp4),
+        "Export output path must not overwrite the original recording"
+    );
+
+    let in_str = input_media
+        .to_str()
+        .ok_or_else(|| anyhow!("Non-UTF8 input path"))?;
+    let out_str = output_mp4
+        .to_str()
+        .ok_or_else(|| anyhow!("Non-UTF8 output path"))?;
+    let c_in = CString::new(in_str)?;
+    let c_out = CString::new(out_str)?;
+
+    unsafe extern "C" fn progress_trampoline<F: FnMut(f32)>(pct: f32, user_data: *mut c_void) {
+        if !user_data.is_null() {
+            let cb = &mut *(user_data as *mut F);
+            cb(pct);
+        }
+    }
+
+    let mut err_buf = [0 as c_char; 512];
+    let ret = unsafe {
+        ffi::ff_export_trimmed_mp4(
+            c_in.as_ptr(),
+            c_out.as_ptr(),
+            start_secs,
+            end_secs,
+            if audio_track_gains.is_empty() {
+                std::ptr::null()
+            } else {
+                audio_track_gains.as_ptr()
+            },
+            audio_track_gains.len() as u32,
+            Some(progress_trampoline::<F>),
+            &mut on_progress as *mut F as *mut c_void,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if ret != 0 {
+        return Err(anyhow!("{}", read_err_buf(&err_buf)));
+    }
+    Ok(())
+}

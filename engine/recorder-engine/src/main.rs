@@ -16,7 +16,9 @@ use recorder_engine::{
     RecorderDb, RecordingKind, SharedReplayBuffer, TrayCommand, TrayController, TrayVisualState,
     MIN_REQUIRED_FREE_BYTES,
 };
-use recorder_ffmpeg::{generate_thumbnail_bmp, probe_media_file, FfmpegHwDevice};
+use recorder_ffmpeg::{
+    export_trimmed_mp4, generate_thumbnail_bmp, probe_media_file, FfmpegHwDevice,
+};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -40,6 +42,15 @@ struct ClipCompletedMsg {
     entry: NewRecordingEntry,
     toast_title: String,
     toast_body: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ExportJobState {
+    job_id: u64,
+    active: bool,
+    percent: f32,
+    output_path: Option<String>,
+    error: Option<String>,
 }
 
 fn hash_path_for_thumb(path: &Path) -> String {
@@ -314,6 +325,7 @@ fn handle_ipc_call(
     thumb_done_tx: &Sender<(PathBuf, PathBuf)>,
     thumbs_in_flight: &mut HashSet<String>,
     cached_hw: &mut Option<Value>,
+    export_state: &Arc<Mutex<ExportJobState>>,
     should_exit: &mut bool,
 ) {
     let id = call.req.id;
@@ -539,6 +551,153 @@ fn handle_ipc_call(
             ),
             Err(e) => IpcResponse::err(id, e.to_string()),
         },
+        "ExportTrimmedClip" => {
+            let source_path = params
+                .get("source_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let start_secs = params
+                .get("start_secs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let end_secs = params
+                .get("end_secs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let game_name = params
+                .get("game_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Export")
+                .to_string();
+            let gains: Vec<f32> = params
+                .get("audio_track_gains")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let custom_out = params
+                .get("output_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+
+            let out_path = match custom_out {
+                Some(p) => p,
+                None => {
+                    let base_dir = auto.config().storage.resolved_output_dir();
+                    let dur_u = (end_secs - start_secs).max(1.0).round() as u32;
+                    clips_dir(&base_dir).join(format_clip_filename(&format!("{}_edit", game_name), dur_u))
+                }
+            };
+
+            if source_path.is_empty() || !Path::new(&source_path).exists() {
+                IpcResponse::err(id, "Source recording file does not exist")
+            } else if end_secs <= start_secs + 0.05 {
+                IpcResponse::err(id, "Invalid trim range: end must be greater than start")
+            } else {
+                let job_id = {
+                    let mut st = export_state.lock();
+                    if st.active {
+                        0
+                    } else {
+                        st.job_id += 1;
+                        st.active = true;
+                        st.percent = 0.0;
+                        st.output_path = Some(out_path.to_string_lossy().into_owned());
+                        st.error = None;
+                        st.job_id
+                    }
+                };
+                if job_id == 0 {
+                    IpcResponse::err(id, "Another export is already in progress")
+                } else {
+                    let st_bg = Arc::clone(export_state);
+                    let tx_bg = clip_done_tx.clone();
+                    let out_ret = out_path.to_string_lossy().into_owned();
+                    let _ = std::thread::Builder::new()
+                        .name("clip-exporter".to_string())
+                        .spawn(move || {
+                            let st_prog = Arc::clone(&st_bg);
+                            let res = export_trimmed_mp4(
+                                Path::new(&source_path),
+                                &out_path,
+                                start_secs,
+                                end_secs,
+                                &gains,
+                                move |pct| {
+                                    st_prog.lock().percent = pct;
+                                },
+                            );
+                            match res {
+                                Ok(()) => {
+                                    let meta_size = std::fs::metadata(&out_path)
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    let info = probe_media_file(&out_path).ok();
+                                    let thumb_dir = default_thumbnails_dir();
+                                    let thumb_out = thumb_dir.join(hash_path_for_thumb(&out_path));
+                                    let thumb = if generate_thumbnail_bmp(&out_path, &thumb_out, 320, 180).is_ok() {
+                                        Some(thumb_out)
+                                    } else {
+                                        None
+                                    };
+                                    let now = Local::now().to_rfc3339();
+                                    let entry = NewRecordingEntry {
+                                        file_path: out_path.clone(),
+                                        kind: RecordingKind::Clip,
+                                        game_name: game_name.clone(),
+                                        started_at: now.clone(),
+                                        ended_at: Some(now),
+                                        duration_secs: info
+                                            .as_ref()
+                                            .map(|i| i.duration_secs)
+                                            .unwrap_or(end_secs - start_secs),
+                                        file_size_bytes: meta_size,
+                                        width: info.as_ref().map(|i| i.width).unwrap_or(1920),
+                                        height: info.as_ref().map(|i| i.height).unwrap_or(1080),
+                                        fps: info
+                                            .as_ref()
+                                            .map(|i| i.fps.round().max(1.0) as u32)
+                                            .unwrap_or(60),
+                                        codec: info
+                                            .as_ref()
+                                            .map(|i| i.video_codec.clone())
+                                            .unwrap_or_else(|| "h264".to_string()),
+                                        audio_tracks: info.as_ref().map(|i| i.audio_tracks).unwrap_or(1),
+                                        thumbnail_path: thumb,
+                                    };
+                                    let _ = tx_bg.send(ClipCompletedMsg {
+                                        entry,
+                                        toast_title: "Export Complete".to_string(),
+                                        toast_body: format!(
+                                            "Exported trimmed clip ({:.1} MB)",
+                                            meta_size as f64 / (1024.0 * 1024.0)
+                                        ),
+                                    });
+                                    let mut st = st_bg.lock();
+                                    st.percent = 100.0;
+                                    st.active = false;
+                                }
+                                Err(e) => {
+                                    let mut st = st_bg.lock();
+                                    st.error = Some(e.to_string());
+                                    st.active = false;
+                                }
+                            }
+                        });
+                    IpcResponse::ok(id, json!({ "job_id": job_id, "output_path": out_ret }))
+                }
+            }
+        }
+        "GetExportStatus" => {
+            let st = export_state.lock().clone();
+            IpcResponse::ok(id, serde_json::to_value(st).unwrap_or(Value::Null))
+        }
         "ShutdownEngine" => {
             *should_exit = true;
             IpcResponse::ok(id, json!({ "shutting_down": true }))
@@ -585,6 +744,13 @@ fn main() -> Result<()> {
         mpsc::channel();
     let mut thumbs_in_flight: HashSet<String> = HashSet::new();
     let mut cached_hw: Option<Value> = None;
+    let export_state = Arc::new(Mutex::new(ExportJobState {
+        job_id: 0,
+        active: false,
+        percent: 0.0,
+        output_path: None,
+        error: None,
+    }));
 
     let mut should_exit = false;
     let mut last_status_pub = Instant::now() - Duration::from_secs(1);
@@ -668,6 +834,7 @@ fn main() -> Result<()> {
                 &thumb_done_tx,
                 &mut thumbs_in_flight,
                 &mut cached_hw,
+                &export_state,
                 &mut should_exit,
             );
         }

@@ -230,6 +230,21 @@ int32_t ff_generate_thumbnail_bmp(
     size_t err_buf_len
 );
 
+typedef void (*FfExportProgressCallback)(float percent, void *user_data);
+
+int32_t ff_export_trimmed_mp4(
+    const char *input_path_utf8,
+    const char *output_path_utf8,
+    double start_secs,
+    double end_secs,
+    const float *audio_track_gains,
+    uint32_t num_audio_gains,
+    FfExportProgressCallback progress_cb,
+    void *user_data,
+    char *err_buf,
+    size_t err_buf_len
+);
+
 #ifdef __cplusplus
 }
 #endif
