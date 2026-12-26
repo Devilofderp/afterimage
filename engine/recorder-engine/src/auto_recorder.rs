@@ -289,6 +289,10 @@ impl AutoRecorder {
         self.matcher.reload(new_cfg.detection.clone());
         self.cfg = new_cfg;
 
+        if let Some(pipe) = self.pipeline.as_mut() {
+            pipe.set_keyboard_overlay_config(self.cfg.keyboard_overlay.clone());
+        }
+
         if video_changed && self.pipeline.is_some() {
             // Restart pipeline cleanly with new video/audio settings on next tick.
             let _ = self.stop_pipeline();
@@ -546,6 +550,8 @@ impl AutoRecorder {
             match switch_res {
                 Ok(_) => {
                     let completed = pipe.take_completed_segments();
+                    pipe.set_keyboard_overlay_config(self.cfg.keyboard_overlay.clone());
+                    pipe.set_active_source_is_game(matches!(next, DesiredTarget::Game(_)));
                     self.record_completed_segments(completed);
                     self.active_file_path = output_path;
                     self.active_segment_started_at = Some(Local::now().to_rfc3339());
@@ -636,6 +642,8 @@ impl AutoRecorder {
         if let Some(factory) = observer_factory {
             pipe.set_packet_observer(Some(factory()));
         }
+        pipe.set_keyboard_overlay_config(self.cfg.keyboard_overlay.clone());
+        pipe.set_active_source_is_game(matches!(next, DesiredTarget::Game(_)));
 
         self.pipeline = Some(pipe);
         self.active_file_path = output_path;

@@ -414,6 +414,18 @@ public partial class SettingsView : UserControl
     private void GainSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdateGainLabels();
     private void KbSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdateKbLabels();
 
+    private async void KbStyle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_loading || _client == null || sender is not RadioButton rb) return;
+        var style = rb.Tag?.ToString() ?? "obsidian_crimson";
+        try
+        {
+            await _client.SetKeyboardStyleAsync(style);
+            SaveFeedbackText.Text = $"Keyboard overlay style switched live ({style.Replace('_', ' ')}).";
+        }
+        catch { }
+    }
+
     private void HotkeyBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         e.Handled = true;

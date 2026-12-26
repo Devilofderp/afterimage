@@ -1,4 +1,5 @@
 use crate::d3d11::{GpuContext, GpuScaler};
+use crate::keyboard_overlay::{current_pressed_key_mask, GpuOverlayCompositor};
 use crate::metrics::{MetricsTracker, SessionMetricsReport};
 use crate::source::{ActiveSource, CaptureSourceSpec};
 use crate::wgc::WgcSessionDiagnostics;
@@ -8,7 +9,7 @@ use recorder_audio::{
     AUDIO_SAMPLE_RATE, AUDIO_TRACK_COUNT,
 };
 use recorder_core::{
-    qpc_delta_secs, qpc_frequency, qpc_now, AudioConfig, VideoQualityConfig,
+    qpc_delta_secs, qpc_frequency, qpc_now, AudioConfig, KeyboardOverlayConfig, VideoQualityConfig,
 };
 use recorder_ffmpeg::{
     EncodedPacket, FfmpegAudioEncoder, FfmpegHwDevice, FfmpegHwEncoder, MkvMuxer, VideoEncoder,
@@ -214,6 +215,9 @@ pub struct CapturePipeline {
     audio_encoders: Option<MultiTrackAudioEncoders>,
     last_audio_pts_samples: i64,
     observer: Option<Box<dyn PacketObserver>>,
+    keyboard_overlay_cfg: KeyboardOverlayConfig,
+    active_source_is_game: bool,
+    overlay_compositor: Option<GpuOverlayCompositor>,
 }
 
 impl CapturePipeline {
@@ -320,7 +324,18 @@ impl CapturePipeline {
             audio_encoders,
             last_audio_pts_samples: 0,
             observer: None,
+            keyboard_overlay_cfg: KeyboardOverlayConfig::default(),
+            active_source_is_game: matches!(initial_source, CaptureSourceSpec::Window { .. }),
+            overlay_compositor: None,
         })
+    }
+
+    pub fn set_keyboard_overlay_config(&mut self, cfg: KeyboardOverlayConfig) {
+        self.keyboard_overlay_cfg = cfg;
+    }
+
+    pub fn set_active_source_is_game(&mut self, is_game: bool) {
+        self.active_source_is_game = is_game;
     }
 
     fn open_segment_muxer(
@@ -480,6 +495,7 @@ impl CapturePipeline {
 
         // Retarget Track 3 (Game audio) immediately on source swap.
         self.set_audio_game_pid(source_game_pid(new_spec));
+        self.active_source_is_game = matches!(new_spec, CaptureSourceSpec::Window { .. });
 
         // Swap the active source now that a real GPU frame is ready, then drop old source cleanly.
         let old_source = std::mem::replace(&mut self.active_source, new_source);
@@ -526,14 +542,58 @@ impl CapturePipeline {
         self.last_source_frame_seq = sample.frame_seq;
 
         let gpu_frame = self.encoder.acquire_gpu_frame()?;
-        self.scaler.scale_to_nv12(
-            &self.gpu,
-            &self.hw_device,
-            &sample.texture,
-            sample.crop,
-            gpu_frame.texture(),
-            gpu_frame.array_index(),
-        )?;
+        let should_burn_keys = self.keyboard_overlay_cfg.burn_into_recording
+            && (!self.keyboard_overlay_cfg.disable_in_desktop_mode || self.active_source_is_game);
+
+        if should_burn_keys {
+            if self.overlay_compositor.is_none() {
+                self.overlay_compositor = GpuOverlayCompositor::new(
+                    &self.gpu,
+                    self.video_cfg.width,
+                    self.video_cfg.height,
+                )
+                .ok();
+            }
+            if let Some(comp) = self.overlay_compositor.as_mut() {
+                let comp_tex = comp.composite_texture().clone();
+                {
+                    let _lock = self.hw_device.lock();
+                    self.scaler
+                        .scale_to_bgra(&self.gpu, &sample.texture, sample.crop, &comp_tex)?;
+                    comp.draw_overlay_onto_composite(
+                        &self.gpu,
+                        &self.keyboard_overlay_cfg,
+                        current_pressed_key_mask(),
+                    )?;
+                }
+                self.scaler.scale_to_nv12(
+                    &self.gpu,
+                    &self.hw_device,
+                    &comp_tex,
+                    None,
+                    gpu_frame.texture(),
+                    gpu_frame.array_index(),
+                )?;
+            } else {
+                self.scaler.scale_to_nv12(
+                    &self.gpu,
+                    &self.hw_device,
+                    &sample.texture,
+                    sample.crop,
+                    gpu_frame.texture(),
+                    gpu_frame.array_index(),
+                )?;
+            }
+        } else {
+            self.scaler.scale_to_nv12(
+                &self.gpu,
+                &self.hw_device,
+                &sample.texture,
+                sample.crop,
+                gpu_frame.texture(),
+                gpu_frame.array_index(),
+            )?;
+        }
 
         let pts = self.next_pts;
         self.next_pts += 1;

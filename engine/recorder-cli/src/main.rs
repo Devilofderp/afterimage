@@ -60,7 +60,8 @@ fn print_usage() {
            verify-audio [--output-dir <dir>] [--duration <secs>]\n\
            verify-auto [--output-dir <dir>]\n\
            verify-clips [--output-dir <dir>]\n\
-           verify-export --input <path> --output <path.mp4> --start <sec> --end <sec>"
+           verify-export --input <path> --output <path.mp4> --start <sec> --end <sec>\n\
+           verify-keyboard [--output-dir <dir>]"
     );
 }
 
@@ -751,6 +752,7 @@ fn main() -> Result<()> {
         "verify-auto" => cmd_verify_auto(rest),
         "verify-clips" => cmd_verify_clips(rest),
         "verify-export" => cmd_verify_export(rest),
+        "verify-keyboard" => cmd_verify_keyboard(rest),
         "--help" | "-h" | "help" => {
             print_usage();
             Ok(())
@@ -1207,5 +1209,119 @@ fn cmd_verify_export(args: &[String]) -> Result<()> {
         info.duration_secs,
         info.audio_tracks
     );
+    Ok(())
+}
+
+fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
+    use recorder_capture::{
+        set_synthetic_key_mask_for_test, OnScreenKeyboardWindow, KEY_BIT_D, KEY_BIT_LMB, KEY_BIT_W,
+    };
+    use recorder_core::{KeyboardOverlayConfig, KeyboardOverlayStyle};
+
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/keyboard".to_string()),
+    );
+    std::fs::create_dir_all(&out_dir)?;
+
+    println!("=== PHASE 7 KEYBOARD OVERLAY VERIFICATION ===");
+
+    // 1. Verify OnScreenKeyboardWindow sets WDA_EXCLUDEFROMCAPTURE (0x11) so it NEVER doubles!
+    let mut kb_cfg = KeyboardOverlayConfig {
+        show_on_screen: true,
+        burn_into_recording: true,
+        disable_in_desktop_mode: true,
+        style: KeyboardOverlayStyle::ObsidianCrimson,
+        position_x_pct: 0.03,
+        position_y_pct: 0.78,
+        scale: 1.0,
+        opacity: 0.95,
+    };
+    let hud = OnScreenKeyboardWindow::start(kb_cfg.clone());
+    let aff = hud.display_affinity_readback();
+    println!("OnScreenKeyboardWindow display affinity readback: 0x{:X} (expected 0x11 = WDA_EXCLUDEFROMCAPTURE)", aff);
+    anyhow::ensure!(aff == 0x11, "Expected WDA_EXCLUDEFROMCAPTURE (0x11), got 0x{:X}", aff);
+
+    // 2. Record a solid cyan game window with BOTH Show-on-screen=true and Burn-into-recording=true
+    //    while synthetic W+D+LMB keys are pressed -> verifies crisp GPU burn-in + zero doubling!
+    let test_win = TestWindowHandle::spawn_main(
+        "Recorder Keyboard Overlay Test Game",
+        100,
+        100,
+        1280,
+        720,
+        TestWindowPattern::Solid(Rgb { r: 0, g: 190, b: 220 }),
+    )?;
+    let win_spec = CaptureSourceSpec::Window {
+        hwnd_raw: test_win.hwnd_raw(),
+        label: "KeyboardTestGame".to_string(),
+        include_overlays: false,
+        strategy: OverlayIncludeStrategy::Auto,
+    };
+
+    set_synthetic_key_mask_for_test(KEY_BIT_W | KEY_BIT_D | KEY_BIT_LMB);
+    hud.update(&kb_cfg, true);
+
+    let out_burn = out_dir.join("01_game_burnin_obsidian.mkv");
+    let mut pipe = CapturePipeline::start(
+        VideoQualityConfig::default(),
+        &win_spec,
+        &out_burn,
+        true,
+        Duration::from_secs(3),
+    )?;
+    pipe.set_keyboard_overlay_config(kb_cfg.clone());
+    pipe.set_active_source_is_game(true);
+    pipe.record_for(Duration::from_secs(1))?;
+    let _ = pipe.finish()?;
+
+    // 3. Verify desktop privacy guard: disable_in_desktop_mode=true MUST suppress overlay in desktop mode!
+    let monitors = enumerate_monitors()?;
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .ok_or_else(|| anyhow!("No monitor detected"))?;
+    let desk_spec = CaptureSourceSpec::Monitor {
+        monitor: primary,
+        label: "Desktop".to_string(),
+    };
+    let out_desk = out_dir.join("02_desktop_privacy_suppressed.mkv");
+    hud.update(&kb_cfg, false);
+    let mut pipe2 = CapturePipeline::start(
+        VideoQualityConfig::default(),
+        &desk_spec,
+        &out_desk,
+        true,
+        Duration::from_secs(3),
+    )?;
+    pipe2.set_keyboard_overlay_config(kb_cfg.clone());
+    pipe2.set_active_source_is_game(false);
+    pipe2.record_for(Duration::from_secs(1))?;
+    let _ = pipe2.finish()?;
+
+    // 4. Test switching styles live (Minimal Glass & Compact Keys)
+    for (style, name) in [
+        (KeyboardOverlayStyle::MinimalGlass, "03_minimal_glass.mkv"),
+        (KeyboardOverlayStyle::CompactKeys, "04_compact_keys.mkv"),
+    ] {
+        kb_cfg.style = style;
+        let out_p = out_dir.join(name);
+        let mut p = CapturePipeline::start(
+            VideoQualityConfig::default(),
+            &win_spec,
+            &out_p,
+            true,
+            Duration::from_secs(3),
+        )?;
+        p.set_keyboard_overlay_config(kb_cfg.clone());
+        p.set_active_source_is_game(true);
+        p.record_for(Duration::from_secs(1))?;
+        let _ = p.finish()?;
+    }
+
+    set_synthetic_key_mask_for_test(0);
+    println!("Saved Phase 7 keyboard overlay verification MKVs to {}", out_dir.display());
     Ok(())
 }

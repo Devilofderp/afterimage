@@ -177,6 +177,9 @@ pub struct GpuScaler {
     cached_in_dims: (u32, u32),
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     processor: Option<ID3D11VideoProcessor>,
+    bgra_cached_in_dims: (u32, u32),
+    bgra_enumerator: Option<ID3D11VideoProcessorEnumerator>,
+    bgra_processor: Option<ID3D11VideoProcessor>,
     fallback_copy_tex: Option<(u32, u32, ID3D11Texture2D)>,
 }
 
@@ -189,6 +192,9 @@ impl GpuScaler {
             cached_in_dims: (0, 0),
             enumerator: None,
             processor: None,
+            bgra_cached_in_dims: (0, 0),
+            bgra_enumerator: None,
+            bgra_processor: None,
             fallback_copy_tex: None,
         }
     }
@@ -271,6 +277,196 @@ impl GpuScaler {
         self.cached_in_dims = (in_w, in_h);
         self.enumerator = Some(enumerator);
         self.processor = Some(processor);
+        Ok(())
+    }
+
+    fn ensure_bgra_processor(&mut self, gpu: &GpuContext, in_w: u32, in_h: u32) -> Result<()> {
+        if self.bgra_processor.is_some() && self.bgra_cached_in_dims == (in_w, in_h) {
+            return Ok(());
+        }
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                Numerator: self.fps,
+                Denominator: 1,
+            },
+            InputWidth: in_w.max(2),
+            InputHeight: in_h.max(2),
+            OutputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                Numerator: self.fps,
+                Denominator: 1,
+            },
+            OutputWidth: self.out_width,
+            OutputHeight: self.out_height,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+        };
+        let enumerator = unsafe {
+            gpu.video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .context("CreateVideoProcessorEnumerator(BGRA) failed")?
+        };
+        let processor = unsafe {
+            gpu.video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .context("CreateVideoProcessor(BGRA) failed")?
+        };
+        unsafe {
+            if let Some(vc1) = &gpu.video_context1 {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+            }
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            gpu.video_context
+                .VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            gpu.video_context
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+        }
+        self.bgra_cached_in_dims = (in_w, in_h);
+        self.bgra_enumerator = Some(enumerator);
+        self.bgra_processor = Some(processor);
+        Ok(())
+    }
+
+    /// Zero-copy GPU scale + crop + aspect-preserving letterbox into a full-range BGRA render target
+    /// (used right before alpha-blending the keyboard overlay quad).
+    pub fn scale_to_bgra(
+        &mut self,
+        gpu: &GpuContext,
+        src_tex: &ID3D11Texture2D,
+        src_crop: Option<Rect>,
+        dst_bgra_tex: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            src_tex.GetDesc(&mut src_desc);
+        }
+        let tex_w = src_desc.Width;
+        let tex_h = src_desc.Height;
+        if tex_w == 0 || tex_h == 0 {
+            return Err(anyhow!("Source texture has zero dimensions"));
+        }
+        let crop = match src_crop {
+            Some(c) => Rect {
+                left: c.left.clamp(0, tex_w as i32 - 1),
+                top: c.top.clamp(0, tex_h as i32 - 1),
+                right: c.right.clamp(1, tex_w as i32),
+                bottom: c.bottom.clamp(1, tex_h as i32),
+            },
+            None => Rect {
+                left: 0,
+                top: 0,
+                right: tex_w as i32,
+                bottom: tex_h as i32,
+            },
+        };
+        if crop.is_empty() {
+            return Err(anyhow!("Computed crop rectangle is empty"));
+        }
+        let dst_rect = compute_letterbox_rect(
+            crop.width() as u32,
+            crop.height() as u32,
+            self.out_width,
+            self.out_height,
+        );
+
+        self.ensure_bgra_processor(gpu, tex_w, tex_h)?;
+        let enumerator = self.bgra_enumerator.as_ref().unwrap().clone();
+        let processor = self.bgra_processor.as_ref().unwrap().clone();
+
+        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+        let direct_res = unsafe {
+            gpu.video_device.CreateVideoProcessorInputView(
+                src_tex,
+                &enumerator,
+                &in_view_desc,
+                Some(&mut in_view),
+            )
+        };
+        if direct_res.is_err() || in_view.is_none() {
+            let copy_tex = self.get_or_create_fallback_copy(gpu, tex_w, tex_h)?;
+            unsafe {
+                gpu.context.CopyResource(&copy_tex, src_tex);
+                gpu.video_device
+                    .CreateVideoProcessorInputView(
+                        &copy_tex,
+                        &enumerator,
+                        &in_view_desc,
+                        Some(&mut in_view),
+                    )
+                    .context("CreateVideoProcessorInputView(BGRA fallback) failed")?;
+            }
+        }
+        let in_view = in_view.ok_or_else(|| anyhow!("VideoProcessorInputView(BGRA) was null"))?;
+
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+        unsafe {
+            gpu.video_device
+                .CreateVideoProcessorOutputView(
+                    dst_bgra_tex,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut out_view),
+                )
+                .context("CreateVideoProcessorOutputView(BGRA) failed")?;
+        }
+        let out_view = out_view.ok_or_else(|| anyhow!("VideoProcessorOutputView(BGRA) was null"))?;
+
+        let src_win = RECT { left: crop.left, top: crop.top, right: crop.right, bottom: crop.bottom };
+        let dst_win = RECT { left: dst_rect.left, top: dst_rect.top, right: dst_rect.right, bottom: dst_rect.bottom };
+        let target_win = RECT { left: 0, top: 0, right: self.out_width as i32, bottom: self.out_height as i32 };
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view.clone())),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        };
+        unsafe {
+            gpu.video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_win));
+            gpu.video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_win));
+            gpu.video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target_win));
+            let res = gpu.video_context.VideoProcessorBlt(&processor, &out_view, 0, &[stream]);
+            drop(in_view);
+            res.context("VideoProcessorBlt(BGRA) failed")?;
+        }
         Ok(())
     }
 

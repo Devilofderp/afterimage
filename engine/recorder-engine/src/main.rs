@@ -4,7 +4,10 @@ use anyhow::Result;
 use chrono::Local;
 use parking_lot::Mutex;
 use recorder_audio::{enumerate_capture_devices, enumerate_render_devices};
-use recorder_capture::{ensure_winrt_initialized, GpuContext};
+use recorder_capture::{
+    current_pressed_key_mask, ensure_winrt_initialized, GpuContext, OnScreenKeyboardWindow,
+    RawInputKeyTracker,
+};
 use recorder_core::{
     clips_dir, default_database_path, default_thumbnails_dir, enumerate_monitors,
     enumerate_windows, format_clip_filename, sessions_dir, KeyboardOverlayStyle, RecorderConfig,
@@ -733,11 +736,18 @@ fn main() -> Result<()> {
         (cfg.hotkeys.replay_buffer_max_mb as usize) * 1024 * 1024,
     );
     let hotkeys = GlobalHotkeyManager::start(cfg.hotkeys.bindings.clone());
+    let _raw_input_tracker = RawInputKeyTracker::start();
+    let keyboard_hud = OnScreenKeyboardWindow::start(cfg.keyboard_overlay.clone());
     let tray = TrayController::start();
     let fast_status: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let ipc = IpcServer::start(Arc::clone(&fast_status));
 
     let mut auto = AutoRecorder::new(cfg, db);
+    let mut last_hud_key_mask = u64::MAX;
+    let mut last_hud_game_active = false;
+    let mut last_hud_show = false;
+    let mut last_hud_style = auto.config().keyboard_overlay.style;
+    let mut last_hud_disable_desk = auto.config().keyboard_overlay.disable_in_desktop_mode;
     let (clip_done_tx, clip_done_rx): (Sender<ClipCompletedMsg>, Receiver<ClipCompletedMsg>) =
         mpsc::channel();
     let (thumb_done_tx, thumb_done_rx): (Sender<(PathBuf, PathBuf)>, Receiver<(PathBuf, PathBuf)>) =
@@ -837,6 +847,26 @@ fn main() -> Result<()> {
                 &export_state,
                 &mut should_exit,
             );
+        }
+
+        // Refresh on-screen keyboard overlay (WDA_EXCLUDEFROMCAPTURE) instantaneously on key or config changes.
+        {
+            let kcfg = &auto.config().keyboard_overlay;
+            let key_mask = current_pressed_key_mask();
+            let is_game = matches!(auto.current_target(), recorder_engine::DesiredTarget::Game(_));
+            if key_mask != last_hud_key_mask
+                || is_game != last_hud_game_active
+                || kcfg.show_on_screen != last_hud_show
+                || kcfg.style != last_hud_style
+                || kcfg.disable_in_desktop_mode != last_hud_disable_desk
+            {
+                last_hud_key_mask = key_mask;
+                last_hud_game_active = is_game;
+                last_hud_show = kcfg.show_on_screen;
+                last_hud_style = kcfg.style;
+                last_hud_disable_desk = kcfg.disable_in_desktop_mode;
+                keyboard_hud.update(kcfg, is_game);
+            }
         }
 
         // Refresh fast status snapshot & tray visual state every ~100ms.
