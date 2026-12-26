@@ -2,6 +2,8 @@ pub mod auto_recorder;
 pub mod db;
 pub mod detection;
 pub mod game_matcher;
+pub mod hotkeys;
+pub mod replay;
 pub mod storage;
 
 pub use auto_recorder::{
@@ -15,6 +17,13 @@ pub use db::{
 pub use detection::{WinEventWatcher, WindowEvent, WindowEventKind};
 pub use game_matcher::{
     parse_steam_library_folders_vdf, DetectedGame, DiscoveredLibraries, GameMatcher,
+};
+pub use hotkeys::{
+    play_clip_saved_chime, GlobalHotkeyManager, HotkeyRegistrationStatus, HotkeyTrigger,
+};
+pub use replay::{
+    prepare_clip_write, write_clip_snapshot, ClipSnapshot, ReplayBuffer, ReplayBufferStats,
+    SavedClipInfo, SharedReplayBuffer,
 };
 pub use storage::{
     enforce_storage_cleanup, enforce_storage_cleanup_with_cap_bytes, ensure_storage_writable,

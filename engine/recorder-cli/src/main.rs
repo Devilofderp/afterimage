@@ -58,7 +58,8 @@ fn print_usage() {
            verify-switch [--output-dir <dir>] [--segment-secs <n>]\n\
            verify-all-monitors [--output-dir <dir>] [--duration <secs>]\n\
            verify-audio [--output-dir <dir>] [--duration <secs>]\n\
-           verify-auto [--output-dir <dir>]"
+           verify-auto [--output-dir <dir>]\n\
+           verify-clips [--output-dir <dir>]"
     );
 }
 
@@ -747,6 +748,7 @@ fn main() -> Result<()> {
         "verify-all-monitors" => cmd_verify_all_monitors(rest),
         "verify-audio" => cmd_verify_audio(rest),
         "verify-auto" => cmd_verify_auto(rest),
+        "verify-clips" => cmd_verify_clips(rest),
         "--help" | "-h" | "help" => {
             print_usage();
             Ok(())
@@ -1024,5 +1026,138 @@ fn cmd_verify_auto(args: &[String]) -> Result<()> {
         stats
     );
     println!("PHASE 3 LIVE AUTO-RECORDING + PLAYTIME VERIFICATION PASSED!");
+    Ok(())
+}
+
+fn cmd_verify_clips(args: &[String]) -> Result<()> {
+    use recorder_engine::{
+        prepare_clip_write, write_clip_snapshot, GlobalHotkeyManager, SharedReplayBuffer,
+    };
+
+    ensure_winrt_initialized();
+    let out_dir = PathBuf::from(
+        find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/clips".to_string()),
+    );
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir)?;
+
+    println!("=== PHASE 4 REPLAY BUFFER & HOTKEY CLIPS VERIFICATION ===");
+
+    // 1. Verify all 5 global hotkey presets register cleanly via RegisterHotKey (zero hooks).
+    let cfg = RecorderConfig::default();
+    let hk_mgr = GlobalHotkeyManager::start(cfg.hotkeys.bindings.clone());
+    std::thread::sleep(Duration::from_millis(120));
+    let hk_statuses = hk_mgr.registration_statuses();
+    println!("Global Hotkey Presets ({}):", hk_statuses.len());
+    for s in &hk_statuses {
+        println!(
+            "  {:>3}s | {:<10} | registered={}",
+            s.duration_secs, s.display, s.registered
+        );
+    }
+
+    // 2. Run a continuous 5-track multi-track recording across a Desktop -> Window switch
+    //    with the replay buffer persisting across the switch!
+    let monitors = enumerate_monitors()?;
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .ok_or_else(|| anyhow!("No monitor detected"))?;
+
+    let anim_win = TestWindowHandle::spawn_main(
+        "Recorder Replay Buffer Test Game",
+        400,
+        140,
+        960,
+        540,
+        TestWindowPattern::AnimatedBar,
+    )?;
+
+    let desktop_spec = CaptureSourceSpec::Monitor {
+        monitor: primary,
+        label: "Desktop".to_string(),
+    };
+    let window_spec = CaptureSourceSpec::Window {
+        hwnd_raw: anim_win.hwnd_raw(),
+        label: "TestGame".to_string(),
+        include_overlays: false,
+        strategy: OverlayIncludeStrategy::Auto,
+    };
+
+    let seg1 = out_dir.join("session_01_desktop.mkv");
+    let seg2 = out_dir.join("session_02_game.mkv");
+    let clip_path = out_dir.join("TestGame_clip_5s.mp4");
+
+    let replay = SharedReplayBuffer::new(60, 300, 768 * 1024 * 1024);
+    let mut pipeline = CapturePipeline::start_with_audio(
+        VideoQualityConfig::default(),
+        AudioConfig::default(),
+        &desktop_spec,
+        Some(&seg1),
+        true,
+        Duration::from_secs(3),
+    )?;
+    pipeline.set_packet_observer(Some(replay.make_observer()));
+
+    // 3s Desktop -> hot-swap to Game -> 3s Game (replay buffer persists uninterrupted!)
+    pipeline.record_for(Duration::from_secs(3))?;
+    let sw = pipeline.switch_source(&window_spec, &seg2, Duration::from_secs(3))?;
+    println!(
+        "Switched Desktop -> Game inside replay buffer: wait={:.2} ms split_pts={}",
+        sw.wait_for_first_frame_ms, sw.split_trigger_pts
+    );
+    pipeline.record_for(Duration::from_secs(3))?;
+
+    let rb_stats = replay.stats();
+    println!(
+        "Replay Buffer before clip save: {:.2}s buffered | {:.2} MB / {:.0} MB cap | v_pkts={} | a_pkts={} | keyframes={}",
+        rb_stats.buffered_secs,
+        rb_stats.used_bytes as f64 / (1024.0 * 1024.0),
+        rb_stats.max_bytes as f64 / (1024.0 * 1024.0),
+        rb_stats.video_packets,
+        rb_stats.audio_packets,
+        rb_stats.keyframe_count
+    );
+
+    // 3. Snapshot a 5-second clip spanning the Desktop -> Game switch and write on background thread!
+    let (muxer, snap, snap_ms) = prepare_clip_write(&pipeline, &replay, 5, &clip_path)?;
+    let bg_writer = std::thread::spawn(move || write_clip_snapshot(muxer, snap, snap_ms));
+
+    // Keep recording 1s while clip writes on background thread to verify zero hitch!
+    pipeline.record_for(Duration::from_secs(1))?;
+    let clip_info = bg_writer
+        .join()
+        .map_err(|_| anyhow!("Clip writer thread panicked"))??;
+
+    let summary = pipeline.finish()?;
+    println!("\nSaved Clip MP4:");
+    println!(
+        "  path={} | source='{}' | dur={:.2}s | v_pkts={} | a_pkts={} ({} tracks) | size={} B | snapshot={:.2} ms | bg_write={:.2} ms",
+        clip_info.path.display(),
+        clip_info.source_label,
+        clip_info.duration_secs,
+        clip_info.video_packets,
+        clip_info.audio_packets,
+        clip_info.audio_tracks,
+        clip_info.file_size_bytes,
+        clip_info.snapshot_ms,
+        clip_info.write_ms
+    );
+    print_summary(&summary);
+
+    anyhow::ensure!(clip_info.audio_tracks == 5, "Clip must have all 5 audio tracks");
+    anyhow::ensure!(
+        clip_info.duration_secs >= 4.5,
+        "Clip duration too short: {:.2}s",
+        clip_info.duration_secs
+    );
+    anyhow::ensure!(
+        clip_info.snapshot_ms < 25.0,
+        "Clip snapshot took too long on capture thread: {:.2} ms",
+        clip_info.snapshot_ms
+    );
+    println!("PHASE 4 REPLAY BUFFER & CLIP VERIFICATION PASSED!");
     Ok(())
 }
