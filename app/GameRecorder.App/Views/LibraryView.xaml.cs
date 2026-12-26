@@ -151,7 +151,7 @@ public partial class LibraryView : UserControl
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (!_suppressFilterEvents) ApplyFilters();
+        if (!_suppressFilterEvents && IsLoaded) ApplyFilters();
     }
 
     private void Filter_Changed(object sender, RoutedEventArgs e)

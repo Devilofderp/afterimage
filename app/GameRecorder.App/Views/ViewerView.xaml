@@ -66,7 +66,7 @@
                     </Grid>
 
                     <!-- Transport Row -->
-                    <DockPanel Margin="0,0,0,12">
+                    <DockPanel Margin="0,0,0,12" LastChildFill="False">
                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                             <Button x:Name="PlayPauseBtn" Content="Play" Style="{StaticResource PrimaryButtonStyle}"
                                     Width="76" Padding="10,5" Click="PlayPause_Click" Margin="0,0,6,0" />

@@ -12,9 +12,23 @@
         <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,12" Margin="0,0,0,14">
             <DockPanel LastChildFill="False">
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                    <TextBox x:Name="SearchBox" Width="240" Margin="0,0,10,0"
-                             ToolTip="Search by game name or file name"
-                             TextChanged="SearchBox_TextChanged" />
+                    <Grid Width="240" Margin="0,0,10,0">
+                        <TextBox x:Name="SearchBox" ToolTip="Search by game name or file name"
+                                 TextChanged="SearchBox_TextChanged" />
+                        <TextBlock Text="Search games or files..." IsHitTestVisible="False"
+                                   Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="11,0,0,0">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Text, ElementName=SearchBox}" Value="">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Grid>
                     <RadioButton x:Name="FilterAll" Content="All" IsChecked="True" GroupName="LibKind"
                                  Margin="0,0,6,0" Checked="Filter_Changed">
                         <RadioButton.Style>

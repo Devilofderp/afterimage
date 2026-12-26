@@ -39,10 +39,10 @@
             <!-- Ranked Games Table -->
             <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
                 <StackPanel>
-                    <DockPanel Margin="0,0,0,12">
-                        <TextBlock Text="Playtime by Game" FontSize="16" FontWeight="Bold" DockPanel.Dock="Left" />
+                    <DockPanel Margin="0,0,0,12" LastChildFill="False">
+                        <TextBlock Text="Playtime by Game" FontSize="16" FontWeight="Bold" DockPanel.Dock="Left" VerticalAlignment="Center" />
                         <Button Content="Refresh" Style="{StaticResource SecondaryButtonStyle}"
-                                DockPanel.Dock="Right" Padding="10,4" FontSize="12" Click="Refresh_Click" />
+                                DockPanel.Dock="Right" Padding="12,5" FontSize="12" Click="Refresh_Click" />
                     </DockPanel>
 
                     <TextBlock x:Name="EmptyGamesText" Text="No game playtime recorded yet. Playtime tracks automatically whenever a recognized game runs."

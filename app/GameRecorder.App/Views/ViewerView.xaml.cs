@@ -272,7 +272,7 @@ public partial class ViewerView : UserControl
 
     private void ScrubSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_suppressScrubSeek || !MpvHost.IsReady) return;
+        if (_suppressScrubSeek || !IsLoaded || MpvHost == null || !MpvHost.IsReady) return;
         if (_draggingScrubber)
             MpvHost.SeekExact(e.NewValue);
     }

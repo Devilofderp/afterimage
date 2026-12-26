@@ -83,7 +83,7 @@ public partial class SettingsView : UserControl
         bool av1Avail = _hardware.Encoders.Any(e => e.Codec == "av1" && e.Available);
 
         CodecCombo.Items.Clear();
-        CodecCombo.Items.Add(new ComboBoxItem { Content = "H.264 (Recommended — plays everywhere)", Tag = "h264", IsEnabled = h264Avail });
+        CodecCombo.Items.Add(new ComboBoxItem { Content = "H.264 (Recommended)", Tag = "h264", IsEnabled = h264Avail });
         CodecCombo.Items.Add(new ComboBoxItem { Content = "HEVC / H.265 (Smaller files)", Tag = "hevc", IsEnabled = hevcAvail });
         CodecCombo.Items.Add(new ComboBoxItem
         {
@@ -362,25 +362,31 @@ public partial class SettingsView : UserControl
 
     private void UpdateGainLabels()
     {
-        if (MicGainText == null) return;
-        MicGainText.Text = $"{MicGainSlider.Value * 100:F0}%";
-        GameGainText.Text = $"{GameGainSlider.Value * 100:F0}%";
-        VoiceGainText.Text = $"{VoiceGainSlider.Value * 100:F0}%";
-        DesktopGainText.Text = $"{DesktopGainSlider.Value * 100:F0}%";
+        if (MicGainText != null && MicGainSlider != null)
+            MicGainText.Text = $"{MicGainSlider.Value * 100:F0}%";
+        if (GameGainText != null && GameGainSlider != null)
+            GameGainText.Text = $"{GameGainSlider.Value * 100:F0}%";
+        if (VoiceGainText != null && VoiceGainSlider != null)
+            VoiceGainText.Text = $"{VoiceGainSlider.Value * 100:F0}%";
+        if (DesktopGainText != null && DesktopGainSlider != null)
+            DesktopGainText.Text = $"{DesktopGainSlider.Value * 100:F0}%";
     }
 
     private void UpdateKbLabels()
     {
-        if (KbPosXText == null) return;
-        KbPosXText.Text = $"{KbPosXSlider.Value * 100:F0}%";
-        KbPosYText.Text = $"{KbPosYSlider.Value * 100:F0}%";
-        KbScaleText.Text = $"{KbScaleSlider.Value * 100:F0}%";
-        KbOpacityText.Text = $"{KbOpacitySlider.Value * 100:F0}%";
+        if (KbPosXText != null && KbPosXSlider != null)
+            KbPosXText.Text = $"{KbPosXSlider.Value * 100:F0}%";
+        if (KbPosYText != null && KbPosYSlider != null)
+            KbPosYText.Text = $"{KbPosYSlider.Value * 100:F0}%";
+        if (KbScaleText != null && KbScaleSlider != null)
+            KbScaleText.Text = $"{KbScaleSlider.Value * 100:F0}%";
+        if (KbOpacityText != null && KbOpacitySlider != null)
+            KbOpacityText.Text = $"{KbOpacitySlider.Value * 100:F0}%";
     }
 
     private void ResolutionCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading) return;
+        if (_loading || CustomWidthBox == null || CustomHeightBox == null) return;
         var tag = GetSelectedTag(ResolutionCombo);
         if (tag != null && tag.Contains('x'))
         {
@@ -392,7 +398,7 @@ public partial class SettingsView : UserControl
 
     private void RateControlCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (QpPanel != null) UpdateRateControlPanels();
+        if (QpPanel != null && BitratePanel != null) UpdateRateControlPanels();
     }
 
     private void DesktopTargetCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
