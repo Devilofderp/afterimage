@@ -427,6 +427,7 @@ name = "recorder-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "chrono",
  "parking_lot",
  "recorder-audio",

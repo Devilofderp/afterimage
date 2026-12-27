@@ -82,7 +82,7 @@ public static unsafe class MpvNative
 
             if (_libHandle == IntPtr.Zero)
             {
-                error = "libmpv-2.dll not found. Place libmpv-2.dll next to GameRecorder.exe or set LIBMPV_DIR.";
+                error = "libmpv-2.dll not found. Place libmpv-2.dll next to Afterimage.exe or set LIBMPV_DIR.";
                 return false;
             }
 

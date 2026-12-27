@@ -12,10 +12,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_USER, WNDCLASSW,
+    GetSystemMetrics, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 use windows_core::PCWSTR;
 
@@ -45,9 +45,18 @@ pub enum TrayCommand {
     ExitEngine,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayIconState {
+    #[default]
+    Idle,
+    Recording,
+    Clipping,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TrayVisualState {
     pub is_recording: bool,
+    pub icon_state: TrayIconState,
     pub tooltip: String,
     pub desktop_fallback_enabled: bool,
     pub include_overlays: bool,
@@ -72,53 +81,53 @@ fn copy_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
     }
 }
 
-/// Creates a crisp 32x32 obsidian-crimson tray icon in memory (zero external .ico files needed).
-unsafe fn create_tray_icon(recording: bool) -> HICON {
-    const W: i32 = 32;
-    const H: i32 = 32;
-    let mut bgra = vec![0u8; (W * H * 4) as usize];
-    let cx = 15.5f32;
-    let cy = 15.5f32;
+const TRAY_IDLE_16: &[u8] = include_bytes!("../../../assets/tray_idle_16.bgra");
+const TRAY_IDLE_24: &[u8] = include_bytes!("../../../assets/tray_idle_24.bgra");
+const TRAY_IDLE_32: &[u8] = include_bytes!("../../../assets/tray_idle_32.bgra");
+const TRAY_REC_16: &[u8] = include_bytes!("../../../assets/tray_recording_16.bgra");
+const TRAY_REC_24: &[u8] = include_bytes!("../../../assets/tray_recording_24.bgra");
+const TRAY_REC_32: &[u8] = include_bytes!("../../../assets/tray_recording_32.bgra");
+const TRAY_CLIP_16: &[u8] = include_bytes!("../../../assets/tray_clipping_16.bgra");
+const TRAY_CLIP_24: &[u8] = include_bytes!("../../../assets/tray_clipping_24.bgra");
+const TRAY_CLIP_32: &[u8] = include_bytes!("../../../assets/tray_clipping_32.bgra");
 
-    for y in 0..H {
-        for x in 0..W {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * W + x) * 4) as usize;
-            if dist <= 14.5 {
-                if dist >= 11.8 {
-                    // Sharp crimson outer ring
-                    bgra[idx] = 0x26; // B
-                    bgra[idx + 1] = 0x26; // G
-                    bgra[idx + 2] = 0xDC; // R
-                    bgra[idx + 3] = 0xFF;
-                } else if recording && dist <= 6.8 {
-                    // Bright live crimson recording dot
-                    bgra[idx] = 0x44;
-                    bgra[idx + 1] = 0x44;
-                    bgra[idx + 2] = 0xEF;
-                    bgra[idx + 3] = 0xFF;
-                } else if !recording && dist <= 5.0 {
-                    // Muted steel center dot when idle
-                    bgra[idx] = 0xA8;
-                    bgra[idx + 1] = 0x9C;
-                    bgra[idx + 2] = 0x94;
-                    bgra[idx + 3] = 0xFF;
-                } else {
-                    // Obsidian interior (#0D0E12)
-                    bgra[idx] = 0x12;
-                    bgra[idx + 1] = 0x0E;
-                    bgra[idx + 2] = 0x0D;
-                    bgra[idx + 3] = 0xFF;
-                }
-            }
-        }
-    }
+/// Creates a DPI-appropriate Afterimage tray icon from embedded pixel-tuned BGRA assets.
+unsafe fn create_tray_icon(state: TrayIconState) -> HICON {
+    let sm_cx = GetSystemMetrics(SM_CXSMICON);
+    let (dim, bgra): (i32, &[u8]) = if sm_cx <= 18 {
+        (
+            16,
+            match state {
+                TrayIconState::Idle => TRAY_IDLE_16,
+                TrayIconState::Recording => TRAY_REC_16,
+                TrayIconState::Clipping => TRAY_CLIP_16,
+            },
+        )
+    } else if sm_cx <= 26 {
+        (
+            24,
+            match state {
+                TrayIconState::Idle => TRAY_IDLE_24,
+                TrayIconState::Recording => TRAY_REC_24,
+                TrayIconState::Clipping => TRAY_CLIP_24,
+            },
+        )
+    } else {
+        (
+            32,
+            match state {
+                TrayIconState::Idle => TRAY_IDLE_32,
+                TrayIconState::Recording => TRAY_REC_32,
+                TrayIconState::Clipping => TRAY_CLIP_32,
+            },
+        )
+    };
 
-    let color_bmp = CreateBitmap(W, H, 1, 32, Some(bgra.as_ptr() as *const _));
-    let mask_bytes = vec![0u8; (W * H / 8) as usize];
-    let mask_bmp = CreateBitmap(W, H, 1, 1, Some(mask_bytes.as_ptr() as *const _));
+    let color_bmp = CreateBitmap(dim, dim, 1, 32, Some(bgra.as_ptr() as *const _));
+    // Win32 CreateBitmap expects 1bpp scanlines padded to 16-bit WORD boundaries.
+    let stride_bytes = (((dim + 15) / 16) * 2) as usize;
+    let mask_bytes = vec![0u8; stride_bytes * dim as usize];
+    let mask_bmp = CreateBitmap(dim, dim, 1, 1, Some(mask_bytes.as_ptr() as *const _));
 
     let ii = ICONINFO {
         fIcon: true.into(),
@@ -136,22 +145,24 @@ unsafe fn create_tray_icon(recording: bool) -> HICON {
 struct TrayIcons {
     idle_raw: isize,
     recording_raw: isize,
+    clipping_raw: isize,
 }
 
 static TRAY_ICONS: OnceLock<Mutex<Option<TrayIcons>>> = OnceLock::new();
 
-unsafe fn tray_icon_handle(recording: bool) -> HICON {
+unsafe fn tray_icon_handle(state: TrayIconState) -> HICON {
     let slot = TRAY_ICONS.get_or_init(|| {
         Mutex::new(Some(TrayIcons {
-            idle_raw: create_tray_icon(false).0 as isize,
-            recording_raw: create_tray_icon(true).0 as isize,
+            idle_raw: create_tray_icon(TrayIconState::Idle).0 as isize,
+            recording_raw: create_tray_icon(TrayIconState::Recording).0 as isize,
+            clipping_raw: create_tray_icon(TrayIconState::Clipping).0 as isize,
         }))
     });
     if let Some(icons) = slot.lock().as_ref() {
-        let raw = if recording {
-            icons.recording_raw
-        } else {
-            icons.idle_raw
+        let raw = match state {
+            TrayIconState::Idle => icons.idle_raw,
+            TrayIconState::Recording => icons.recording_raw,
+            TrayIconState::Clipping => icons.clipping_raw,
         };
         HICON(raw as *mut _)
     } else {
@@ -177,7 +188,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
     };
 
-    add_item(CMD_OPEN_UI, "Open Game Recorder", None);
+    add_item(CMD_OPEN_UI, "Open Afterimage", None);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add_item(
         CMD_TOGGLE_RECORD,
@@ -205,7 +216,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         Some(vis.include_overlays),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add_item(CMD_EXIT_ENGINE, "Exit Recorder Engine", None);
+    add_item(CMD_EXIT_ENGINE, "Exit Afterimage Engine", None);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -242,7 +253,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 nid.hWnd = hwnd;
                 nid.uID = TRAY_UID;
                 nid.uFlags = NIF_ICON | NIF_TIP;
-                nid.hIcon = tray_icon_handle(vis.is_recording);
+                nid.hIcon = tray_icon_handle(vis.icon_state);
                 copy_wide_fixed(&mut nid.szTip, &vis.tooltip);
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
@@ -301,7 +312,7 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-/// Manages the persistent Windows System Tray icon for `recorder-engine.exe`.
+/// Manages the persistent Windows System Tray icon for `afterimage-engine.exe`.
 pub struct TrayController {
     rx: Receiver<TrayCommand>,
     hwnd_raw: isize,
@@ -315,7 +326,8 @@ impl TrayController {
             Arc::new(SharedTrayState {
                 visual: Mutex::new(TrayVisualState {
                     is_recording: false,
-                    tooltip: "Game Recorder — Ready".to_string(),
+                    icon_state: TrayIconState::Idle,
+                    tooltip: "Afterimage — Ready".to_string(),
                     desktop_fallback_enabled: false,
                     include_overlays: false,
                 }),
@@ -330,7 +342,7 @@ impl TrayController {
             .name("tray-icon-thread".to_string())
             .spawn(move || unsafe {
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
-                let class_name = to_wide_null("GameRecorderTrayHiddenWnd");
+                let class_name = to_wide_null("AfterimageTrayHiddenWnd");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(tray_wnd_proc),
                     hInstance: hinstance.into(),
@@ -363,8 +375,8 @@ impl TrayController {
                 nid.uID = TRAY_UID;
                 nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY_ICON;
-                nid.hIcon = tray_icon_handle(false);
-                copy_wide_fixed(&mut nid.szTip, "Game Recorder — Ready");
+                nid.hIcon = tray_icon_handle(TrayIconState::Idle);
+                copy_wide_fixed(&mut nid.szTip, "Afterimage — Ready");
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
                 let _ = hwnd_tx.send(hwnd.0 as isize);
@@ -379,6 +391,7 @@ impl TrayController {
                     if let Some(icons) = slot.lock().take() {
                         let _ = DestroyIcon(HICON(icons.idle_raw as *mut _));
                         let _ = DestroyIcon(HICON(icons.recording_raw as *mut _));
+                        let _ = DestroyIcon(HICON(icons.clipping_raw as *mut _));
                     }
                 }
             })

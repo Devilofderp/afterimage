@@ -10,14 +10,15 @@ use recorder_capture::{
 };
 use recorder_core::{
     clips_dir, default_database_path, default_thumbnails_dir, enumerate_monitors,
-    enumerate_windows, format_clip_filename, sessions_dir, KeyboardOverlayStyle, RecorderConfig,
+    enumerate_windows, format_clip_filename, migrate_legacy_data_dir_if_needed, sessions_dir,
+    KeyboardOverlayStyle, RecorderConfig,
 };
 use recorder_engine::{
     enforce_storage_cleanup, ensure_storage_writable, is_start_with_windows_enabled,
     play_clip_saved_chime, prepare_clip_write, set_start_with_windows, write_clip_snapshot,
     AutoRecorder, GlobalHotkeyManager, IpcResponse, IpcServer, NewRecordingEntry, PendingIpcCall,
     RecorderDb, RecordingKind, SharedReplayBuffer, SystemEvent, SystemEventWatcher, TrayCommand,
-    TrayController, TrayVisualState, MIN_REQUIRED_FREE_BYTES,
+    TrayController, TrayIconState, TrayVisualState, MIN_REQUIRED_FREE_BYTES,
 };
 use recorder_ffmpeg::{
     export_trimmed_mp4, generate_thumbnail_bmp, probe_media_file, FfmpegHwDevice,
@@ -172,9 +173,9 @@ fn launch_desktop_app() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidates = [
-                dir.join("GameRecorder.exe"),
-                dir.join("..\\..\\app\\GameRecorder.App\\bin\\Release\\net10.0-windows\\GameRecorder.exe"),
-                dir.join("..\\..\\app\\GameRecorder.App\\bin\\Debug\\net10.0-windows\\GameRecorder.exe"),
+                dir.join("Afterimage.exe"),
+                dir.join("..\\..\\app\\GameRecorder.App\\bin\\Release\\net10.0-windows\\Afterimage.exe"),
+                dir.join("..\\..\\app\\GameRecorder.App\\bin\\Debug\\net10.0-windows\\Afterimage.exe"),
             ];
             for c in candidates {
                 if c.is_file() {
@@ -329,6 +330,7 @@ fn handle_ipc_call(
     thumbs_in_flight: &mut HashSet<String>,
     cached_hw: &mut Option<Value>,
     export_state: &Arc<Mutex<ExportJobState>>,
+    clip_flash_until: &mut Option<Instant>,
     should_exit: &mut bool,
 ) {
     let id = call.req.id;
@@ -492,7 +494,10 @@ fn handle_ipc_call(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(30) as u32;
             match trigger_save_clip(auto, replay, dur, clip_done_tx, tray) {
-                Ok(path) => IpcResponse::ok(id, json!({ "path": path, "duration_secs": dur })),
+                Ok(path) => {
+                    *clip_flash_until = Some(Instant::now() + Duration::from_secs(2));
+                    IpcResponse::ok(id, json!({ "path": path, "duration_secs": dur }))
+                }
                 Err(e) => IpcResponse::err(id, e.to_string()),
             }
         }
@@ -715,7 +720,7 @@ fn main() -> Result<()> {
     ensure_winrt_initialized();
 
     // Ensure only one background recorder engine runs per user session.
-    let mutex_name = HSTRING::from("Local\\GameRecorderEngineSingleton_v1");
+    let mutex_name = HSTRING::from("Local\\AfterimageEngineSingleton_v1");
     let single_mutex = unsafe { CreateMutexW(None, false, &mutex_name) };
     if let Ok(handle) = single_mutex {
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -724,6 +729,10 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
+    }
+
+    if migrate_legacy_data_dir_if_needed() {
+        tracing::info!("Migrated existing config and database from legacy GameRecorder folder to Afterimage");
     }
 
     let cfg = RecorderConfig::load_default().unwrap_or_default();
@@ -765,7 +774,9 @@ fn main() -> Result<()> {
 
     let mut should_exit = false;
     let mut last_status_pub = Instant::now() - Duration::from_secs(1);
-    let mut last_tray_recording = false;
+    let mut last_tray_icon = TrayIconState::Idle;
+    let mut last_tray_tooltip = String::new();
+    let mut clip_flash_until: Option<Instant> = None;
 
     while !should_exit {
         // Handle Windows sleep/resume, screen lock/unlock, monitor/display changes, and USB drive disconnect/arrival.
@@ -825,9 +836,14 @@ fn main() -> Result<()> {
 
         // Handle global clip hotkeys.
         for trig in hotkeys.drain_triggers() {
-            if let Err(e) = trigger_save_clip(&mut auto, &replay, trig.duration_secs, &clip_done_tx, &tray) {
-                tracing::warn!("Clip hotkey ({}) failed: {}", trig.display, e);
-                auto.set_warning(Some(e.to_string()));
+            match trigger_save_clip(&mut auto, &replay, trig.duration_secs, &clip_done_tx, &tray) {
+                Ok(_) => {
+                    clip_flash_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+                Err(e) => {
+                    tracing::warn!("Clip hotkey ({}) failed: {}", trig.display, e);
+                    auto.set_warning(Some(e.to_string()));
+                }
             }
         }
 
@@ -843,7 +859,9 @@ fn main() -> Result<()> {
                     }
                 }
                 TrayCommand::SaveClip(secs) => {
-                    let _ = trigger_save_clip(&mut auto, &replay, secs, &clip_done_tx, &tray);
+                    if trigger_save_clip(&mut auto, &replay, secs, &clip_done_tx, &tray).is_ok() {
+                        clip_flash_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
                 }
                 TrayCommand::ToggleDesktopMode => {
                     let mut c = auto.config().clone();
@@ -876,6 +894,7 @@ fn main() -> Result<()> {
                 &mut thumbs_in_flight,
                 &mut cached_hw,
                 &export_state,
+                &mut clip_flash_until,
                 &mut should_exit,
             );
         }
@@ -909,15 +928,32 @@ fn main() -> Result<()> {
                 rb.used_bytes as f64 / (1024.0 * 1024.0),
             );
             let is_rec = snap.is_recording;
-            if is_rec != last_tray_recording || last_status_pub.elapsed() < Duration::from_millis(10) {
-                last_tray_recording = is_rec;
-                let tooltip = if let Some(src) = &snap.active_source_label {
-                    format!("Game Recorder — Recording {}", src)
-                } else {
-                    "Game Recorder — Ready".to_string()
-                };
+            let is_clipping = clip_flash_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false);
+            if !is_clipping {
+                clip_flash_until = None;
+            }
+            let icon_state = if is_clipping {
+                TrayIconState::Clipping
+            } else if is_rec {
+                TrayIconState::Recording
+            } else {
+                TrayIconState::Idle
+            };
+            let tooltip = if is_clipping {
+                "Afterimage — Saving Clip...".to_string()
+            } else if let Some(src) = &snap.active_source_label {
+                format!("Afterimage — Recording {}", src)
+            } else {
+                "Afterimage — Ready".to_string()
+            };
+            if icon_state != last_tray_icon || tooltip != last_tray_tooltip {
+                last_tray_icon = icon_state;
+                last_tray_tooltip = tooltip.clone();
                 tray.update_state(TrayVisualState {
                     is_recording: is_rec,
+                    icon_state,
                     tooltip,
                     desktop_fallback_enabled: snap.desktop_fallback_enabled,
                     include_overlays: snap.include_third_party_overlays,

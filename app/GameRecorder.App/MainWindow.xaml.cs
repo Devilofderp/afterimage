@@ -64,7 +64,7 @@ public partial class MainWindow : Window
         else
         {
             EngineConnText.Text = "Engine offline";
-            ShowAlert("Could not reach recorder-engine.exe. Make sure it is located next to GameRecorder.exe.");
+            ShowAlert("Could not reach afterimage-engine.exe. Make sure it is located next to Afterimage.exe.");
         }
         _statusTimer.Start();
     }
@@ -73,7 +73,7 @@ public partial class MainWindow : Window
     {
         _statusTimer.Stop();
         ViewerViewHost.StopPlayback();
-        // Intentionally does NOT stop recorder-engine.exe: background capture stays alive in system tray.
+        // Intentionally does NOT stop afterimage-engine.exe: background capture stays alive in system tray.
     }
 
     private async void StatusTimer_Tick(object? sender, EventArgs e)
@@ -116,12 +116,14 @@ public partial class MainWindow : Window
         var crimsonGlow = (Brush)FindResource("CrimsonGlowBgBrush");
         var emerald = (Brush)FindResource("EmeraldBrush");
         var amber = (Brush)FindResource("AmberBrush");
-        var muted = (Brush)FindResource("TextSecondaryBrush");
         var elevated = (Brush)FindResource("BgElevatedBrush");
         var crisp = (Brush)FindResource("BorderCrispBrush");
+        var idleTileBorder = new SolidColorBrush(Color.FromRgb(71, 85, 114));
+        var idleCoralDot = new SolidColorBrush(Color.FromRgb(244, 63, 94));
 
         if (st.IsRecording)
         {
+            BrandTileBorder.Stroke = crimson;
             BrandStatusDot.Fill = crimson;
             LiveDot.Fill = crimson;
             StatusPillBorder.Background = crimsonGlow;
@@ -136,6 +138,7 @@ public partial class MainWindow : Window
         }
         else if (st.State is "paused_storage" or "paused_system")
         {
+            BrandTileBorder.Stroke = amber;
             BrandStatusDot.Fill = amber;
             LiveDot.Fill = amber;
             StatusPillBorder.Background = elevated;
@@ -146,7 +149,8 @@ public partial class MainWindow : Window
         }
         else
         {
-            BrandStatusDot.Fill = muted;
+            BrandTileBorder.Stroke = idleTileBorder;
+            BrandStatusDot.Fill = idleCoralDot;
             LiveDot.Fill = emerald;
             StatusPillBorder.Background = elevated;
             StatusPillBorder.BorderBrush = crisp;

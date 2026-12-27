@@ -7,7 +7,8 @@ use windows::Win32::System::Registry::{
 use windows_core::HSTRING;
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE_NAME: &str = "GameRecorder";
+const VALUE_NAME: &str = "Afterimage";
+const LEGACY_VALUE_NAME: &str = "GameRecorder";
 
 /// Enables or disables starting the background recorder engine automatically at Windows sign-in.
 /// Uses the standard user-level `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key (no admin required).
@@ -25,6 +26,10 @@ pub fn set_start_with_windows(enabled: bool, engine_exe_path: &Path) -> Result<(
         .ok()
         .context("Failed to open HKCU Run registry key")?;
 
+        // Clean up any legacy pre-rebrand Run entry if present.
+        let legacy_name = HSTRING::from(LEGACY_VALUE_NAME);
+        let _ = RegDeleteValueW(hkey, &legacy_name);
+
         let name = HSTRING::from(VALUE_NAME);
         let res = if enabled {
             let cmd = format!("\"{}\" --tray", engine_exe_path.display());
@@ -32,7 +37,7 @@ pub fn set_start_with_windows(enabled: bool, engine_exe_path: &Path) -> Result<(
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(hkey, &name, Some(0), REG_SZ, Some(bytes))
                 .ok()
-                .context("RegSetValueExW failed for GameRecorder autostart")
+                .context("RegSetValueExW failed for Afterimage autostart")
         } else {
             let del = RegDeleteValueW(hkey, &name);
             // ERROR_FILE_NOT_FOUND (2) is fine when already disabled.

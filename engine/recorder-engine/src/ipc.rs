@@ -15,7 +15,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows_core::HSTRING;
 
-pub const IPC_PIPE_NAME: &str = r"\\.\pipe\GameRecorderEngine_v1";
+pub const IPC_PIPE_NAME: &str = r"\\.\pipe\AfterimageEngine_v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -61,7 +61,7 @@ pub struct PendingIpcCall {
     pub reply_tx: Sender<IpcResponse>,
 }
 
-/// Local-only Windows Named Pipe JSON-RPC server (`\\.\pipe\GameRecorderEngine_v1`).
+/// Local-only Windows Named Pipe JSON-RPC server (`\\.\pipe\AfterimageEngine_v1`).
 /// Zero network sockets; safe for multi-client / UI reopen workflows.
 pub struct IpcServer {
     rx: Receiver<PendingIpcCall>,

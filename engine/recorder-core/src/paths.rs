@@ -6,7 +6,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows_core::GUID;
 
-const APP_FOLDER_NAME: &str = "GameRecorder";
+const APP_FOLDER_NAME: &str = "Afterimage";
+const LEGACY_APP_FOLDER_NAME: &str = "GameRecorder";
 
 fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
     unsafe {
@@ -18,7 +19,7 @@ fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
 }
 
 /// Resolves the portable default recordings directory:
-/// `%USERPROFILE%\Videos\GameRecorder`, falling back to `.\Recordings` next to the executable.
+/// `%USERPROFILE%\Videos\Afterimage`, falling back to `.\Recordings` next to the executable.
 pub fn default_recordings_dir() -> PathBuf {
     if let Some(videos) = known_folder_path(&FOLDERID_Videos) {
         return videos.join(APP_FOLDER_NAME);
@@ -32,11 +33,11 @@ pub fn default_recordings_dir() -> PathBuf {
 }
 
 /// Resolves the persistent app data directory (portable sibling folder if `config.toml` exists next to exe,
-/// otherwise `%LOCALAPPDATA%\GameRecorder`).
+/// otherwise `%LOCALAPPDATA%\Afterimage`).
 pub fn default_data_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("config.toml").exists() || dir.join("portable.flag").exists() {
+    if is_portable_data_mode() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
                 return dir.to_path_buf();
             }
         }
@@ -45,6 +46,60 @@ pub fn default_data_dir() -> PathBuf {
         return local_app_data.join(APP_FOLDER_NAME);
     }
     PathBuf::from(".")
+}
+
+fn is_portable_data_mode() -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("config.toml").exists() || dir.join("portable.flag").exists();
+        }
+    }
+    false
+}
+
+/// One-time automatic migration from legacy `%LOCALAPPDATA%\GameRecorder` to `%LOCALAPPDATA%\Afterimage`.
+/// Runs only if `%LOCALAPPDATA%\Afterimage` does not exist yet while the legacy folder does.
+/// Copies `config.toml` and `recorder.db` (plus WAL/SHM if present) so settings and history carry over cleanly.
+pub fn migrate_legacy_data_dir_if_needed() -> bool {
+    if is_portable_data_mode() {
+        return false;
+    }
+    let Some(local_app_data) = known_folder_path(&FOLDERID_LocalAppData) else {
+        return false;
+    };
+    let legacy_dir = local_app_data.join(LEGACY_APP_FOLDER_NAME);
+    let target_dir = local_app_data.join(APP_FOLDER_NAME);
+    migrate_legacy_dir(&legacy_dir, &target_dir).unwrap_or(false)
+}
+
+/// Pure helper that performs the one-time legacy data copy from `legacy_dir` into `target_dir`.
+pub fn migrate_legacy_dir(legacy_dir: &Path, target_dir: &Path) -> std::io::Result<bool> {
+    if target_dir.exists() || !legacy_dir.is_dir() {
+        return Ok(false);
+    }
+
+    let files_to_copy = [
+        "config.toml",
+        "recorder.db",
+        "recorder.db-wal",
+        "recorder.db-shm",
+    ];
+    let has_any = files_to_copy.iter().any(|name| legacy_dir.join(name).is_file());
+    if !has_any {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(target_dir)?;
+    let mut copied_any = false;
+    for name in files_to_copy {
+        let src = legacy_dir.join(name);
+        if src.is_file() {
+            let dst = target_dir.join(name);
+            std::fs::copy(&src, &dst)?;
+            copied_any = true;
+        }
+    }
+    Ok(copied_any)
 }
 
 /// Resolves the configuration file path.
@@ -109,4 +164,43 @@ pub fn format_clip_filename(source_label: &str, duration_secs: u32) -> String {
     let safe = sanitize_filename(source_label);
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
     format!("{}_clip_{}s_{}.mp4", safe, duration_secs, stamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_config_and_db_once() {
+        let root = std::env::temp_dir().join(format!(
+            "afterimage_mig_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy = root.join("GameRecorder");
+        let target = root.join("Afterimage");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("config.toml"), "max_storage_gb = 300\n").unwrap();
+        std::fs::write(legacy.join("recorder.db"), b"sqlite-placeholder").unwrap();
+
+        assert!(migrate_legacy_dir(&legacy, &target).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.toml")).unwrap(),
+            "max_storage_gb = 300\n"
+        );
+        assert_eq!(
+            std::fs::read(target.join("recorder.db")).unwrap(),
+            b"sqlite-placeholder"
+        );
+
+        // Second call is a no-op and never overwrites modified target files.
+        std::fs::write(target.join("config.toml"), "max_storage_gb = 500\n").unwrap();
+        assert!(!migrate_legacy_dir(&legacy, &target).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.toml")).unwrap(),
+            "max_storage_gb = 500\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -619,7 +619,7 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="Save Recordings Folder" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                    <TextBox Grid.Column="1" x:Name="OutputDirBox" Margin="0,0,8,0" ToolTip="Leave empty for portable Videos\GameRecorder default" />
+                                    <TextBox Grid.Column="1" x:Name="OutputDirBox" Margin="0,0,8,0" ToolTip="Leave empty for portable Videos\Afterimage default" />
                                     <Button Grid.Column="2" Content="Browse..." Style="{StaticResource SecondaryButtonStyle}" Click="BrowseFolder_Click" />
                                 </Grid>
 
@@ -658,7 +658,7 @@
                             <StackPanel>
                                 <TextBlock Text="Startup &amp; System Tray" FontSize="14.5" FontWeight="Bold" Margin="0,0,0,12" />
                                 <CheckBox x:Name="StartWithWindowsCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
-                                          Content="Start background recorder engine with Windows (HKCU Run)" />
+                                          Content="Start Afterimage engine with Windows (HKCU Run)" />
                                 <CheckBox x:Name="MinimizeToTrayCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
                                           Content="Keep recording engine active in system tray when closing this window" />
                                 <CheckBox x:Name="ShowTrayNotifCheck" Style="{StaticResource SwitchCheckBoxStyle}"

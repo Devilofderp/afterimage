@@ -173,7 +173,7 @@ impl RawInputKeyTracker {
             .name("raw-input-keys".to_string())
             .spawn(move || unsafe {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
-                let class_name = to_wide_null("GameRecorderRawInputSink");
+                let class_name = to_wide_null("AfterimageRawInputSink");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(raw_input_wnd_proc),
                     hInstance: hinst.into(),
@@ -688,7 +688,7 @@ impl OnScreenKeyboardWindow {
             .name("keyboard-hud-window".to_string())
             .spawn(move || unsafe {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
-                let class_name = to_wide_null("GameRecorderKeyboardHudWnd");
+                let class_name = to_wide_null("AfterimageKeyboardHudWnd");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(hud_wnd_proc),
                     hInstance: hinst.into(),
@@ -706,7 +706,7 @@ impl OnScreenKeyboardWindow {
                 let Ok(hwnd) = CreateWindowExW(
                     ex_style,
                     PCWSTR(class_name.as_ptr()),
-                    PCWSTR(to_wide_null("Game Recorder Keyboard HUD").as_ptr()),
+                    PCWSTR(to_wide_null("Afterimage Keyboard HUD").as_ptr()),
                     WS_POPUP,
                     40,
                     800,

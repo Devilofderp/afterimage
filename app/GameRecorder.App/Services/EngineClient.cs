@@ -10,7 +10,7 @@ namespace GameRecorder.App.Services;
 
 public sealed class EngineClient
 {
-    private const string PipeName = "GameRecorderEngine_v1";
+    private const string PipeName = "AfterimageEngine_v1";
     private long _reqId;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -79,11 +79,11 @@ public sealed class EngineClient
         var baseDir = AppContext.BaseDirectory;
         var candidates = new[]
         {
-            Path.Combine(baseDir, "recorder-engine.exe"),
-            Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "target", "release", "recorder-engine.exe")),
-            Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "target", "debug", "recorder-engine.exe")),
-            Path.GetFullPath(Path.Combine(baseDir, "..", "target", "release", "recorder-engine.exe")),
-            Path.GetFullPath(Path.Combine(baseDir, "..", "target", "debug", "recorder-engine.exe")),
+            Path.Combine(baseDir, "afterimage-engine.exe"),
+            Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "target", "release", "afterimage-engine.exe")),
+            Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "target", "debug", "afterimage-engine.exe")),
+            Path.GetFullPath(Path.Combine(baseDir, "..", "target", "release", "afterimage-engine.exe")),
+            Path.GetFullPath(Path.Combine(baseDir, "..", "target", "debug", "afterimage-engine.exe")),
         };
         return candidates.FirstOrDefault(File.Exists);
     }

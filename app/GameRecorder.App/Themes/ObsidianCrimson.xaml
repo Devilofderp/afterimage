@@ -1,7 +1,7 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- Obsidian Crimson Palette (DevilHex-compatible high contrast) -->
+    <!-- Obsidian Crimson Palette (high contrast dark theme) -->
     <Color x:Key="BgDeepColor">#090A0E</Color>
     <Color x:Key="BgSidebarColor">#0E1016</Color>
     <Color x:Key="BgSurfaceColor">#141720</Color>

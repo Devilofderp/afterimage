@@ -42,9 +42,9 @@ pub const SONAR_EXECUTABLES: &[&str] = &["steelseriessonar.exe"];
 
 /// Recorder's own executables excluded from Track 5 to avoid feedback loops.
 pub const SELF_EXECUTABLES: &[&str] = &[
-    "recorder-engine.exe",
+    "afterimage-engine.exe",
     "recorder-cli.exe",
-    "gamerecorder.exe",
+    "afterimage.exe",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,7 +439,7 @@ mod tests {
             node(501, 500, "Spotify.exe"),
             node(600, 100, "SteelSeriesSonar.exe"),
             node(700, 100, "LeagueClientUx.exe"),
-            node(999, 100, "recorder-engine.exe"),
+            node(999, 100, "afterimage-engine.exe"),
         ]
         .into_iter()
         .collect();

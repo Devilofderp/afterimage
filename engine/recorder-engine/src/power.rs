@@ -108,7 +108,7 @@ impl SystemEventWatcher {
             .name("system-power-events".to_string())
             .spawn(move || unsafe {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
-                let class_name = to_wide_null("GameRecorderSystemEventWnd");
+                let class_name = to_wide_null("AfterimageSystemEventWnd");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(power_wnd_proc),
                     hInstance: hinst.into(),

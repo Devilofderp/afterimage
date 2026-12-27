@@ -1,5 +1,5 @@
-Personal Game Recorder — Third-Party Software Notices
-=====================================================
+Afterimage — Third-Party Software Notices
+=========================================
 
 This portable release dynamically links the following open-source libraries:
 

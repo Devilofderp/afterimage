@@ -37,4 +37,4 @@ pub use storage::{
     inspect_storage_status, query_drive_space, CleanupReport, StorageStatus,
     MIN_REQUIRED_FREE_BYTES,
 };
-pub use tray::{TrayCommand, TrayController, TrayVisualState};
+pub use tray::{TrayCommand, TrayController, TrayIconState, TrayVisualState};

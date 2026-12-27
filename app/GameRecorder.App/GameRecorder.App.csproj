@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <AssemblyName>GameRecorder</AssemblyName>
+    <AssemblyName>Afterimage</AssemblyName>
     <RootNamespace>GameRecorder.App</RootNamespace>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -10,7 +10,11 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Version>0.1.0</Version>
-    <Product>Game Recorder</Product>
+    <Product>Afterimage</Product>
     <Description>Lightweight automatic game and desktop recorder with multi-track audio and clip editor</Description>
+    <ApplicationIcon>..\..\assets\Afterimage.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="..\..\assets\Afterimage.ico" Link="Assets\Afterimage.ico" />
+  </ItemGroup>
 </Project>

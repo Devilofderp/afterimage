@@ -4,8 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "recorder-engine"
+name = "afterimage-engine"
 path = "src/main.rs"
+
+[build-dependencies]
+cc.workspace = true
 
 [dependencies]
 anyhow.workspace = true

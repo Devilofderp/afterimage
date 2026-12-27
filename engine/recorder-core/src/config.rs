@@ -186,7 +186,7 @@ impl VideoQualityConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
-    /// Custom save folder. None resolves portably to the user's Videos\GameRecorder folder.
+    /// Custom save folder. None resolves portably to the user's Videos\Afterimage folder.
     pub output_dir: Option<PathBuf>,
     /// Maximum total storage cap in gigabytes (default 300 GB).
     pub max_storage_gb: u64,
