@@ -118,7 +118,15 @@ public partial class MainWindow : Window
         var amber = (Brush)FindResource("AmberBrush");
         var elevated = (Brush)FindResource("BgElevatedBrush");
         var crisp = (Brush)FindResource("BorderCrispBrush");
-        var idleTileBorder = new SolidColorBrush(Color.FromRgb(71, 85, 114));
+        var idleTileBorder = new LinearGradientBrush(
+            new GradientStopCollection
+            {
+                new(Color.FromRgb(100, 116, 152), 0.0),
+                new(Color.FromRgb(55, 66, 93), 0.5),
+                new(Color.FromRgb(34, 41, 61), 1.0),
+            },
+            new Point(0, 0),
+            new Point(0, 1));
         var idleCoralDot = new SolidColorBrush(Color.FromRgb(244, 63, 94));
 
         if (st.IsRecording)

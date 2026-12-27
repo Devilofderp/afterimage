@@ -21,28 +21,46 @@
                 <!-- Brand Header -->
                 <StackPanel DockPanel.Dock="Top" Margin="14,14,12,10">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Viewbox Width="28" Height="28" Margin="0,0,9,0" Stretch="Uniform">
-                            <Canvas Width="32" Height="32">
-                                <Rectangle x:Name="BrandTileBorder" Width="30" Height="30" Canvas.Left="1" Canvas.Top="1"
-                                           RadiusX="7" RadiusY="7" Stroke="#475572" StrokeThickness="1.2">
+                        <Viewbox Width="30" Height="30" Margin="0,0,9,0" Stretch="Uniform">
+                            <Canvas Width="512" Height="512">
+                                <!-- Sleek Beveled Dark Tile (Option 1 — Echo Frames) -->
+                                <Rectangle x:Name="BrandTileBorder" Width="464" Height="464" Canvas.Left="24" Canvas.Top="24"
+                                           RadiusX="108" RadiusY="108" StrokeThickness="12">
                                     <Rectangle.Fill>
-                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                            <GradientStop Color="#1A202F" Offset="0" />
-                                            <GradientStop Color="#0B0E16" Offset="1" />
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0.3,1">
+                                            <GradientStop Color="#1E2538" Offset="0" />
+                                            <GradientStop Color="#0B0E17" Offset="1" />
                                         </LinearGradientBrush>
                                     </Rectangle.Fill>
+                                    <Rectangle.Stroke>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                            <GradientStop Color="#647498" Offset="0" />
+                                            <GradientStop Color="#37425D" Offset="0.5" />
+                                            <GradientStop Color="#22293D" Offset="1" />
+                                        </LinearGradientBrush>
+                                    </Rectangle.Stroke>
                                 </Rectangle>
-                                <!-- Ghost frame 1 (back echo) -->
-                                <Rectangle Width="16" Height="12.5" Canvas.Left="4.5" Canvas.Top="5"
-                                           RadiusX="2.4" RadiusY="2.4" Fill="#1494A3B8" Stroke="#6E94A3B8" StrokeThickness="1.0" />
-                                <!-- Ghost frame 2 (mid echo) -->
-                                <Rectangle Width="16" Height="12.5" Canvas.Left="7.8" Canvas.Top="8.4"
-                                           RadiusX="2.4" RadiusY="2.4" Fill="#20BAC8E0" Stroke="#AECBD5E1" StrokeThickness="1.15" />
-                                <!-- Main foreground capture frame -->
-                                <Rectangle Width="16" Height="12.5" Canvas.Left="11.2" Canvas.Top="12"
-                                           RadiusX="2.4" RadiusY="2.4" Fill="#0E121C" Stroke="#F4F7FC" StrokeThickness="1.5" />
-                                <!-- Live status record dot -->
-                                <Ellipse x:Name="BrandStatusDot" Width="5.6" Height="5.6" Canvas.Left="16.4" Canvas.Top="15.45"
+                                <!-- Ghost Frame 1 (Farthest Trail) -->
+                                <Rectangle Width="256" Height="196" Canvas.Left="82" Canvas.Top="88"
+                                           RadiusX="34" RadiusY="34" Fill="#1494A3B8" Stroke="#7094A3B8" StrokeThickness="12" />
+                                <!-- Ghost Frame 2 (Mid Trail) -->
+                                <Rectangle Width="256" Height="196" Canvas.Left="130" Canvas.Top="140"
+                                           RadiusX="34" RadiusY="34" Fill="#1FCBD5E1" Stroke="#B8CBD5E1" StrokeThickness="13" />
+                                <!-- Lead Capture Frame -->
+                                <Rectangle Width="256" Height="196" Canvas.Left="180" Canvas.Top="196"
+                                           RadiusX="34" RadiusY="34" Fill="#0E121E" StrokeThickness="16">
+                                    <Rectangle.Stroke>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                            <GradientStop Color="#FFFFFF" Offset="0" />
+                                            <GradientStop Color="#DCE4F0" Offset="1" />
+                                        </LinearGradientBrush>
+                                    </Rectangle.Stroke>
+                                </Rectangle>
+                                <!-- Viewfinder Corner Brackets -->
+                                <Path Data="M 208 242 L 208 224 L 226 224 M 408 242 L 408 224 L 390 224 M 208 346 L 208 364 L 226 364 M 408 346 L 408 364 L 390 364"
+                                      Stroke="#6894A3B8" StrokeThickness="6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                <!-- Glowing Crimson/Coral Record Dot -->
+                                <Ellipse x:Name="BrandStatusDot" Width="96" Height="96" Canvas.Left="260" Canvas.Top="246"
                                          Fill="#F43F5E" />
                             </Canvas>
                         </Viewbox>
