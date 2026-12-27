@@ -9,7 +9,7 @@
         Background="{StaticResource BgDeepBrush}">
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="228" />
+            <ColumnDefinition Width="196" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
@@ -18,130 +18,96 @@
                 BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,1,0">
             <DockPanel LastChildFill="True">
                 <!-- Brand Header -->
-                <StackPanel DockPanel.Dock="Top" Margin="18,18,16,14">
+                <StackPanel DockPanel.Dock="Top" Margin="14,14,12,10">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Width="26" Height="26" CornerRadius="13" Background="{StaticResource CrimsonGlowBgBrush}"
-                                BorderBrush="{StaticResource CrimsonBrightBrush}" BorderThickness="2" Margin="0,0,10,0">
-                            <Ellipse x:Name="BrandStatusDot" Width="10" Height="10" Fill="{StaticResource TextSecondaryBrush}" />
+                        <Border Width="22" Height="22" CornerRadius="11" Background="{StaticResource CrimsonGlowBgBrush}"
+                                BorderBrush="{StaticResource CrimsonBrightBrush}" BorderThickness="1.5" Margin="0,0,8,0">
+                            <Ellipse x:Name="BrandStatusDot" Width="8" Height="8" Fill="{StaticResource TextSecondaryBrush}" />
                         </Border>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="GAME RECORDER" FontSize="13.5" FontWeight="Bold" />
-                            <TextBlock x:Name="EngineConnText" Text="Connecting to engine..." FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" />
+                            <TextBlock Text="GAME RECORDER" FontSize="12.5" FontWeight="Bold" />
+                            <TextBlock x:Name="EngineConnText" Text="Connecting..." FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
                         </StackPanel>
                     </StackPanel>
                 </StackPanel>
 
                 <!-- Bottom Status & Storage Summary -->
-                <Border DockPanel.Dock="Bottom" Margin="12,0,12,14" Background="{StaticResource BgSurfaceBrush}"
-                        BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="8" Padding="12">
+                <Border DockPanel.Dock="Bottom" Margin="10,0,10,12" Background="{StaticResource BgSurfaceBrush}"
+                        BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Padding="10,9">
                     <StackPanel>
-                        <DockPanel Margin="0,0,0,6">
-                            <TextBlock Text="REPLAY BUFFER" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
-                            <TextBlock x:Name="SidebarReplayText" Text="0s • 0 MB" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" />
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock Text="REPLAY" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
+                            <TextBlock x:Name="SidebarReplayText" Text="0s • 0 MB" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" />
                         </DockPanel>
-                        <Grid Height="5" Background="#090A0E" Margin="0,0,0,10">
+                        <Grid Height="4" Background="#090A0E" Margin="0,0,0,8">
                             <Border x:Name="ReplayFillBar" Background="{StaticResource CrimsonBrightBrush}" CornerRadius="2" HorizontalAlignment="Left" Width="2" />
                         </Grid>
 
-                        <DockPanel Margin="0,0,0,6">
-                            <TextBlock Text="STORAGE" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
-                            <TextBlock x:Name="SidebarStorageText" Text="0 GB / 300 GB" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" />
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock Text="STORAGE" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
+                            <TextBlock x:Name="SidebarStorageText" Text="0 GB / 300 GB" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" />
                         </DockPanel>
-                        <Grid Height="5" Background="#090A0E" Margin="0,0,0,4">
+                        <Grid Height="4" Background="#090A0E" Margin="0,0,0,3">
                             <Border x:Name="StorageFillBar" Background="#60A5FA" CornerRadius="2" HorizontalAlignment="Left" Width="2" />
                         </Grid>
-                        <TextBlock x:Name="SidebarDriveFreeText" Text="Checking drive..." FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,10" />
+                        <TextBlock x:Name="SidebarDriveFreeText" Text="Checking drive..." FontSize="10" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,8" />
 
-                        <Button x:Name="StartStopBtn" Content="Start Desktop Rec" Style="{StaticResource PrimaryButtonStyle}"
-                                FontSize="12" Padding="10,7" Click="StartStop_Click" />
-                        <TextBlock Text="Closing window leaves engine in tray" FontSize="10" Foreground="{StaticResource TextMutedBrush}"
-                                   HorizontalAlignment="Center" Margin="0,7,0,0" />
+                        <Button x:Name="StartStopBtn" Content="Record Desktop" Style="{StaticResource PrimaryButtonStyle}"
+                                FontSize="11.5" Padding="8,6" Click="StartStop_Click"
+                                ToolTip="Start or stop manual recording. Closing this window keeps the engine in the tray." />
                     </StackPanel>
                 </Border>
 
                 <!-- Navigation Buttons -->
-                <StackPanel Margin="4,4,4,0">
+                <StackPanel Margin="2,2,2,0">
                     <RadioButton x:Name="NavLibrary" Content="Library" Style="{StaticResource NavRadioStyle}"
-                                 IsChecked="True" Checked="Nav_Checked" Tag="library" />
+                                 Padding="12,8" FontSize="13" IsChecked="True" Checked="Nav_Checked" Tag="library" />
                     <RadioButton x:Name="NavViewer" Content="Viewer &amp; Editor" Style="{StaticResource NavRadioStyle}"
-                                 Checked="Nav_Checked" Tag="viewer" />
+                                 Padding="12,8" FontSize="13" Checked="Nav_Checked" Tag="viewer" />
                     <RadioButton x:Name="NavPlaytime" Content="Playtime" Style="{StaticResource NavRadioStyle}"
-                                 Checked="Nav_Checked" Tag="playtime" />
+                                 Padding="12,8" FontSize="13" Checked="Nav_Checked" Tag="playtime" />
                     <RadioButton x:Name="NavSettings" Content="Settings" Style="{StaticResource NavRadioStyle}"
-                                 Checked="Nav_Checked" Tag="settings" />
+                                 Padding="12,8" FontSize="13" Checked="Nav_Checked" Tag="settings" />
                 </StackPanel>
             </DockPanel>
         </Border>
 
         <!-- RIGHT CONTENT AREA -->
-        <Grid Grid.Column="1" Margin="18,14,18,16">
+        <Grid Grid.Column="1" Margin="14,10,14,12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <!-- TOP LIVE STATUS & QUICK ACTION BAR -->
-            <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,10" Margin="0,0,0,12">
+            <!-- COMPACT TOP STATUS & CLIP BAR -->
+            <Border Grid.Row="0" Background="{StaticResource BgSurfaceBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                    CornerRadius="6" Padding="10,6" Margin="0,0,0,10">
                 <DockPanel LastChildFill="False">
-                    <!-- Live State + Audio Meters -->
+                    <!-- Clean Live Status & Active Recording Badge -->
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                         <Border x:Name="StatusPillBorder" Background="{StaticResource BgElevatedBrush}"
                                 BorderBrush="{StaticResource BorderCrispBrush}" BorderThickness="1"
-                                CornerRadius="4" Padding="9,4" Margin="0,0,12,0">
+                                CornerRadius="4" Padding="8,3" Margin="0,0,10,0">
                             <StackPanel Orientation="Horizontal">
-                                <Ellipse x:Name="LiveDot" Width="8" Height="8" Fill="{StaticResource EmeraldBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                <TextBlock x:Name="LiveStatusLabel" Text="READY — WATCHING FOR GAMES" FontSize="11.5" FontWeight="Bold" />
+                                <Ellipse x:Name="LiveDot" Width="7" Height="7" Fill="{StaticResource EmeraldBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                <TextBlock x:Name="LiveStatusLabel" Text="READY" FontSize="11" FontWeight="Bold" />
                             </StackPanel>
                         </Border>
-                        <TextBlock x:Name="LiveDetailLabel" Text="1080p 60 FPS • 5-Track Audio"
-                                   FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,14,0" />
-
-                        <!-- Mini 4-Track Audio Peak Bars -->
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="Live audio levels: Mic / Game / Voice / Desktop">
-                            <StackPanel Margin="0,0,6,0">
-                                <TextBlock Text="MIC" FontSize="8.5" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" />
-                                <Border Width="24" Height="5" Background="#090A0E" CornerRadius="2">
-                                    <Border x:Name="MeterMic" Background="{StaticResource CrimsonBrightBrush}" CornerRadius="2" HorizontalAlignment="Left" Width="1" />
-                                </Border>
-                            </StackPanel>
-                            <StackPanel Margin="0,0,6,0">
-                                <TextBlock Text="GAME" FontSize="8.5" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" />
-                                <Border Width="24" Height="5" Background="#090A0E" CornerRadius="2">
-                                    <Border x:Name="MeterGame" Background="{StaticResource EmeraldBrush}" CornerRadius="2" HorizontalAlignment="Left" Width="1" />
-                                </Border>
-                            </StackPanel>
-                            <StackPanel Margin="0,0,6,0">
-                                <TextBlock Text="VOICE" FontSize="8.5" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" />
-                                <Border Width="24" Height="5" Background="#090A0E" CornerRadius="2">
-                                    <Border x:Name="MeterVoice" Background="#60A5FA" CornerRadius="2" HorizontalAlignment="Left" Width="1" />
-                                </Border>
-                            </StackPanel>
-                            <StackPanel>
-                                <TextBlock Text="DESK" FontSize="8.5" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" />
-                                <Border Width="24" Height="5" Background="#090A0E" CornerRadius="2">
-                                    <Border x:Name="MeterDesk" Background="#A78BFA" CornerRadius="2" HorizontalAlignment="Left" Width="1" />
-                                </Border>
-                            </StackPanel>
-                        </StackPanel>
+                        <TextBlock x:Name="LiveDetailLabel" Text="1080p 60fps • Watching for games"
+                                   FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
                     </StackPanel>
 
-                    <!-- Quick Toggles & Instant Clip Save -->
+                    <!-- Compact Clip Triggers -->
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
-                        <ToggleButton x:Name="QuickDesktopToggle" Content="Desktop Mode" Style="{StaticResource PillToggleStyle}"
-                                      Margin="0,0,6,0" Click="QuickDesktop_Click" />
-                        <ToggleButton x:Name="QuickOverlaysToggle" Content="Overlays" Style="{StaticResource PillToggleStyle}"
-                                      Margin="0,0,6,0" Click="QuickOverlays_Click" />
-                        <ToggleButton x:Name="QuickKeysToggle" Content="Keys HUD" Style="{StaticResource PillToggleStyle}"
-                                      Margin="0,0,10,0" Click="QuickKeys_Click" />
-
-                        <TextBlock Text="CLIP:" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}"
+                        <TextBlock Text="CLIP" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}"
                                    VerticalAlignment="Center" Margin="0,0,6,0" />
-                        <Button Content="15s" Style="{StaticResource SecondaryButtonStyle}" Padding="8,4" FontSize="11.5" Margin="0,0,4,0" Click="SaveClip_Click" Tag="15" />
-                        <Button Content="30s" Style="{StaticResource SecondaryButtonStyle}" Padding="8,4" FontSize="11.5" Margin="0,0,4,0" Click="SaveClip_Click" Tag="30" />
-                        <Button Content="1m" Style="{StaticResource SecondaryButtonStyle}" Padding="8,4" FontSize="11.5" Margin="0,0,4,0" Click="SaveClip_Click" Tag="60" />
-                        <Button Content="2m" Style="{StaticResource SecondaryButtonStyle}" Padding="8,4" FontSize="11.5" Margin="0,0,4,0" Click="SaveClip_Click" Tag="120" />
-                        <Button Content="5m" Style="{StaticResource SecondaryButtonStyle}" Padding="8,4" FontSize="11.5" Click="SaveClip_Click" Tag="300" />
+                        <Button Content="15s" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11" Margin="0,0,4,0" Click="SaveClip_Click" Tag="15" />
+                        <Button Content="30s" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11" Margin="0,0,4,0" Click="SaveClip_Click" Tag="30" />
+                        <Button Content="1m" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11" Margin="0,0,4,0" Click="SaveClip_Click" Tag="60" />
+                        <Button Content="2m" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11" Margin="0,0,4,0" Click="SaveClip_Click" Tag="120" />
+                        <Button Content="5m" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11" Click="SaveClip_Click" Tag="300" />
                     </StackPanel>
                 </DockPanel>
             </Border>
@@ -149,11 +115,11 @@
             <!-- Alert / Toast Notification Banner -->
             <Border Grid.Row="1" x:Name="AlertBanner" Background="{StaticResource CrimsonGlowBgBrush}"
                     BorderBrush="{StaticResource CrimsonBrightBrush}" BorderThickness="1" CornerRadius="6"
-                    Padding="12,7" Margin="0,0,0,10" Visibility="Collapsed">
+                    Padding="10,6" Margin="0,0,0,8" Visibility="Collapsed">
                 <DockPanel>
-                    <Button DockPanel.Dock="Right" Content="Dismiss" Style="{StaticResource SecondaryButtonStyle}"
-                            Padding="8,2" FontSize="11" Click="DismissAlert_Click" />
-                    <TextBlock x:Name="AlertBannerText" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold" />
+                    <Button DockPanel.Dock="Right" Content="Dismiss" Style="{StaticResource GhostButtonStyle}"
+                            Padding="7,2" FontSize="11" Click="DismissAlert_Click" />
+                    <TextBlock x:Name="AlertBannerText" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" />
                 </DockPanel>
             </Border>
 

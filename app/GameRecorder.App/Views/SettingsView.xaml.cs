@@ -231,6 +231,8 @@ public partial class SettingsView : UserControl
         MaxStorageGbBox.Text = c.Storage.MaxStorageGb.ToString();
         RetentionDaysBox.Text = (c.Storage.RetentionDays ?? 0).ToString();
         AutoDeleteOldestCheck.IsChecked = c.Storage.AutoDeleteOldestSessions;
+        IncludeClipsInLimitCheck.IsChecked = c.Storage.IncludeClipsInStorageLimit;
+        UpdateClipPolicyBanner();
         StartWithWindowsCheck.IsChecked = c.General.StartWithWindows;
         MinimizeToTrayCheck.IsChecked = c.General.MinimizeToTray;
         ShowTrayNotifCheck.IsChecked = c.General.ShowTrayNotifications;
@@ -330,6 +332,7 @@ public partial class SettingsView : UserControl
         c.Storage.MaxStorageGb = ulong.TryParse(MaxStorageGbBox.Text, out ulong gb) && gb >= 1 ? gb : 300;
         c.Storage.RetentionDays = uint.TryParse(RetentionDaysBox.Text, out uint rd) && rd > 0 ? rd : null;
         c.Storage.AutoDeleteOldestSessions = AutoDeleteOldestCheck.IsChecked == true;
+        c.Storage.IncludeClipsInStorageLimit = IncludeClipsInLimitCheck.IsChecked == true;
 
         c.General.StartWithWindows = StartWithWindowsCheck.IsChecked == true;
         c.General.MinimizeToTray = MinimizeToTrayCheck.IsChecked == true;
@@ -591,6 +594,34 @@ public partial class SettingsView : UserControl
             OutputDirBox.Text = dlg.FolderName;
     }
 
+    private void IncludeClipsInLimitCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        UpdateClipPolicyBanner();
+    }
+
+    private void UpdateClipPolicyBanner()
+    {
+        if (ClipPolicyBanner == null || ClipPolicyText == null || IncludeClipsInLimitCheck == null)
+            return;
+
+        if (IncludeClipsInLimitCheck.IsChecked == true)
+        {
+            var amber = (System.Windows.Media.Brush)FindResource("AmberBrush");
+            ClipPolicyBanner.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(42, 31, 14));
+            ClipPolicyBanner.BorderBrush = amber;
+            ClipPolicyText.Foreground = amber;
+            ClipPolicyText.Text = "Clips count toward cap: unpinned sessions prune first, then oldest unpinned clips (pinned items kept).";
+        }
+        else
+        {
+            var emerald = (System.Windows.Media.Brush)FindResource("EmeraldBrush");
+            ClipPolicyBanner.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(16, 41, 32));
+            ClipPolicyBanner.BorderBrush = emerald;
+            ClipPolicyText.Foreground = emerald;
+            ClipPolicyText.Text = "Saved clips are excluded from the storage limit and never auto-deleted.";
+        }
+    }
+
     private async void RunCleanup_Click(object sender, RoutedEventArgs e)
     {
         if (_client == null) return;
@@ -599,7 +630,7 @@ public partial class SettingsView : UserControl
             var res = await _client.TriggerCleanupAsync();
             int del = res.GetProperty("deleted_count").GetInt32();
             ulong freed = res.GetProperty("freed_bytes").GetUInt64();
-            SaveFeedbackText.Text = $"Cleanup complete: removed {del} old session(s), freed {StorageStatusDto.FormatBytes(freed)}.";
+            SaveFeedbackText.Text = $"Cleanup complete: removed {del} old recording(s), freed {StorageStatusDto.FormatBytes(freed)}.";
         }
         catch (Exception ex)
         {

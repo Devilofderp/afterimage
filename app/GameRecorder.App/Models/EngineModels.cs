@@ -35,6 +35,12 @@ public sealed class StorageStatusDto
     [JsonPropertyName("total_used_bytes")]
     public ulong TotalUsedBytes { get; set; }
 
+    [JsonPropertyName("cap_counted_bytes")]
+    public ulong CapCountedBytes { get; set; }
+
+    [JsonPropertyName("include_clips_in_storage_limit")]
+    public bool IncludeClipsInStorageLimit { get; set; }
+
     [JsonPropertyName("cap_bytes")]
     public ulong CapBytes { get; set; }
 
@@ -47,9 +53,10 @@ public sealed class StorageStatusDto
     [JsonPropertyName("warning")]
     public string? Warning { get; set; }
 
-    public double UsedRatio => CapBytes > 0 ? Math.Clamp((double)TotalUsedBytes / CapBytes, 0.0, 1.0) : 0.0;
-    public string UsedSummary => $"{FormatBytes(TotalUsedBytes)} / {FormatBytes(CapBytes)} cap";
-    public string DriveFreeSummary => DriveAvailable ? $"{FormatBytes(DriveFreeBytes)} free on drive" : "Drive offline";
+    public ulong EffectiveCountedBytes => CapCountedBytes > 0 || !IncludeClipsInStorageLimit ? CapCountedBytes : TotalUsedBytes;
+    public double UsedRatio => CapBytes > 0 ? Math.Clamp((double)EffectiveCountedBytes / CapBytes, 0.0, 1.0) : 0.0;
+    public string UsedSummary => $"{FormatBytes(EffectiveCountedBytes)} / {FormatBytes(CapBytes)}";
+    public string DriveFreeSummary => DriveAvailable ? $"{FormatBytes(DriveFreeBytes)} free" : "Drive offline";
 
     public static string FormatBytes(ulong bytes)
     {
@@ -546,6 +553,9 @@ public sealed class StorageConfigDto
 
     [JsonPropertyName("retention_days")]
     public uint? RetentionDays { get; set; }
+
+    [JsonPropertyName("include_clips_in_storage_limit")]
+    public bool IncludeClipsInStorageLimit { get; set; }
 }
 
 public sealed class AudioConfigDto

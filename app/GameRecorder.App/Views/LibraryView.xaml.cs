@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -32,7 +31,7 @@ public partial class LibraryView : UserControl
     {
         public string GameName { get; init; } = "";
         public List<RecordingCardVm> Items { get; init; } = new();
-        public string CountBadge => $"{Items.Count} item{(Items.Count == 1 ? "" : "s")}";
+        public string CountBadge => $"{Items.Count}";
     }
 
     public LibraryView()
@@ -125,9 +124,7 @@ public partial class LibraryView : UserControl
 
         GroupsList.ItemsSource = groups;
         EmptyStateCard.Visibility = groups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        int clipCount = filtered.Count(e => e.IsClip);
-        int sessCount = filtered.Count - clipCount;
-        CountSummaryText.Text = $"{filtered.Count} total ({clipCount} clips, {sessCount} sessions)";
+        CountSummaryText.Text = $"{filtered.Count} item{(filtered.Count == 1 ? "" : "s")}";
     }
 
     private static ImageSource? LoadBitmapSafe(string? path)
@@ -168,9 +165,9 @@ public partial class LibraryView : UserControl
 
     private void OpenFolder_Click(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrWhiteSpace(_outputFolder) && Directory.Exists(_outputFolder))
+        if (!string.IsNullOrWhiteSpace(_outputFolder))
         {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_outputFolder}\"") { UseShellExecute = true });
+            FileManagerHelper.OpenFolder(_outputFolder);
         }
     }
 
@@ -206,9 +203,9 @@ public partial class LibraryView : UserControl
 
     private void RevealFile_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button btn && btn.Tag is RecordingEntryDto entry && File.Exists(entry.FilePath))
+        if (sender is Button btn && btn.Tag is RecordingEntryDto entry)
         {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{entry.FilePath}\"") { UseShellExecute = true });
+            FileManagerHelper.RevealFile(entry.FilePath);
         }
     }
 

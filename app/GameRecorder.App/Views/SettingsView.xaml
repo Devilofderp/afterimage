@@ -637,12 +637,17 @@
                                 </Grid>
 
                                 <CheckBox x:Name="AutoDeleteOldestCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
-                                          Content="Automatically delete oldest full session recordings when exceeding cap or retention" />
+                                          Content="Automatically delete oldest unpinned recordings when exceeding cap or retention" />
+
+                                <CheckBox x:Name="IncludeClipsInLimitCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
+                                          Content="Count saved clips toward storage limit"
+                                          Checked="IncludeClipsInLimitCheck_Changed" Unchecked="IncludeClipsInLimitCheck_Changed" />
 
                                 <DockPanel LastChildFill="False">
-                                    <Border DockPanel.Dock="Left" Background="#102920" BorderBrush="{StaticResource EmeraldBrush}"
+                                    <Border x:Name="ClipPolicyBanner" DockPanel.Dock="Left" Background="#102920" BorderBrush="{StaticResource EmeraldBrush}"
                                             BorderThickness="1" CornerRadius="5" Padding="10,5">
-                                        <TextBlock Text="Saved clips are NEVER automatically deleted." Foreground="{StaticResource EmeraldBrush}" FontSize="12" FontWeight="SemiBold" />
+                                        <TextBlock x:Name="ClipPolicyText" Text="Saved clips are excluded from the storage limit and never auto-deleted."
+                                                   Foreground="{StaticResource EmeraldBrush}" FontSize="12" FontWeight="SemiBold" />
                                     </Border>
                                     <Button DockPanel.Dock="Right" Content="Run Cleanup Now" Style="{StaticResource SecondaryButtonStyle}" Click="RunCleanup_Click" />
                                 </DockPanel>

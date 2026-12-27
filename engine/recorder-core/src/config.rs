@@ -190,12 +190,14 @@ pub struct StorageConfig {
     pub output_dir: Option<PathBuf>,
     /// Maximum total storage cap in gigabytes (default 300 GB).
     pub max_storage_gb: u64,
-    /// Automatically delete the oldest full session recordings when exceeding the cap.
-    /// Saved clips are never automatically deleted.
+    /// Automatically delete oldest unpinned recordings when exceeding the cap or retention window.
     pub auto_delete_oldest_sessions: bool,
     /// Optional retention window in days for full session recordings (None = keep until cap).
-    /// Saved clips are never automatically deleted.
     pub retention_days: Option<u32>,
+    /// When true, saved clips count toward `max_storage_gb` and oldest unpinned clips may be
+    /// auto-deleted after unpinned sessions if still over cap. Defaults to false.
+    #[serde(default)]
+    pub include_clips_in_storage_limit: bool,
 }
 
 impl Default for StorageConfig {
@@ -205,6 +207,7 @@ impl Default for StorageConfig {
             max_storage_gb: 300,
             auto_delete_oldest_sessions: true,
             retention_days: None,
+            include_clips_in_storage_limit: false,
         }
     }
 }
@@ -216,9 +219,9 @@ impl StorageConfig {
             .unwrap_or_else(default_recordings_dir)
     }
 
-    /// Saved clips are always exempt from automatic storage cleanup.
+    /// Returns true when saved clips are exempt from automatic storage cleanup.
     pub const fn clips_never_auto_deleted(&self) -> bool {
-        true
+        !self.include_clips_in_storage_limit
     }
 }
 
@@ -507,6 +510,7 @@ mod tests {
         assert_eq!(cfg.video.rate_control, RateControl::Cqp { qp: 23 });
         assert_eq!(cfg.storage.max_storage_gb, 300);
         assert!(cfg.storage.auto_delete_oldest_sessions);
+        assert!(!cfg.storage.include_clips_in_storage_limit);
         assert!(cfg.storage.clips_never_auto_deleted());
         assert!(cfg.audio.enabled);
         assert!(cfg.audio.exclude_sonar_playback);

@@ -446,6 +446,55 @@ impl RecorderDb {
         Ok(out)
     }
 
+    /// Lists unpinned saved clips oldest-first (used only when `include_clips_in_storage_limit` is enabled).
+    pub fn list_prunable_clips_oldest_first(&self) -> Result<Vec<RecordingEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_path, kind, game_name, started_at, ended_at, duration_secs,
+                    file_size_bytes, width, height, fps, codec, audio_tracks, thumbnail_path, pinned
+             FROM recordings
+             WHERE kind = 'clip' AND pinned = 0
+             ORDER BY started_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let kind_s: String = row.get(2)?;
+            Ok(RecordingEntry {
+                id: row.get(0)?,
+                file_path: row.get(1)?,
+                kind: RecordingKind::parse(&kind_s),
+                game_name: row.get(3)?,
+                started_at: row.get(4)?,
+                ended_at: row.get(5)?,
+                duration_secs: row.get(6)?,
+                file_size_bytes: row.get(7)?,
+                width: row.get(8)?,
+                height: row.get(9)?,
+                fps: row.get(10)?,
+                codec: row.get(11)?,
+                audio_tracks: row.get(12)?,
+                thumbnail_path: row.get(13)?,
+                pinned: false,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Returns lowercase file paths of all pinned recordings (sessions and clips) so cleanup never deletes them.
+    pub fn list_pinned_paths_lower(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path FROM recordings WHERE pinned != 0")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for r in rows {
+            out.insert(r?.to_ascii_lowercase());
+        }
+        Ok(out)
+    }
+
     pub fn set_recording_pinned(&self, id: i64, pinned: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE recordings SET pinned = ?1 WHERE id = ?2",

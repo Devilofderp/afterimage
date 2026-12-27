@@ -51,11 +51,11 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        EngineConnText.Text = "Starting engine...";
+        EngineConnText.Text = "Starting...";
         _engineConnected = await _client.EnsureEngineRunningAsync();
         if (_engineConnected)
         {
-            EngineConnText.Text = "Engine connected (Tray)";
+            EngineConnText.Text = "Connected (Tray)";
             await RefreshStatusOnceAsync();
             await LibraryViewHost.RefreshAsync(true);
             await PlaytimeViewHost.RefreshAsync();
@@ -96,7 +96,7 @@ public partial class MainWindow : Window
             if (!_engineConnected)
             {
                 _engineConnected = true;
-                EngineConnText.Text = "Engine connected (Tray)";
+                EngineConnText.Text = "Connected (Tray)";
             }
             ApplyStatusToChrome(st);
         }
@@ -113,59 +113,55 @@ public partial class MainWindow : Window
     private void ApplyStatusToChrome(EngineStatusDto st)
     {
         var crimson = (Brush)FindResource("CrimsonBrightBrush");
+        var crimsonGlow = (Brush)FindResource("CrimsonGlowBgBrush");
         var emerald = (Brush)FindResource("EmeraldBrush");
         var amber = (Brush)FindResource("AmberBrush");
         var muted = (Brush)FindResource("TextSecondaryBrush");
+        var elevated = (Brush)FindResource("BgElevatedBrush");
+        var crisp = (Brush)FindResource("BorderCrispBrush");
 
         if (st.IsRecording)
         {
             BrandStatusDot.Fill = crimson;
             LiveDot.Fill = crimson;
+            StatusPillBorder.Background = crimsonGlow;
+            StatusPillBorder.BorderBrush = crimson;
             var elapsed = TimeSpan.FromSeconds(Math.Max(0, st.ElapsedSecs));
             var elapsedStr = elapsed.TotalHours >= 1 ? elapsed.ToString(@"hh\:mm\:ss") : elapsed.ToString(@"mm\:ss");
             LiveStatusLabel.Text = st.ActiveGameName != null
-                ? $"REC GAME: {st.ActiveGameName.ToUpperInvariant()}  •  {elapsedStr}"
-                : $"REC DESKTOP  •  {elapsedStr}";
-            LiveDetailLabel.Text = $"{st.Width}x{st.Height} {st.Fps}fps • {st.EncoderName ?? "HW"} • {st.AudioTracks} Tracks";
+                ? $"REC • {st.ActiveGameName.ToUpperInvariant()} • {elapsedStr}"
+                : $"REC DESKTOP • {elapsedStr}";
+            LiveDetailLabel.Text = $"{st.Width}x{st.Height} {st.Fps}fps • {st.EncoderName ?? "HW"} • {st.AudioTracks} tracks";
             StartStopBtn.Content = "Stop Recording";
         }
         else if (st.State is "paused_storage" or "paused_system")
         {
             BrandStatusDot.Fill = amber;
             LiveDot.Fill = amber;
-            LiveStatusLabel.Text = st.State == "paused_storage" ? "PAUSED — STORAGE ALERT" : "PAUSED — SYSTEM";
+            StatusPillBorder.Background = elevated;
+            StatusPillBorder.BorderBrush = amber;
+            LiveStatusLabel.Text = st.State == "paused_storage" ? "PAUSED • STORAGE" : "PAUSED • SYSTEM";
             LiveDetailLabel.Text = st.LastWarning ?? "Waiting to resume";
-            StartStopBtn.Content = "Start Desktop Rec";
+            StartStopBtn.Content = "Record Desktop";
         }
         else
         {
             BrandStatusDot.Fill = muted;
             LiveDot.Fill = emerald;
-            LiveStatusLabel.Text = "READY — WATCHING FOR GAMES";
-            LiveDetailLabel.Text = $"{st.Width}x{st.Height} {st.Fps}fps • Auto-detect active";
-            StartStopBtn.Content = "Start Desktop Rec";
+            StatusPillBorder.Background = elevated;
+            StatusPillBorder.BorderBrush = crisp;
+            LiveStatusLabel.Text = "READY";
+            LiveDetailLabel.Text = $"{st.Width}x{st.Height} {st.Fps}fps • Watching for games";
+            StartStopBtn.Content = "Record Desktop";
         }
-
-        // Audio level meters (tracks 1..4 = Mic, Game, Voice, Desktop)
-        if (st.AudioLevels?.Peak?.Length >= 5)
-        {
-            MeterMic.Width = Math.Max(1, Math.Min(24, st.AudioLevels.Peak[1] * 24.0));
-            MeterGame.Width = Math.Max(1, Math.Min(24, st.AudioLevels.Peak[2] * 24.0));
-            MeterVoice.Width = Math.Max(1, Math.Min(24, st.AudioLevels.Peak[3] * 24.0));
-            MeterDesk.Width = Math.Max(1, Math.Min(24, st.AudioLevels.Peak[4] * 24.0));
-        }
-
-        QuickDesktopToggle.IsChecked = st.DesktopFallbackEnabled;
-        QuickOverlaysToggle.IsChecked = st.IncludeThirdPartyOverlays;
-        QuickKeysToggle.IsChecked = st.KeyboardOnScreen || st.KeyboardBurnIn;
 
         // Sidebar meters
         SidebarReplayText.Text = $"{st.ReplayBufferSecs:F0}s • {st.ReplayBufferMb:F1} MB";
         double rbFrac = st.ReplayBufferCapMb > 0 ? Math.Clamp(st.ReplayBufferMb / st.ReplayBufferCapMb, 0, 1) : 0;
-        ReplayFillBar.Width = Math.Max(2, rbFrac * 176.0);
+        ReplayFillBar.Width = Math.Max(2, rbFrac * 154.0);
 
         SidebarStorageText.Text = st.Storage.UsedSummary;
-        StorageFillBar.Width = Math.Max(2, st.Storage.UsedRatio * 176.0);
+        StorageFillBar.Width = Math.Max(2, st.Storage.UsedRatio * 154.0);
         SidebarDriveFreeText.Text = st.Storage.DriveFreeSummary;
         LibraryViewHost.SetOutputFolder(st.Storage.OutputDir);
 
@@ -245,24 +241,6 @@ public partial class MainWindow : Window
         {
             ShowAlert(ex.Message);
         }
-    }
-
-    private async void QuickDesktop_Click(object sender, RoutedEventArgs e)
-    {
-        try { await _client.ToggleDesktopModeAsync(); await RefreshStatusOnceAsync(); }
-        catch (Exception ex) { ShowAlert(ex.Message); }
-    }
-
-    private async void QuickOverlays_Click(object sender, RoutedEventArgs e)
-    {
-        try { await _client.ToggleOverlaysAsync(); await RefreshStatusOnceAsync(); }
-        catch (Exception ex) { ShowAlert(ex.Message); }
-    }
-
-    private async void QuickKeys_Click(object sender, RoutedEventArgs e)
-    {
-        try { await _client.ToggleKeyboardOnScreenAsync(); await RefreshStatusOnceAsync(); }
-        catch (Exception ex) { ShowAlert(ex.Message); }
     }
 
     private async void SaveClip_Click(object sender, RoutedEventArgs e)

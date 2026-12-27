@@ -4,82 +4,112 @@
              Background="Transparent">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel>
-            <!-- KPI Row -->
-            <UniformGrid Columns="4" Margin="0,0,0,16">
-                <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,12,0">
-                    <StackPanel>
-                        <TextBlock Text="TOTAL PLAYTIME" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
-                        <TextBlock x:Name="KpiTotalTime" Text="0m" FontSize="26" FontWeight="Bold" Margin="0,6,0,2" />
-                        <TextBlock Text="All tracked games" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
-                    </StackPanel>
-                </Border>
-                <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,12,0">
-                    <StackPanel>
-                        <TextBlock Text="FOCUSED PLAYTIME" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
-                        <TextBlock x:Name="KpiFocusedTime" Text="0m" FontSize="26" FontWeight="Bold" Foreground="{StaticResource CrimsonBrightBrush}" Margin="0,6,0,2" />
-                        <TextBlock Text="Active foreground window" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
-                    </StackPanel>
-                </Border>
-                <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,12,0">
-                    <StackPanel>
-                        <TextBlock Text="GAMES TRACKED" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
-                        <TextBlock x:Name="KpiGamesCount" Text="0" FontSize="26" FontWeight="Bold" Margin="0,6,0,2" />
-                        <TextBlock Text="Local SQLite database" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
-                    </StackPanel>
-                </Border>
-                <Border Style="{StaticResource CardBorderStyle}">
-                    <StackPanel>
-                        <TextBlock Text="SESSIONS LOGGED" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
-                        <TextBlock x:Name="KpiSessionsCount" Text="0" FontSize="26" FontWeight="Bold" Margin="0,6,0,2" />
-                        <TextBlock Text="Automatic start/stop" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
-                    </StackPanel>
-                </Border>
-            </UniformGrid>
+            <!-- Compact Summary Strip -->
+            <Border Background="{StaticResource BgSurfaceBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                    CornerRadius="6" Padding="14,9" Margin="0,0,0,10">
+                <DockPanel LastChildFill="False">
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                            <TextBlock Text="TOTAL TIME" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}"
+                                       VerticalAlignment="Center" Margin="0,1,8,0" />
+                            <TextBlock x:Name="KpiTotalTime" Text="0m" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+                            <TextBlock x:Name="KpiFocusedInline" Text="" FontSize="11.5" Foreground="{StaticResource CrimsonBrightBrush}"
+                                       VerticalAlignment="Center" Margin="7,1,0,0" />
+                        </StackPanel>
 
-            <!-- Ranked Games Table -->
-            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+                        <Border Width="1" Height="16" Background="{StaticResource BorderSubtleBrush}" Margin="0,0,18,0" />
+
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                            <TextBlock Text="GAMES" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}"
+                                       VerticalAlignment="Center" Margin="0,1,8,0" />
+                            <TextBlock x:Name="KpiGamesCount" Text="0" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+                        </StackPanel>
+
+                        <Border Width="1" Height="16" Background="{StaticResource BorderSubtleBrush}" Margin="0,0,18,0" />
+
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="SESSIONS" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}"
+                                       VerticalAlignment="Center" Margin="0,1,8,0" />
+                            <TextBlock x:Name="KpiSessionsCount" Text="0" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <Button DockPanel.Dock="Right" Content="Refresh" Style="{StaticResource GhostButtonStyle}"
+                            Padding="9,4" FontSize="11.5" Click="Refresh_Click" />
+                </DockPanel>
+            </Border>
+
+            <!-- Compact Ranked Games List (~38px rows) -->
+            <Border Background="{StaticResource BgSurfaceBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                    CornerRadius="6" Padding="14,10" Margin="0,0,0,10">
                 <StackPanel>
-                    <DockPanel Margin="0,0,0,12" LastChildFill="False">
-                        <TextBlock Text="Playtime by Game" FontSize="16" FontWeight="Bold" DockPanel.Dock="Left" VerticalAlignment="Center" />
-                        <Button Content="Refresh" Style="{StaticResource SecondaryButtonStyle}"
-                                DockPanel.Dock="Right" Padding="12,5" FontSize="12" Click="Refresh_Click" />
-                    </DockPanel>
+                    <Grid Margin="4,0,4,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*" />
+                            <ColumnDefinition Width="2.4*" />
+                            <ColumnDefinition Width="80" />
+                            <ColumnDefinition Width="82" />
+                            <ColumnDefinition Width="118" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="GAME" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" />
+                        <TextBlock Grid.Column="1" Text="TOTAL / FOCUSED" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" Margin="14,0" />
+                        <TextBlock Grid.Column="2" Text="TOTAL" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="3" Text="FOCUSED" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="4" Text="LAST PLAYED" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Right" />
+                    </Grid>
+                    <Border Height="1" Background="{StaticResource BorderSubtleBrush}" Margin="0,0,0,2" />
 
-                    <TextBlock x:Name="EmptyGamesText" Text="No game playtime recorded yet. Playtime tracks automatically whenever a recognized game runs."
-                               Foreground="{StaticResource TextSecondaryBrush}" Margin="0,8" Visibility="Collapsed" />
+                    <TextBlock x:Name="EmptyGamesText" Text="No game playtime recorded yet. Playtime tracks automatically when recognized games run."
+                               Foreground="{StaticResource TextSecondaryBrush}" FontSize="12" Margin="4,10" Visibility="Collapsed" />
 
                     <ItemsControl x:Name="GamesList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border Background="{StaticResource BgElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
-                                        BorderThickness="1" CornerRadius="6" Padding="14,11" Margin="0,0,0,8">
-                                    <Grid>
+                                <Border Height="38" BorderBrush="#1A1E2A" BorderThickness="0,0,0,1" Padding="4,0">
+                                    <Grid VerticalAlignment="Center">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="2*" />
-                                            <ColumnDefinition Width="3*" />
-                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="2.4*" />
+                                            <ColumnDefinition Width="80" />
+                                            <ColumnDefinition Width="82" />
+                                            <ColumnDefinition Width="118" />
                                         </Grid.ColumnDefinitions>
 
-                                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Stat.Name}" FontSize="14" FontWeight="Bold" />
-                                            <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0" />
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center"
+                                                    ToolTip="{Binding RowTooltip}">
+                                            <TextBlock Text="{Binding Stat.Name}" FontSize="12.5" FontWeight="SemiBold"
+                                                       TextTrimming="CharacterEllipsis" MaxWidth="220" VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding SessionCountShort}" FontSize="11" Foreground="{StaticResource TextMutedBrush}"
+                                                       Margin="6,0,0,0" VerticalAlignment="Center" />
                                         </StackPanel>
 
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="16,0">
-                                            <Grid Height="8" Background="#0C0E14">
-                                                <Border Background="#374151" CornerRadius="4" HorizontalAlignment="Left" Width="{Binding TotalBarWidth}" />
-                                                <Border Background="{StaticResource CrimsonBrightBrush}" CornerRadius="4" HorizontalAlignment="Left" Width="{Binding FocusedBarWidth}" />
+                                        <Border Grid.Column="1" Height="6" CornerRadius="3" Background="#0C0E14"
+                                                VerticalAlignment="Center" Margin="14,0" ClipToBounds="True"
+                                                ToolTip="{Binding Stat.FocusedPercentText}">
+                                            <Grid>
+                                                <Border Background="#334155" CornerRadius="3" RenderTransformOrigin="0,0.5">
+                                                    <Border.RenderTransform>
+                                                        <ScaleTransform ScaleX="{Binding TotalRatio}" />
+                                                    </Border.RenderTransform>
+                                                </Border>
+                                                <Border Background="{StaticResource CrimsonBrightBrush}" CornerRadius="3" RenderTransformOrigin="0,0.5">
+                                                    <Border.RenderTransform>
+                                                        <ScaleTransform ScaleX="{Binding FocusedRatio}" />
+                                                    </Border.RenderTransform>
+                                                </Border>
                                             </Grid>
-                                            <DockPanel Margin="0,4,0,0">
-                                                <TextBlock Text="{Binding Stat.FocusedPercentText}" FontSize="11" Foreground="{StaticResource CrimsonBrightBrush}" />
-                                                <TextBlock Text="{Binding LastPlayedLabel}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Right" />
-                                            </DockPanel>
-                                        </StackPanel>
+                                        </Border>
 
-                                        <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" MinWidth="120">
-                                            <TextBlock Text="{Binding Stat.FormattedTotal}" FontSize="15" FontWeight="Bold" HorizontalAlignment="Right" />
-                                            <TextBlock Text="{Binding FocusedSubLabel}" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" />
-                                        </StackPanel>
+                                        <TextBlock Grid.Column="2" Text="{Binding Stat.FormattedTotal}" FontSize="12.5" FontWeight="SemiBold"
+                                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="3" Text="{Binding Stat.FormattedFocused}" FontSize="11.5"
+                                                   Foreground="{StaticResource CrimsonBrightBrush}"
+                                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="4" Text="{Binding ShortLastPlayed}" FontSize="11"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
                                     </Grid>
                                 </Border>
                             </DataTemplate>
@@ -88,25 +118,31 @@
                 </StackPanel>
             </Border>
 
-            <!-- Recent Play Sessions -->
-            <Border Style="{StaticResource CardBorderStyle}">
+            <!-- Compact Recent Sessions -->
+            <Border x:Name="RecentSessionsCard" Background="{StaticResource BgSurfaceBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                    CornerRadius="6" Padding="14,10">
                 <StackPanel>
-                    <TextBlock Text="Recent Sessions" FontSize="15" FontWeight="Bold" Margin="0,0,0,10" />
+                    <TextBlock Text="RECENT SESSIONS" FontSize="10" FontWeight="Bold"
+                               Foreground="{StaticResource TextMutedBrush}" Margin="4,0,4,6" />
+                    <Border Height="1" Background="{StaticResource BorderSubtleBrush}" Margin="0,0,0,2" />
                     <ItemsControl x:Name="RecentSessionsList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Grid Margin="0,4">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="2*" />
-                                        <ColumnDefinition Width="1.5*" />
-                                        <ColumnDefinition Width="1*" />
-                                        <ColumnDefinition Width="1*" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="{Binding GameName}" FontWeight="SemiBold" />
-                                    <TextBlock Grid.Column="1" Text="{Binding FormattedStart}" Foreground="{StaticResource TextSecondaryBrush}" />
-                                    <TextBlock Grid.Column="2" Text="{Binding FormattedTotal}" />
-                                    <TextBlock Grid.Column="3" Text="{Binding FormattedFocused}" Foreground="{StaticResource CrimsonBrightBrush}" />
-                                </Grid>
+                                <Border Height="30" BorderBrush="#1A1E2A" BorderThickness="0,0,0,1" Padding="4,0">
+                                    <Grid VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*" />
+                                            <ColumnDefinition Width="1.4*" />
+                                            <ColumnDefinition Width="80" />
+                                            <ColumnDefinition Width="82" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding GameName}" FontSize="12" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="1" Text="{Binding FormattedStart}" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
+                                        <TextBlock Grid.Column="2" Text="{Binding FormattedTotal}" FontSize="12" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="3" Text="{Binding FormattedFocused}" FontSize="11.5" Foreground="{StaticResource CrimsonBrightBrush}" HorizontalAlignment="Right" />
+                                    </Grid>
+                                </Border>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>

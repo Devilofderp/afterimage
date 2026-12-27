@@ -6,11 +6,11 @@
     <Grid>
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="14" />
-            <ColumnDefinition Width="320" />
+            <ColumnDefinition Width="10" />
+            <ColumnDefinition Width="272" />
         </Grid.ColumnDefinitions>
 
-        <!-- LEFT: LIBMPV VIDEO PLAYER & FRAME-ACCURATE TRIM BAR -->
+        <!-- LEFT: MAXIMUM-AREA VIDEO PLAYER & UNIFIED COMPACT TIMELINE BAR -->
         <Grid Grid.Column="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
@@ -18,45 +18,46 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- Clip Header -->
-            <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,10" Margin="0,0,0,10">
-                <DockPanel>
-                    <Button DockPanel.Dock="Right" Content="Reveal Original" Style="{StaticResource SecondaryButtonStyle}"
-                            Padding="10,4" FontSize="11.5" Click="RevealOriginal_Click" />
-                    <StackPanel VerticalAlignment="Center">
-                        <TextBlock x:Name="ViewerTitleText" Text="No recording loaded" FontSize="14.5" FontWeight="Bold" TextTrimming="CharacterEllipsis" />
-                        <TextBlock x:Name="ViewerMetaText" Text="Pick any recording or clip from the Library to play, mix tracks, and trim."
-                                   FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0" />
-                    </StackPanel>
-                </DockPanel>
-            </Border>
+            <!-- Minimal 1-Line Clip Title -->
+            <DockPanel Grid.Row="0" Margin="2,0,2,5" LastChildFill="False">
+                <TextBlock x:Name="ViewerTitleText" DockPanel.Dock="Left" Text="No recording loaded"
+                           FontSize="12.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="480" />
+                <TextBlock x:Name="ViewerMetaText" DockPanel.Dock="Right" Text=""
+                           FontSize="11" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" />
+            </DockPanel>
 
-            <!-- Embedded libmpv Surface -->
-            <Border Grid.Row="1" Background="#050608" BorderBrush="{StaticResource BorderCrispBrush}"
-                    BorderThickness="1" CornerRadius="8" ClipToBounds="True" Margin="0,0,0,10">
+            <!-- Embedded libmpv Video Surface -->
+            <Border Grid.Row="1" Background="#050608" BorderBrush="{StaticResource BorderSubtleBrush}"
+                    BorderThickness="1" CornerRadius="6" ClipToBounds="True">
                 <Grid>
                     <controls:MpvVideoHost x:Name="MpvHost" />
                     <Border x:Name="ViewerEmptyOverlay" Background="#E6090A0E">
                         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                            <TextBlock x:Name="OverlayPromptText" Text="Select a recording from Library to open the Viewer &amp; Editor"
-                                       FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <TextBlock x:Name="MpvStatusNote" Text="Powered by libmpv hardware playback • Multi-track live mixing • Frame-accurate MP4 trim"
-                                       FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,6,0,0" HorizontalAlignment="Center" />
+                            <TextBlock x:Name="OverlayPromptText" Text="Select a recording from Library to play or trim"
+                                       FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <TextBlock x:Name="MpvStatusNote" Text="Hardware playback • Multi-track live mix • Frame-accurate MP4 export"
+                                       FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,5,0,0" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Border>
                 </Grid>
             </Border>
 
-            <!-- Transport + Exact Trim Controls -->
-            <Border Grid.Row="2" Style="{StaticResource CardBorderStyle}" Padding="14,12">
+            <!-- Unified Sleek Timeline & Trim Bar -->
+            <Border Grid.Row="2" Background="{StaticResource BgSurfaceBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                    CornerRadius="6" Padding="10,7" Margin="0,8,0,0">
                 <StackPanel>
-                    <!-- Scrub Timeline with Visual Crimson Trim Range Bar -->
-                    <Grid Margin="0,0,0,8">
-                        <Grid Height="8" VerticalAlignment="Center" Margin="6,0">
-                            <Border Background="#090A0E" CornerRadius="4" />
+                    <!-- Scrub Bar with Crimson Trim Range & In/Out Markers -->
+                    <Grid Margin="0,0,0,5">
+                        <Grid Height="12" VerticalAlignment="Center" Margin="6,0">
+                            <Border Height="4" VerticalAlignment="Center" Background="#090A0E" CornerRadius="2" />
                             <Canvas x:Name="TrimHighlightCanvas" ClipToBounds="True">
-                                <Border x:Name="TrimHighlightBar" Height="8" CornerRadius="4"
-                                        Background="{StaticResource CrimsonBrush}" Opacity="0.72" />
+                                <Border x:Name="TrimHighlightBar" Height="4" Canvas.Top="4" CornerRadius="2"
+                                        Background="{StaticResource CrimsonBrush}" Opacity="0.78" />
+                                <Border x:Name="TrimInMarker" Width="2" Height="12" Canvas.Top="0"
+                                        Background="#F3F4F6" CornerRadius="1" />
+                                <Border x:Name="TrimOutMarker" Width="2" Height="12" Canvas.Top="0"
+                                        Background="#F3F4F6" CornerRadius="1" />
                             </Canvas>
                         </Grid>
                         <Slider x:Name="ScrubSlider" Minimum="0" Maximum="10" Value="0"
@@ -65,121 +66,86 @@
                                 ValueChanged="ScrubSlider_ValueChanged" />
                     </Grid>
 
-                    <!-- Transport Row -->
-                    <DockPanel Margin="0,0,0,12" LastChildFill="False">
+                    <!-- Single Compact Transport + Trim Control Row -->
+                    <DockPanel LastChildFill="False">
                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                             <Button x:Name="PlayPauseBtn" Content="Play" Style="{StaticResource PrimaryButtonStyle}"
-                                    Width="76" Padding="10,5" Click="PlayPause_Click" Margin="0,0,6,0" />
-                            <Button Content="&lt; 1f" Style="{StaticResource SecondaryButtonStyle}"
-                                    Padding="9,5" FontSize="12" Margin="0,0,4,0" Click="StepBack_Click" ToolTip="Step back 1 frame" />
-                            <Button Content="1f &gt;" Style="{StaticResource SecondaryButtonStyle}"
-                                    Padding="9,5" FontSize="12" Margin="0,0,10,0" Click="StepForward_Click" ToolTip="Step forward 1 frame" />
-                            <Button Content="Preview Trim" Style="{StaticResource SecondaryButtonStyle}"
-                                    Padding="10,5" FontSize="12" Margin="0,0,6,0" Click="PreviewTrim_Click" />
-                            <Button Content="Reset Trim" Style="{StaticResource SecondaryButtonStyle}"
-                                    Padding="10,5" FontSize="12" Click="ResetTrim_Click" />
+                                    Width="56" Padding="8,3.5" FontSize="11.5" Click="PlayPause_Click" Margin="0,0,4,0" />
+                            <Button Content="&lt;" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="6,3.5" FontSize="11" Click="StepBack_Click" ToolTip="Step back 1 frame" />
+                            <Button Content="&gt;" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="6,3.5" FontSize="11" Margin="0,0,6,0" Click="StepForward_Click" ToolTip="Step forward 1 frame" />
+
+                            <Border Width="1" Height="15" Background="{StaticResource BorderSubtleBrush}" Margin="0,0,6,0" />
+
+                            <Button Content="In" Style="{StaticResource SecondaryButtonStyle}"
+                                    Padding="8,3.5" FontSize="11.5" Margin="0,0,4,0" Click="SetIn_Click" ToolTip="Set trim start (In) at playhead" />
+                            <Button Content="Out" Style="{StaticResource SecondaryButtonStyle}"
+                                    Padding="8,3.5" FontSize="11.5" Margin="0,0,4,0" Click="SetOut_Click" ToolTip="Set trim end (Out) at playhead" />
+                            <Button Content="Reset" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="7,3.5" FontSize="11.5" Click="ResetTrim_Click" ToolTip="Reset trim to full recording" />
                         </StackPanel>
 
-                        <TextBlock x:Name="TimecodeText" DockPanel.Dock="Right" Text="00:00.000 / 00:00.000"
-                                   FontFamily="Consolas" FontSize="13" FontWeight="Bold"
-                                   VerticalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}" />
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                            <TextBlock x:Name="TrimRangeText" Text="" FontFamily="Consolas" FontSize="11"
+                                       Foreground="{StaticResource CrimsonBrightBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                            <TextBlock x:Name="TimecodeText" Text="00:00.0 / 00:00.0"
+                                       FontFamily="Consolas" FontSize="11.5" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,8,0" />
+                            <Button Content="Dir" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="7,3.5" FontSize="11.5" Click="RevealOriginal_Click" ToolTip="Show original in file manager" />
+                        </StackPanel>
                     </DockPanel>
-
-                    <!-- Exact Frame-Accurate Start / End Trim Handles -->
-                    <Border Background="{StaticResource BgElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
-                            BorderThickness="1" CornerRadius="6" Padding="12,9">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-
-                            <!-- Start (In) Handle -->
-                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button Content="Set In [" Style="{StaticResource SecondaryButtonStyle}"
-                                        Padding="9,4" FontSize="11.5" Click="SetIn_Click" Margin="0,0,6,0" />
-                                <Button Content="-1f" Style="{StaticResource SecondaryButtonStyle}" Padding="6,4" FontSize="11" Click="NudgeInBack_Click" Margin="0,0,3,0" />
-                                <Button Content="+1f" Style="{StaticResource SecondaryButtonStyle}" Padding="6,4" FontSize="11" Click="NudgeInFwd_Click" Margin="0,0,8,0" />
-                                <TextBlock x:Name="TrimInText" Text="00:00.000" FontFamily="Consolas" FontWeight="Bold"
-                                           Foreground="{StaticResource CrimsonBrightBrush}" VerticalAlignment="Center" />
-                            </StackPanel>
-
-                            <!-- Selected Trim Duration -->
-                            <Border Grid.Column="1" Background="{StaticResource BgDeepBrush}" BorderBrush="{StaticResource BorderCrispBrush}"
-                                    BorderThickness="1" CornerRadius="4" Padding="10,4" Margin="8,0">
-                                <TextBlock x:Name="TrimLengthText" Text="Trim: 00:00.000" FontFamily="Consolas" FontSize="12" FontWeight="SemiBold" />
-                            </Border>
-
-                            <!-- End (Out) Handle -->
-                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
-                                <TextBlock x:Name="TrimOutText" Text="00:00.000" FontFamily="Consolas" FontWeight="Bold"
-                                           Foreground="{StaticResource CrimsonBrightBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                <Button Content="-1f" Style="{StaticResource SecondaryButtonStyle}" Padding="6,4" FontSize="11" Click="NudgeOutBack_Click" Margin="0,0,3,0" />
-                                <Button Content="+1f" Style="{StaticResource SecondaryButtonStyle}" Padding="6,4" FontSize="11" Click="NudgeOutFwd_Click" Margin="0,0,6,0" />
-                                <Button Content="] Set Out" Style="{StaticResource SecondaryButtonStyle}"
-                                        Padding="9,4" FontSize="11.5" Click="SetOut_Click" />
-                            </StackPanel>
-                        </Grid>
-                    </Border>
                 </StackPanel>
             </Border>
         </Grid>
 
-        <!-- RIGHT: PER-TRACK AUDIO MIXER & MP4 EXPORT -->
-        <Border Grid.Column="2" Style="{StaticResource CardBorderStyle}">
+        <!-- RIGHT: SLIM UNCLUTTERED AUDIO TRACK MIXER & EXPORT -->
+        <Border Grid.Column="2" Background="{StaticResource BgSurfaceBrush}"
+                BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                CornerRadius="6" Padding="12,10">
             <DockPanel LastChildFill="True">
-                <!-- Export Section pinned to bottom -->
-                <StackPanel DockPanel.Dock="Bottom" Margin="0,14,0,0">
-                    <Border Background="#102920" BorderBrush="{StaticResource EmeraldBrush}" BorderThickness="1"
-                            CornerRadius="5" Padding="10,7" Margin="0,0,0,10">
-                        <TextBlock Text="Original recording is never modified. Exports a Discord-ready H.264 + AAC MP4."
-                                   FontSize="11" Foreground="{StaticResource EmeraldBrush}" TextWrapping="Wrap" />
-                    </Border>
-
-                    <ProgressBar x:Name="ExportProgressBar" Minimum="0" Maximum="100" Value="0" Height="7"
+                <!-- Clean Export Footer -->
+                <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+                    <ProgressBar x:Name="ExportProgressBar" Minimum="0" Maximum="100" Value="0" Height="5"
                                  Foreground="{StaticResource CrimsonBrightBrush}" Background="#090A0E"
                                  BorderThickness="0" Margin="0,0,0,6" Visibility="Collapsed" />
-                    <TextBlock x:Name="ExportStatusText" Text="" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}"
-                               TextWrapping="Wrap" Margin="0,0,0,8" />
+                    <TextBlock x:Name="ExportStatusText" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"
+                               TextWrapping="Wrap" Margin="0,0,0,6" Visibility="Collapsed" />
 
-                    <Button x:Name="ExportMp4Btn" Content="Export Trimmed MP4" Style="{StaticResource PrimaryButtonStyle}"
-                            Padding="14,10" FontSize="13.5" IsEnabled="False" Click="ExportMp4_Click" />
+                    <Button x:Name="ExportMp4Btn" Content="Export MP4" Style="{StaticResource PrimaryButtonStyle}"
+                            Padding="12,8" FontSize="12.5" IsEnabled="False" Click="ExportMp4_Click" />
                 </StackPanel>
 
-                <!-- Header -->
-                <StackPanel DockPanel.Dock="Top" Margin="0,0,0,12">
-                    <TextBlock Text="Audio Track Mixer" FontSize="15.5" FontWeight="Bold" />
-                    <TextBlock Text="Toggle or balance each track live. The exported MP4 renders the exact mix you hear."
-                               FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                </StackPanel>
+                <!-- Concise Header -->
+                <TextBlock DockPanel.Dock="Top" Text="Audio Mixer" FontSize="13.5" FontWeight="Bold" Margin="0,0,0,8" />
 
-                <!-- Dynamic Per-Track Mute & Volume Sliders -->
+                <!-- Compact 1-Row Track Sliders -->
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <ItemsControl x:Name="TracksList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border Background="{StaticResource BgElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
-                                        BorderThickness="1" CornerRadius="6" Padding="12,10" Margin="0,0,0,9">
-                                    <StackPanel>
-                                        <DockPanel Margin="0,0,0,6">
-                                            <ToggleButton DockPanel.Dock="Right" IsChecked="{Binding IsMuted, Mode=TwoWay}"
-                                                          Content="{Binding MuteLabel}" Style="{StaticResource PillToggleStyle}"
-                                                          Padding="8,2" FontSize="10.5" Click="TrackControl_Changed" />
-                                            <TextBlock Text="{Binding DisplayTitle}" FontWeight="Bold" FontSize="13" VerticalAlignment="Center" />
-                                        </DockPanel>
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="46" />
-                                            </Grid.ColumnDefinitions>
-                                            <Slider Grid.Column="0" Minimum="0" Maximum="2" Value="{Binding Volume, Mode=TwoWay}"
-                                                    SmallChange="0.05" LargeChange="0.1" IsEnabled="{Binding IsNotMuted}"
-                                                    ValueChanged="TrackSlider_ValueChanged" />
-                                            <TextBlock Grid.Column="1" Text="{Binding VolumePercentText}" HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
-                                        </Grid>
-                                    </StackPanel>
+                                <Border Height="34" BorderBrush="#1A1E2A" BorderThickness="0,0,0,1">
+                                    <Grid VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="70" />
+                                            <ColumnDefinition Width="36" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="34" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding DisplayTitle}" FontSize="11.5" FontWeight="Medium"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                                   ToolTip="{Binding DisplayTitle}" />
+                                        <ToggleButton Grid.Column="1" IsChecked="{Binding IsMuted, Mode=TwoWay}"
+                                                      Content="{Binding MuteLabel}" Style="{StaticResource PillToggleStyle}"
+                                                      Padding="4,2" FontSize="9.5" Margin="2,0"
+                                                      VerticalAlignment="Center" Click="TrackControl_Changed" />
+                                        <Slider Grid.Column="2" Minimum="0" Maximum="2" Value="{Binding Volume, Mode=TwoWay}"
+                                                SmallChange="0.05" LargeChange="0.1" Margin="4,0"
+                                                IsEnabled="{Binding IsNotMuted}" ValueChanged="TrackSlider_ValueChanged" />
+                                        <TextBlock Grid.Column="3" Text="{Binding VolumePercentText}" HorizontalAlignment="Right"
+                                                   VerticalAlignment="Center" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    </Grid>
                                 </Border>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
