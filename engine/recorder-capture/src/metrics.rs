@@ -1,8 +1,13 @@
-use std::process::Command;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
@@ -196,13 +201,16 @@ fn current_process_memory_mb() -> (f64, f64) {
 }
 
 pub fn sample_nvidia_smi() -> Option<GpuSample> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=utilization.gpu,utilization.encoder,memory.used",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu,utilization.encoder,memory.used",
+        "--format=csv,noheader,nounits",
+    ])
+    .stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -217,4 +225,24 @@ pub fn sample_nvidia_smi() -> Option<GpuSample> {
         encoder_util_percent: parts[1].parse().ok()?,
         vram_used_mb: parts[2].parse().ok()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_nvidia_smi_runs_cleanly() {
+        if let Some(sample) = sample_nvidia_smi() {
+            assert!(sample.gpu_util_percent.is_finite() && sample.gpu_util_percent >= 0.0);
+            assert!(sample.encoder_util_percent.is_finite() && sample.encoder_util_percent >= 0.0);
+            assert!(sample.vram_used_mb.is_finite() && sample.vram_used_mb >= 0.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_no_window_flag_is_valid() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
 }
