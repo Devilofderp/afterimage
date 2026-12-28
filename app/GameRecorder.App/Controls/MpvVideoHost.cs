@@ -37,9 +37,25 @@ public sealed class MpvVideoHost : HwndHost
     private IntPtr _mpv;
     private string? _pendingFile;
     private bool _isReady;
+    private double _masterVolumePercent = 100.0;
+    private bool _masterMuted;
+    private double _singleTrackGain = 1.0;
+    private bool _allTracksMuted;
 
     public string? InitError { get; private set; }
     public bool IsReady => _isReady && _mpv != IntPtr.Zero;
+    public double MasterVolumePercent => _masterVolumePercent;
+    public bool IsMasterMuted => _masterMuted;
+
+    public static double ComputeEffectiveMpvVolume(double masterVolumePercent, double trackGain)
+    {
+        double master = double.IsFinite(masterVolumePercent) ? Math.Clamp(masterVolumePercent, 0.0, 100.0) : 100.0;
+        double gain = double.IsFinite(trackGain) ? Math.Clamp(trackGain, 0.0, 2.0) : 1.0;
+        return Math.Clamp(master * gain, 0.0, 200.0);
+    }
+
+    public static bool ComputeEffectiveMpvMute(bool masterMuted, bool allTracksMuted) =>
+        masterMuted || allTracksMuted;
 
     protected override HandleRef BuildWindowCore(HandleRef hwndParent)
     {
@@ -91,6 +107,14 @@ public sealed class MpvVideoHost : HwndHost
         MpvNative.SetOptionString(_mpv, "osc", "no");
         MpvNative.SetOptionString(_mpv, "osd-level", "0");
         MpvNative.SetOptionString(_mpv, "background-color", "#090A0E");
+        MpvNative.SetOptionString(
+            _mpv,
+            "volume",
+            ComputeEffectiveMpvVolume(_masterVolumePercent, _singleTrackGain).ToString("F2", CultureInfo.InvariantCulture));
+        MpvNative.SetOptionString(
+            _mpv,
+            "mute",
+            ComputeEffectiveMpvMute(_masterMuted, _allTracksMuted) ? "yes" : "no");
 
         int rc = MpvNative.Initialize(_mpv);
         if (rc < 0)
@@ -102,11 +126,43 @@ public sealed class MpvVideoHost : HwndHost
         }
 
         _isReady = true;
+        ApplyMasterAudioState();
         if (!string.IsNullOrEmpty(_pendingFile))
         {
             LoadFile(_pendingFile);
             _pendingFile = null;
         }
+    }
+
+    public void SetMasterVolume(double volumePercent)
+    {
+        _masterVolumePercent = double.IsFinite(volumePercent)
+            ? Math.Clamp(volumePercent, 0.0, 100.0)
+            : 100.0;
+        ApplyMasterAudioState();
+    }
+
+    public void SetMasterMuted(bool muted)
+    {
+        _masterMuted = muted;
+        ApplyMasterAudioState();
+    }
+
+    public double CurrentMpvVolume =>
+        IsReady && MpvNative.TryGetDouble(_mpv, "volume", out var v)
+            ? v
+            : ComputeEffectiveMpvVolume(_masterVolumePercent, _singleTrackGain);
+
+    public bool CurrentMpvMuted =>
+        IsReady && MpvNative.TryGetFlag(_mpv, "mute", out var m)
+            ? m
+            : ComputeEffectiveMpvMute(_masterMuted, _allTracksMuted);
+
+    private void ApplyMasterAudioState()
+    {
+        if (!IsReady) return;
+        MpvNative.SetPropertyDouble(_mpv, "volume", ComputeEffectiveMpvVolume(_masterVolumePercent, _singleTrackGain));
+        MpvNative.SetPropertyFlag(_mpv, "mute", ComputeEffectiveMpvMute(_masterMuted, _allTracksMuted));
     }
 
     public void LoadFile(string filePath)
@@ -116,8 +172,10 @@ public sealed class MpvVideoHost : HwndHost
             _pendingFile = filePath;
             return;
         }
+        _singleTrackGain = 1.0;
+        _allTracksMuted = false;
         MpvNative.SetPropertyString(_mpv, "lavfi-complex", "");
-        MpvNative.SetPropertyFlag(_mpv, "mute", false);
+        ApplyMasterAudioState();
         MpvNative.Command(_mpv, "loadfile", filePath, "replace");
         MpvNative.SetPropertyFlag(_mpv, "pause", false);
     }
@@ -186,10 +244,11 @@ public sealed class MpvVideoHost : HwndHost
             }
             if (allStemsUnity)
             {
+                _singleTrackGain = 1.0;
+                _allTracksMuted = false;
                 MpvNative.SetPropertyString(_mpv, "lavfi-complex", "");
-                MpvNative.SetPropertyFlag(_mpv, "mute", false);
                 MpvNative.SetPropertyInt64(_mpv, "aid", 1);
-                MpvNative.SetPropertyDouble(_mpv, "volume", 100.0);
+                ApplyMasterAudioState();
                 return;
             }
         }
@@ -203,22 +262,26 @@ public sealed class MpvVideoHost : HwndHost
 
         if (active.Count == 0)
         {
+            _singleTrackGain = 1.0;
+            _allTracksMuted = true;
             MpvNative.SetPropertyString(_mpv, "lavfi-complex", "");
-            MpvNative.SetPropertyFlag(_mpv, "mute", true);
+            ApplyMasterAudioState();
             return;
         }
 
-        MpvNative.SetPropertyFlag(_mpv, "mute", false);
+        _allTracksMuted = false;
         if (active.Count == 1)
         {
+            _singleTrackGain = active[0].Gain;
             MpvNative.SetPropertyString(_mpv, "lavfi-complex", "");
             MpvNative.SetPropertyInt64(_mpv, "aid", active[0].Aid);
-            MpvNative.SetPropertyDouble(_mpv, "volume", Math.Clamp(active[0].Gain * 100.0, 0, 200));
+            ApplyMasterAudioState();
             return;
         }
 
         // Build live multi-track lavfi-complex filtergraph mixing all enabled tracks at their chosen volumes.
-        MpvNative.SetPropertyDouble(_mpv, "volume", 100.0);
+        // Master volume and mute remain applied smoothly at the libmpv output stage after [ao].
+        _singleTrackGain = 1.0;
         var parts = new List<string>();
         var mixInputs = new List<string>();
         for (int k = 0; k < active.Count; k++)
@@ -230,6 +293,7 @@ public sealed class MpvVideoHost : HwndHost
         }
         parts.Add($"{string.Join("", mixInputs)}amix=inputs={active.Count}:duration=longest:dropout_transition=0:normalize=0[ao]");
         MpvNative.SetPropertyString(_mpv, "lavfi-complex", string.Join(";", parts));
+        ApplyMasterAudioState();
     }
 
     protected override void DestroyWindowCore(HandleRef hwnd)

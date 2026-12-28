@@ -138,12 +138,18 @@ fn sync_disk_folder_into_db(db: &RecorderDb, output_base: &Path) {
                 .replace('_', " ")
                 .trim()
                 .to_string();
-            let started_at = meta
-                .modified()
-                .ok()
-                .map(|t| {
-                    let dt: chrono::DateTime<Local> = t.into();
-                    dt.to_rfc3339()
+            let started_at = recorder_engine::parse_timestamp_from_filename_stem(&stem)
+                .or_else(|| {
+                    meta.created().ok().map(|t| {
+                        let dt: chrono::DateTime<Local> = t.into();
+                        dt.to_rfc3339()
+                    })
+                })
+                .or_else(|| {
+                    meta.modified().ok().map(|t| {
+                        let dt: chrono::DateTime<Local> = t.into();
+                        dt.to_rfc3339()
+                    })
                 })
                 .unwrap_or_else(|| Local::now().to_rfc3339());
             let _ = db.upsert_recording(&NewRecordingEntry {

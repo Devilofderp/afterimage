@@ -18,6 +18,7 @@ use recorder_core::{
     sessions_dir, AltTabBehavior, DesktopTarget, KeyboardOverlayStyle, RecorderConfig,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
@@ -212,6 +213,7 @@ pub struct AutoRecorder {
     active_file_path: Option<PathBuf>,
     active_segment_started_at: Option<String>,
     active_segment_start_instant: Option<Instant>,
+    segment_start_times: HashMap<String, String>,
     play_session: Option<ActivePlaySession>,
     manual_override_desktop: bool,
     paused_for_system: bool,
@@ -240,6 +242,7 @@ impl AutoRecorder {
             active_file_path: None,
             active_segment_started_at: None,
             active_segment_start_instant: None,
+            segment_start_times: HashMap::new(),
             play_session: None,
             manual_override_desktop: false,
             paused_for_system: false,
@@ -678,8 +681,10 @@ impl AutoRecorder {
                 Ok(_) => {
                     let completed = worker.take_completed_segments();
                     self.record_completed_segments(completed);
+                    let started_at = Local::now().to_rfc3339();
+                    self.remember_segment_start(output_path.as_deref(), &started_at);
                     self.active_file_path = output_path;
-                    self.active_segment_started_at = Some(Local::now().to_rfc3339());
+                    self.active_segment_started_at = Some(started_at);
                     self.active_segment_start_instant = Some(Instant::now());
                     self.current_target = next;
                     return Ok(());
@@ -707,8 +712,10 @@ impl AutoRecorder {
                                 ));
                                 let completed = worker.take_completed_segments();
                                 self.record_completed_segments(completed);
+                                let started_at = Local::now().to_rfc3339();
+                                self.remember_segment_start(output_path.as_deref(), &started_at);
                                 self.active_file_path = output_path;
-                                self.active_segment_started_at = Some(Local::now().to_rfc3339());
+                                self.active_segment_started_at = Some(started_at);
                                 self.active_segment_start_instant = Some(Instant::now());
                                 self.current_target = next;
                                 return Ok(());
@@ -773,8 +780,10 @@ impl AutoRecorder {
         };
 
         self.worker = Some(worker);
+        let started_at = Local::now().to_rfc3339();
+        self.remember_segment_start(output_path.as_deref(), &started_at);
         self.active_file_path = output_path;
-        self.active_segment_started_at = Some(Local::now().to_rfc3339());
+        self.active_segment_started_at = Some(started_at);
         self.active_segment_start_instant = Some(Instant::now());
         self.current_target = next;
         Ok(())
@@ -834,6 +843,18 @@ impl AutoRecorder {
         Ok(())
     }
 
+    fn remember_segment_start(&mut self, path: Option<&Path>, started_at: &str) {
+        if let Some(p) = path {
+            if self.segment_start_times.len() > 64 {
+                self.segment_start_times.clear();
+            }
+            self.segment_start_times.insert(
+                p.to_string_lossy().to_ascii_lowercase(),
+                started_at.to_string(),
+            );
+        }
+    }
+
     fn record_completed_segments(&mut self, segments: Vec<CompletedSegment>) {
         let fps = self.cfg.video.fps.max(1) as f64;
         let ended_at = Local::now().to_rfc3339();
@@ -848,13 +869,31 @@ impl AutoRecorder {
             if !seg.path.exists() {
                 continue;
             }
-            let file_size = std::fs::metadata(&seg.path)
+            let meta = std::fs::metadata(&seg.path).ok();
+            let file_size = meta
+                .as_ref()
                 .map(|m| m.len())
                 .unwrap_or(seg.bytes_written);
             let duration_secs = seg.packets_written as f64 / fps;
+            let path_key = seg.path.to_string_lossy().to_ascii_lowercase();
             let started_at = self
-                .active_segment_started_at
-                .clone()
+                .segment_start_times
+                .remove(&path_key)
+                .or_else(|| {
+                    seg.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(crate::db::parse_timestamp_from_filename_stem)
+                })
+                .or_else(|| {
+                    meta.as_ref()
+                        .and_then(|m| m.created().ok())
+                        .map(|t| {
+                            let dt: chrono::DateTime<Local> = t.into();
+                            dt.to_rfc3339()
+                        })
+                })
+                .or_else(|| self.active_segment_started_at.clone())
                 .unwrap_or_else(|| ended_at.clone());
             let _ = self.db.upsert_recording(&NewRecordingEntry {
                 file_path: seg.path.clone(),

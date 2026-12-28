@@ -18,8 +18,8 @@ pub use auto_recorder::{
 pub use autostart::{is_start_with_windows_enabled, set_start_with_windows};
 pub use capture_worker::{CaptureWorker, LiveCaptureSnapshot, PreparedClipWrite};
 pub use db::{
-    GamePlaytimeStat, NewRecordingEntry, PlaySessionRecord, RecorderDb, RecordingEntry,
-    RecordingKind,
+    compare_recordings_newest_first, parse_timestamp_from_filename_stem, GamePlaytimeStat,
+    NewRecordingEntry, PlaySessionRecord, RecorderDb, RecordingEntry, RecordingKind,
 };
 pub use detection::{WinEventWatcher, WindowEvent, WindowEventKind};
 pub use game_matcher::{

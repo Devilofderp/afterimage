@@ -63,15 +63,21 @@ public partial class ViewerView : UserControl
     private MediaFileInfoDto? _mediaInfo;
     private readonly ObservableCollection<TrackMixerVm> _trackControls = new();
     private readonly DispatcherTimer _playbackTimer;
+    private readonly DispatcherTimer _volumeSaveTimer;
     private double _durationSecs;
     private double _fps = 60.0;
     private double _trimInSecs;
     private double _trimOutSecs;
     private bool _draggingScrubber;
     private bool _suppressScrubSeek;
+    private bool _suppressVolumeEvents;
     private bool _previewTrimRange;
     private int _totalAudioStreamCount;
     private bool _track0IsFullMix;
+    private double _masterVolumePercent = 100.0;
+    private double _lastNonZeroMasterVolume = 100.0;
+    private bool _masterMuted;
+    private bool _volumePrefsDirty;
 
     public event Action? ClipExported;
 
@@ -82,7 +88,75 @@ public partial class ViewerView : UserControl
 
         _playbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _playbackTimer.Tick += PlaybackTimer_Tick;
+
+        _volumeSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _volumeSaveTimer.Tick += (_, _) =>
+        {
+            _volumeSaveTimer.Stop();
+            FlushPendingVolumePreferences();
+        };
+
+        LoadSavedPlayerVolume();
         SizeChanged += (_, _) => UpdateTrimHighlightVisual();
+    }
+
+    private void LoadSavedPlayerVolume()
+    {
+        var prefs = PlayerPreferencesStore.Load();
+        _masterVolumePercent = prefs.VolumePercent;
+        _lastNonZeroMasterVolume = prefs.VolumePercent > 0.5 ? prefs.VolumePercent : 50.0;
+        _masterMuted = prefs.Muted;
+
+        MpvHost.SetMasterVolume(_masterVolumePercent);
+        MpvHost.SetMasterMuted(_masterMuted);
+
+        _suppressVolumeEvents = true;
+        MasterVolumeSlider.Value = _masterVolumePercent;
+        _suppressVolumeEvents = false;
+        UpdateMasterVolumeVisuals();
+    }
+
+    private void UpdateMasterVolumeVisuals()
+    {
+        bool effectivelyMuted = _masterMuted || _masterVolumePercent <= 0.5;
+        int rounded = (int)Math.Round(_masterVolumePercent);
+        MasterVolumeText.Text = _masterMuted ? "MUTE" : $"{rounded}%";
+        MasterVolumeSlider.Opacity = _masterMuted ? 0.45 : 1.0;
+
+        VolumeWaveLow.Visibility = !effectivelyMuted && _masterVolumePercent > 0.5
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        VolumeWaveHigh.Visibility = !effectivelyMuted && _masterVolumePercent >= 50.0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        VolumeMuteSlash.Visibility = effectivelyMuted ? Visibility.Visible : Visibility.Collapsed;
+
+        var iconBrush = effectivelyMuted
+            ? (System.Windows.Media.Brush)FindResource("CrimsonBrightBrush")
+            : (System.Windows.Media.Brush)FindResource("TextSecondaryBrush");
+        VolumeSpeakerPath.Fill = iconBrush;
+        MasterMuteBtn.ToolTip = effectivelyMuted
+            ? "Unmute player audio"
+            : $"Mute player audio ({rounded}%)";
+    }
+
+    private void ScheduleVolumePreferencesSave()
+    {
+        _volumePrefsDirty = true;
+        _volumeSaveTimer.Stop();
+        _volumeSaveTimer.Start();
+    }
+
+    private void FlushPendingVolumePreferences()
+    {
+        _volumeSaveTimer.Stop();
+        if (!_volumePrefsDirty) return;
+        _volumePrefsDirty = false;
+        PlayerPreferencesStore.Save(new PlayerPreferences
+        {
+            VolumePercent = _masterVolumePercent,
+            Muted = _masterMuted,
+        });
     }
 
     public void AttachClient(EngineClient client) => _client = client;
@@ -203,6 +277,7 @@ public partial class ViewerView : UserControl
 
     public void StopPlayback()
     {
+        FlushPendingVolumePreferences();
         _playbackTimer.Stop();
         MpvHost.Stop();
     }
@@ -331,6 +406,53 @@ public partial class ViewerView : UserControl
     private void TrackControl_Changed(object sender, RoutedEventArgs e) => ApplyCurrentAudioMixToMpv();
 
     private void TrackSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => ApplyCurrentAudioMixToMpv();
+
+    private void MasterVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_suppressVolumeEvents || !IsLoaded) return;
+        _masterVolumePercent = Math.Clamp(Math.Round(e.NewValue), 0.0, 100.0);
+        if (_masterVolumePercent > 0.5)
+        {
+            _lastNonZeroMasterVolume = _masterVolumePercent;
+            if (_masterMuted)
+                _masterMuted = false;
+        }
+        MpvHost.SetMasterVolume(_masterVolumePercent);
+        MpvHost.SetMasterMuted(_masterMuted);
+        UpdateMasterVolumeVisuals();
+        ScheduleVolumePreferencesSave();
+    }
+
+    private void MasterVolumeSlider_DragEnd(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        FlushPendingVolumePreferences();
+    }
+
+    private void MasterMute_Click(object sender, RoutedEventArgs e)
+    {
+        bool effectivelyMuted = _masterMuted || _masterVolumePercent <= 0.5;
+        if (effectivelyMuted)
+        {
+            _masterMuted = false;
+            if (_masterVolumePercent <= 0.5)
+            {
+                _masterVolumePercent = Math.Clamp(_lastNonZeroMasterVolume, 5.0, 100.0);
+                _suppressVolumeEvents = true;
+                MasterVolumeSlider.Value = _masterVolumePercent;
+                _suppressVolumeEvents = false;
+            }
+        }
+        else
+        {
+            _masterMuted = true;
+        }
+
+        MpvHost.SetMasterVolume(_masterVolumePercent);
+        MpvHost.SetMasterMuted(_masterMuted);
+        UpdateMasterVolumeVisuals();
+        _volumePrefsDirty = true;
+        FlushPendingVolumePreferences();
+    }
 
     private void RevealOriginal_Click(object sender, RoutedEventArgs e)
     {

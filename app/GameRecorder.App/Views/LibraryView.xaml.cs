@@ -21,17 +21,11 @@ public partial class LibraryView : UserControl
     public sealed class RecordingCardVm
     {
         public required RecordingEntryDto Entry { get; init; }
+        public string DisplayGameName => RecordingOrdering.NormalizeGameName(Entry.GameName);
         public ImageSource? ThumbnailImage { get; init; }
         public Brush KindBadgeBrush { get; init; } = Brushes.Crimson;
         public Visibility PinnedVisibility { get; init; } = Visibility.Collapsed;
         public string PinButtonText => Entry.Pinned ? "Unpin" : "Pin";
-    }
-
-    public sealed class GameGroupVm
-    {
-        public string GameName { get; init; } = "";
-        public List<RecordingCardVm> Items { get; init; } = new();
-        public string CountBadge => $"{Items.Count}";
     }
 
     public LibraryView()
@@ -71,9 +65,9 @@ public partial class LibraryView : UserControl
         _suppressFilterEvents = true;
         var prev = GameFilterCombo.SelectedItem as string ?? "All Games";
         var games = _allEntries
-            .Select(e => e.GameName)
+            .Select(e => RecordingOrdering.NormalizeGameName(e.GameName))
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(n => n)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToList();
         games.Insert(0, "All Games");
         GameFilterCombo.ItemsSource = games;
@@ -88,43 +82,29 @@ public partial class LibraryView : UserControl
         bool clipsOnly = FilterClips.IsChecked == true;
         bool sessionsOnly = FilterSessions.IsChecked == true;
 
-        var filtered = _allEntries.Where(e =>
-        {
-            if (clipsOnly && !e.IsClip) return false;
-            if (sessionsOnly && e.IsClip) return false;
-            if (!string.Equals(selectedGame, "All Games", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(e.GameName, selectedGame, StringComparison.OrdinalIgnoreCase))
-                return false;
-            if (!string.IsNullOrEmpty(query))
-            {
-                return e.GameName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || e.FileName.Contains(query, StringComparison.OrdinalIgnoreCase);
-            }
-            return true;
-        }).ToList();
+        var sorted = RecordingOrdering.FilterAndSortNewestFirst(
+            _allEntries,
+            sessionsOnly: sessionsOnly,
+            clipsOnly: clipsOnly,
+            selectedGame: selectedGame,
+            searchQuery: query);
 
         var clipBrush = (Brush)FindResource("CrimsonBrush");
         var sessBrush = new SolidColorBrush(Color.FromRgb(45, 56, 78));
 
-        var groups = filtered
-            .GroupBy(e => string.IsNullOrWhiteSpace(e.GameName) ? "Desktop" : e.GameName, StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(g => g.Max(x => x.StartedAt))
-            .Select(g => new GameGroupVm
+        var cards = sorted
+            .Select(e => new RecordingCardVm
             {
-                GameName = g.Key,
-                Items = g.Select(e => new RecordingCardVm
-                {
-                    Entry = e,
-                    ThumbnailImage = LoadBitmapSafe(e.ValidThumbnailPath),
-                    KindBadgeBrush = e.IsClip ? clipBrush : sessBrush,
-                    PinnedVisibility = e.Pinned ? Visibility.Visible : Visibility.Collapsed,
-                }).ToList(),
+                Entry = e,
+                ThumbnailImage = LoadBitmapSafe(e.ValidThumbnailPath),
+                KindBadgeBrush = e.IsClip ? clipBrush : sessBrush,
+                PinnedVisibility = e.Pinned ? Visibility.Visible : Visibility.Collapsed,
             })
             .ToList();
 
-        GroupsList.ItemsSource = groups;
-        EmptyStateCard.Visibility = groups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        CountSummaryText.Text = $"{filtered.Count} item{(filtered.Count == 1 ? "" : "s")}";
+        RecordingsList.ItemsSource = cards;
+        EmptyStateCard.Visibility = cards.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        CountSummaryText.Text = $"{cards.Count} item{(cards.Count == 1 ? "" : "s")}";
     }
 
     private static ImageSource? LoadBitmapSafe(string? path)
