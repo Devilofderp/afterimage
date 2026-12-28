@@ -7,9 +7,11 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFOEXW,
-    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    MONITOR_DEFAULTTONEAREST,
 };
+use windows_core::PCWSTR;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -67,6 +69,25 @@ pub struct MonitorInfo {
     pub device_name: String,
     pub is_primary: bool,
     pub bounds: Rect,
+    pub refresh_hz: u32,
+}
+
+fn query_monitor_refresh_hz(device_name_wide: &[u16]) -> u32 {
+    let mut dm = DEVMODEW::default();
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(device_name_wide.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+        )
+        .as_bool()
+    };
+    if ok && dm.dmDisplayFrequency >= 15 && dm.dmDisplayFrequency <= 1000 {
+        dm.dmDisplayFrequency
+    } else {
+        60
+    }
 }
 
 impl MonitorInfo {
@@ -119,11 +140,13 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
                 .to_string_lossy()
                 .into_owned();
             let is_primary = (info.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+            let refresh_hz = query_monitor_refresh_hz(&info.szDevice);
             list.push(MonitorInfo {
                 handle_raw: hmonitor.0 as isize,
                 device_name,
                 is_primary,
                 bounds: info.monitorInfo.rcMonitor.into(),
+                refresh_hz,
             });
         }
         BOOL(1)
@@ -181,11 +204,13 @@ pub fn monitor_info_from_handle(hmonitor: HMONITOR) -> Result<MonitorInfo> {
         .to_string_lossy()
         .into_owned();
     let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+    let refresh_hz = query_monitor_refresh_hz(&info.szDevice);
     Ok(MonitorInfo {
         handle_raw: hmonitor.0 as isize,
         device_name,
         is_primary,
         bounds: info.monitorInfo.rcMonitor.into(),
+        refresh_hz,
     })
 }
 

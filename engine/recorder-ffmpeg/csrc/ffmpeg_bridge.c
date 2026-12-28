@@ -163,12 +163,22 @@ static int configure_encoder_options(
     char num_buf[64];
 
     if (is_nvenc) {
+        int is_hevc = strstr(name, "hevc_") != NULL;
+        int is_h264 = strstr(name, "h264_") != NULL;
         if (cfg->preset_name && cfg->preset_name[0] != '\0') {
             av_opt_set(ctx->priv_data, "preset", cfg->preset_name, 0);
         }
         av_opt_set(ctx->priv_data, "tune", "hq", 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
-        av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
+        /* Do NOT enable zerolatency: disabling lookahead/AQ/multipass severely degrades quality. */
+        av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
+        av_opt_set(ctx->priv_data, "aq-strength", "8", 0);
+        av_opt_set(ctx->priv_data, "temporal-aq", "1", 0);
+        if (is_h264) {
+            av_opt_set(ctx->priv_data, "profile", "high", 0);
+        } else if (is_hevc) {
+            av_opt_set(ctx->priv_data, "profile", "main", 0);
+        }
 
         switch (cfg->rc_mode) {
             case FF_RC_CQP:
@@ -179,25 +189,30 @@ static int configure_encoder_options(
                 break;
             case FF_RC_CQ_VBR:
                 av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+                av_opt_set(ctx->priv_data, "multipass", "qres", 0);
+                av_opt_set(ctx->priv_data, "rc-lookahead", "16", 0);
                 snprintf(num_buf, sizeof(num_buf), "%u", cfg->qp_or_cq);
                 av_opt_set(ctx->priv_data, "cq", num_buf, 0);
                 ctx->bit_rate = 0;
                 if (cfg->max_bitrate_kbps > 0) {
                     ctx->rc_max_rate = (int64_t)cfg->max_bitrate_kbps * 1000;
-                    ctx->rc_buffer_size = (int)(ctx->rc_max_rate);
+                    ctx->rc_buffer_size = (int)(ctx->rc_max_rate * 2);
                 }
                 break;
             case FF_RC_VBR:
                 av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+                av_opt_set(ctx->priv_data, "multipass", "qres", 0);
+                av_opt_set(ctx->priv_data, "rc-lookahead", "16", 0);
                 ctx->bit_rate = (int64_t)cfg->target_bitrate_kbps * 1000;
                 ctx->rc_max_rate = (int64_t)cfg->max_bitrate_kbps * 1000;
-                ctx->rc_buffer_size = (int)(ctx->rc_max_rate);
+                ctx->rc_buffer_size = (int)(ctx->rc_max_rate * 2);
                 break;
             case FF_RC_CBR:
                 av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+                av_opt_set(ctx->priv_data, "multipass", "qres", 0);
                 ctx->bit_rate = (int64_t)cfg->target_bitrate_kbps * 1000;
                 ctx->rc_max_rate = ctx->bit_rate;
-                ctx->rc_buffer_size = (int)(ctx->bit_rate);
+                ctx->rc_buffer_size = (int)(ctx->bit_rate * 2);
                 break;
         }
     } else if (is_amf) {
@@ -830,7 +845,11 @@ FfMuxer *ff_muxer_open_multi(
         avformat_free_context(fmt_ctx);
         return NULL;
     }
-    video_stream->codecpar->codec_tag = 0;
+    if (strcmp(format_name, "mp4") == 0 && video_stream->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+        video_stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    } else {
+        video_stream->codecpar->codec_tag = 0;
+    }
     video_stream->time_base = enc->codec_ctx->time_base;
     video_stream->avg_frame_rate = enc->codec_ctx->framerate;
     video_stream->r_frame_rate = enc->codec_ctx->framerate;
@@ -1026,16 +1045,19 @@ int32_t ff_muxer_write_audio_packet(
 
     AVStream *stream = muxer->audio_streams[audio_track_index];
     AVPacket *out = muxer->scratch_pkt;
+    int64_t min_priming = -(int64_t)(stream->codecpar->initial_padding > 0 ? stream->codecpar->initial_padding : 1024);
+    /* Preserve negative AAC encoder priming PTS (e.g. -1024 samples) so Matroska CodecDelay and MP4
+     * edit lists align the first real decoded audio sample to exact 0.000s with zero +21.3ms shift. */
     if (out->pts != AV_NOPTS_VALUE) {
         out->pts -= pts_offset_samples;
-        if (out->pts < 0) {
-            out->pts = 0;
+        if (out->pts < min_priming) {
+            out->pts = min_priming;
         }
     }
     if (out->dts != AV_NOPTS_VALUE) {
         out->dts -= pts_offset_samples;
-        if (out->dts < 0) {
-            out->dts = 0;
+        if (out->dts < min_priming) {
+            out->dts = min_priming;
         }
     }
 

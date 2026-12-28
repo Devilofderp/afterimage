@@ -44,6 +44,17 @@ pub fn qpc_delta_100ns(start_qpc: i64, now_qpc: i64) -> i64 {
     ((delta * 10_000_000i128) / freq) as i64
 }
 
+/// Converts an absolute Windows QPC counter value into 100-nanosecond units (matching WASAPI `pu64QPCPosition`).
+pub fn qpc_to_100ns(qpc: i64) -> i64 {
+    let freq = qpc_frequency() as i128;
+    ((qpc as i128 * 10_000_000i128) / freq) as i64
+}
+
+/// Returns the current Windows QPC time expressed in 100-nanosecond units.
+pub fn qpc_now_100ns() -> i64 {
+    qpc_to_100ns(qpc_now())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

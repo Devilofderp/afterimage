@@ -5,8 +5,8 @@ use chrono::Local;
 use parking_lot::Mutex;
 use recorder_audio::{enumerate_capture_devices, enumerate_render_devices};
 use recorder_capture::{
-    current_pressed_key_mask, ensure_winrt_initialized, GpuContext, OnScreenKeyboardWindow,
-    RawInputKeyTracker,
+    current_pressed_key_mask, ensure_winrt_initialized, enumerate_gpu_adapters, GpuContext,
+    OnScreenKeyboardWindow, RawInputKeyTracker,
 };
 use recorder_core::{
     clips_dir, default_database_path, default_thumbnails_dir, enumerate_monitors,
@@ -15,9 +15,9 @@ use recorder_core::{
 };
 use recorder_engine::{
     enforce_storage_cleanup, ensure_storage_writable, is_start_with_windows_enabled,
-    play_clip_saved_chime, prepare_clip_write, set_start_with_windows, write_clip_snapshot,
-    AutoRecorder, GlobalHotkeyManager, IpcResponse, IpcServer, NewRecordingEntry, PendingIpcCall,
-    RecorderDb, RecordingKind, SharedReplayBuffer, SystemEvent, SystemEventWatcher, TrayCommand,
+    play_clip_saved_chime, set_start_with_windows, write_clip_snapshot, AutoRecorder,
+    GlobalHotkeyManager, IpcResponse, IpcServer, NewRecordingEntry, PendingIpcCall, RecorderDb,
+    RecordingKind, SharedReplayBuffer, SystemEvent, SystemEventWatcher, TrayCommand,
     TrayController, TrayIconState, TrayVisualState, MIN_REQUIRED_FREE_BYTES,
 };
 use recorder_ffmpeg::{
@@ -187,8 +187,9 @@ fn launch_desktop_app() {
     }
 }
 
-fn probe_hardware_json() -> Value {
-    let gpu_res = GpuContext::new();
+fn probe_hardware_json(preferred_gpu: Option<&str>) -> Value {
+    let adapters = enumerate_gpu_adapters();
+    let gpu_res = GpuContext::new_for_adapter(preferred_gpu);
     let monitors = enumerate_monitors().unwrap_or_default();
     let mon_json: Vec<Value> = monitors
         .iter()
@@ -198,6 +199,7 @@ fn probe_hardware_json() -> Value {
                 "is_primary": m.is_primary,
                 "width": m.width(),
                 "height": m.height(),
+                "refresh_hz": m.refresh_hz,
                 "left": m.bounds.left,
                 "top": m.bounds.top,
             })
@@ -212,6 +214,7 @@ fn probe_hardware_json() -> Value {
             json!({
                 "adapter_name": gpu.adapter_name,
                 "dedicated_vram_mb": gpu.dedicated_vram_mb,
+                "adapters": adapters,
                 "encoders": encoders,
                 "monitors": mon_json,
             })
@@ -219,6 +222,7 @@ fn probe_hardware_json() -> Value {
         Err(e) => json!({
             "adapter_name": format!("GPU probe error: {}", e),
             "dedicated_vram_mb": 0,
+            "adapters": adapters,
             "encoders": [],
             "monitors": mon_json,
         }),
@@ -236,22 +240,29 @@ fn trigger_save_clip(
     if !cfg.recording.enable_hotkey_clips {
         anyhow::bail!("Hotkey clips / replay buffer is disabled in Settings");
     }
-    let Some(pipe) = auto.pipeline() else {
+    if !auto.is_recording() {
         anyhow::bail!("No active recording or replay buffer running yet");
-    };
+    }
 
     let base_dir = cfg.storage.resolved_output_dir();
     ensure_storage_writable(&base_dir, MIN_REQUIRED_FREE_BYTES)?;
 
-    let active_label = pipe.active_source_label().to_string();
-    let fname = format_clip_filename(&active_label, duration_secs);
+    let status_snap = auto.status_snapshot(0.0, 0.0);
+    let initial_label = status_snap
+        .active_source_label
+        .unwrap_or_else(|| "Clip".to_string());
+    let fname = format_clip_filename(&initial_label, duration_secs);
     let out_path = clips_dir(&base_dir).join(fname);
 
-    let (muxer, snap, snap_ms) = prepare_clip_write(pipe, replay, duration_secs, &out_path)?;
-    let width = pipe.video_config().width;
-    let height = pipe.video_config().height;
-    let fps = pipe.video_config().fps;
-    let codec = pipe.encoder_name().to_string();
+    let prepared = auto.prepare_clip(replay, duration_secs, &out_path)?;
+    let active_label = prepared.active_label;
+    let muxer = prepared.muxer;
+    let snap = prepared.snap;
+    let snap_ms = prepared.snapshot_ms;
+    let width = prepared.width;
+    let height = prepared.height;
+    let fps = prepared.fps;
+    let codec = prepared.encoder_name;
     let play_chime = cfg.hotkeys.sound_confirmation;
     let show_toast = cfg.hotkeys.toast_confirmation;
     let tx = clip_done_tx.clone();
@@ -376,7 +387,9 @@ fn handle_ipc_call(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if refresh || cached_hw.is_none() {
-                *cached_hw = Some(probe_hardware_json());
+                *cached_hw = Some(probe_hardware_json(
+                    auto.config().video.gpu_adapter.as_deref(),
+                ));
             }
             IpcResponse::ok(id, cached_hw.clone().unwrap_or(Value::Null))
         }
@@ -852,7 +865,7 @@ fn main() -> Result<()> {
             match cmd {
                 TrayCommand::OpenApp => launch_desktop_app(),
                 TrayCommand::ToggleRecording => {
-                    if auto.pipeline().is_some() {
+                    if auto.is_recording() {
                         let _ = auto.stop_all_recording();
                     } else {
                         auto.start_manual_desktop();

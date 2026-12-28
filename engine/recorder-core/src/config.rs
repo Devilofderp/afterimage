@@ -1,6 +1,6 @@
 use crate::encoder_spec::{
-    resolve_effective_codec, EncoderBackend, EncoderPreset, RateControl, ResolvedVideoCodec,
-    VideoCodec,
+    resolve_effective_codec, CaptureMethod, EncoderBackend, EncoderPreset, RateControl,
+    ResolvedVideoCodec, VideoCodec, VideoQualityPreset,
 };
 use crate::paths::{default_config_path, default_recordings_dir};
 use anyhow::{Context, Result};
@@ -112,6 +112,8 @@ impl Default for OverlayCaptureConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoQualityConfig {
+    pub quality_preset: VideoQualityPreset,
+    pub native_resolution: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -119,6 +121,11 @@ pub struct VideoQualityConfig {
     pub encoder_backend: EncoderBackend,
     pub rate_control: RateControl,
     pub preset: EncoderPreset,
+    pub capture_method: CaptureMethod,
+    /// Optional DXGI GPU adapter name; None selects the default primary hardware GPU.
+    pub gpu_adapter: Option<String>,
+    /// Optional preferred capture monitor device name (e.g. `\\.\DISPLAY1`); None selects Primary.
+    pub preferred_monitor: Option<String>,
     pub capture_cursor: bool,
     /// Keyframe interval in seconds (default 2s = 120 frames at 60 FPS).
     pub keyframe_interval_secs: u32,
@@ -127,13 +134,21 @@ pub struct VideoQualityConfig {
 impl Default for VideoQualityConfig {
     fn default() -> Self {
         Self {
+            quality_preset: VideoQualityPreset::High,
+            native_resolution: false,
             width: 1920,
             height: 1080,
             fps: 60,
-            codec: VideoCodec::H264,
+            codec: VideoCodec::Hevc,
             encoder_backend: EncoderBackend::Auto,
-            rate_control: RateControl::Cqp { qp: 23 },
+            rate_control: RateControl::Vbr {
+                target_kbps: 15_000,
+                max_kbps: 22_500,
+            },
             preset: EncoderPreset::Balanced,
+            capture_method: CaptureMethod::Auto,
+            gpu_adapter: None,
+            preferred_monitor: None,
             capture_cursor: true,
             keyframe_interval_secs: 2,
         }
@@ -225,11 +240,71 @@ impl StorageConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCaptureMode {
+    /// Capture Game + customizable per-app process loopback sources on separate tracks.
+    SplitByProcess,
+    /// Capture all PC playback audio from the selected output device (or Windows default).
+    AllPcAudio,
+}
+
+impl Default for AudioCaptureMode {
+    fn default() -> Self {
+        Self::SplitByProcess
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioAppSource {
+    pub executable: String,
+    pub enabled: bool,
+    /// Per-source volume multiplier applied in Full Mix (0.0..=2.0, 1.0 = 100%).
+    pub volume: f32,
+}
+
+impl Default for AudioAppSource {
+    fn default() -> Self {
+        Self {
+            executable: String::new(),
+            enabled: true,
+            volume: 1.0,
+        }
+    }
+}
+
+impl AudioAppSource {
+    pub fn display_title(&self) -> String {
+        let trimmed = self.executable.trim();
+        let stem = trimmed
+            .strip_suffix(".exe")
+            .or_else(|| trimmed.strip_suffix(".EXE"))
+            .unwrap_or(trimmed);
+        if stem.is_empty() {
+            "App".to_string()
+        } else {
+            stem.to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
     pub enabled: bool,
+    pub capture_mode: AudioCaptureMode,
+    /// When true, records each source on its own isolated audio track alongside Track 1 Full Mix.
+    pub multiple_audio_tracks: bool,
+    /// Selected render/output device ID or friendly name for All PC Audio mode; None = System Default.
+    pub output_device_id: Option<String>,
+    /// Output playback gain multiplier in All PC Audio mode (1.0 = 100%).
+    pub output_gain: f32,
+    /// Selected microphone device ID or friendly name; None = System Default.
     pub mic_device_id: Option<String>,
+    /// Customizable per-application sources captured in Split by Process mode.
+    pub app_sources: Vec<AudioAppSource>,
+    /// Legacy voice app list preserved for backward config migration.
     pub voice_app_executables: Vec<String>,
     /// Always exclude SteelSeriesSonar.exe playback stream to prevent mic echo when Sonar is active.
     pub exclude_sonar_playback: bool,
@@ -244,13 +319,37 @@ pub struct AudioConfig {
     pub game_gain: f32,
     pub voice_gain: f32,
     pub desktop_gain: f32,
+    /// Smooth zero-latency microphone noise gate.
+    pub mic_noise_gate_enabled: bool,
+    /// Noise gate open threshold in dBFS (-80.0..=-10.0, default -50.0 dB).
+    pub mic_noise_gate_threshold_db: f32,
+    /// Real-time spectral noise suppression with compensated latency (0 ms net A/V offset).
+    pub mic_noise_suppression_enabled: bool,
+    /// Fine-tune audio sync offset in milliseconds (-500..=+500 ms, default 0).
+    pub sync_offset_ms: i32,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            capture_mode: AudioCaptureMode::SplitByProcess,
+            multiple_audio_tracks: true,
+            output_device_id: None,
+            output_gain: 1.0,
             mic_device_id: None,
+            app_sources: vec![
+                AudioAppSource {
+                    executable: "Discord.exe".to_string(),
+                    enabled: true,
+                    volume: 1.0,
+                },
+                AudioAppSource {
+                    executable: "Spotify.exe".to_string(),
+                    enabled: true,
+                    volume: 1.0,
+                },
+            ],
             voice_app_executables: vec!["Discord.exe".to_string()],
             exclude_sonar_playback: true,
             sample_rate: 48_000,
@@ -263,7 +362,41 @@ impl Default for AudioConfig {
             game_gain: 1.0,
             voice_gain: 1.0,
             desktop_gain: 1.0,
+            mic_noise_gate_enabled: false,
+            mic_noise_gate_threshold_db: -50.0,
+            mic_noise_suppression_enabled: false,
+            sync_offset_ms: 0,
         }
+    }
+}
+
+impl AudioConfig {
+    /// Returns normalized per-application sources for Split by Process mode, preserving
+    /// any executables from legacy `voice_app_executables` not already present.
+    pub fn effective_app_sources(&self) -> Vec<AudioAppSource> {
+        let mut out: Vec<AudioAppSource> = self
+            .app_sources
+            .iter()
+            .filter(|s| !s.executable.trim().is_empty())
+            .cloned()
+            .collect();
+        for legacy in &self.voice_app_executables {
+            let trimmed = legacy.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|s| s.executable.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(AudioAppSource {
+                    executable: trimmed.to_string(),
+                    enabled: self.record_voice,
+                    volume: self.voice_gain.clamp(0.0, 2.0),
+                });
+            }
+        }
+        out
     }
 }
 
@@ -506,18 +639,56 @@ mod tests {
         assert_eq!(cfg.video.width, 1920);
         assert_eq!(cfg.video.height, 1080);
         assert_eq!(cfg.video.fps, 60);
-        assert_eq!(cfg.video.codec, VideoCodec::H264);
-        assert_eq!(cfg.video.rate_control, RateControl::Cqp { qp: 23 });
+        assert_eq!(cfg.video.codec, VideoCodec::Hevc);
+        assert_eq!(
+            cfg.video.rate_control,
+            RateControl::Vbr {
+                target_kbps: 15_000,
+                max_kbps: 22_500,
+            }
+        );
+        assert_eq!(cfg.video.quality_preset, VideoQualityPreset::High);
+        assert_eq!(cfg.video.capture_method, CaptureMethod::Auto);
         assert_eq!(cfg.storage.max_storage_gb, 300);
         assert!(cfg.storage.auto_delete_oldest_sessions);
         assert!(!cfg.storage.include_clips_in_storage_limit);
         assert!(cfg.storage.clips_never_auto_deleted());
         assert!(cfg.audio.enabled);
+        assert_eq!(cfg.audio.capture_mode, AudioCaptureMode::SplitByProcess);
+        assert!(cfg.audio.multiple_audio_tracks);
+        assert_eq!(cfg.audio.app_sources.len(), 2);
+        assert_eq!(cfg.audio.sync_offset_ms, 0);
         assert!(cfg.audio.exclude_sonar_playback);
         assert_eq!(cfg.hotkeys.bindings.len(), 5);
         assert_eq!(cfg.hotkeys.replay_buffer_max_mb, 768);
         assert!(cfg.keyboard_overlay.disable_in_desktop_mode);
         assert!(!cfg.general.start_with_windows);
+    }
+
+    #[test]
+    fn migrates_legacy_toml_without_new_fields() {
+        let legacy = r#"
+[video]
+width = 1920
+height = 1080
+fps = 60
+codec = "h264"
+[video.rate_control]
+mode = "cqp"
+qp = 23
+
+[audio]
+enabled = true
+voice_app_executables = ["Discord.exe", "TeamSpeak.exe"]
+"#;
+        let parsed: RecorderConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.video.codec, VideoCodec::H264);
+        assert_eq!(parsed.video.capture_method, CaptureMethod::Auto);
+        assert_eq!(parsed.audio.capture_mode, AudioCaptureMode::SplitByProcess);
+        assert!(parsed.audio.multiple_audio_tracks);
+        let eff = parsed.audio.effective_app_sources();
+        assert!(eff.iter().any(|s| s.executable == "Discord.exe"));
+        assert!(eff.iter().any(|s| s.executable == "TeamSpeak.exe"));
     }
 
     #[test]

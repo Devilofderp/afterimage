@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use recorder_audio::{MultiTrackAudioEncoders, AUDIO_SAMPLE_RATE};
+use recorder_audio::AUDIO_SAMPLE_RATE;
 use recorder_capture::{CapturePipeline, PacketObserver};
 use recorder_ffmpeg::{EncodedPacket, MkvMuxer};
 use std::collections::VecDeque;
@@ -244,7 +244,7 @@ impl ReplayBuffer {
         let audio_packets: Vec<(u32, EncodedPacket)> = self
             .audio
             .iter()
-            .filter(|a| a.pkt.pts >= start_audio_pts && a.pkt.pts <= end_audio_pts + 2048)
+            .filter(|a| a.pkt.pts >= start_audio_pts - 2048 && a.pkt.pts <= end_audio_pts + 2048)
             .map(|a| (a.track_idx, a.pkt.clone()))
             .collect();
 
@@ -336,13 +336,14 @@ pub fn prepare_clip_write(
     let t0 = Instant::now();
     let snap = replay.snapshot_clip(duration_secs)?;
     let audio_refs = pipeline.audio_encoder_refs();
+    let audio_titles = pipeline.audio_track_titles();
     let muxer = if audio_refs.is_empty() {
         pipeline.video_encoder().open_mp4_muxer(output_mp4_path)?
     } else {
         pipeline.video_encoder().open_mp4_muxer_with_audio(
             output_mp4_path,
             &audio_refs,
-            MultiTrackAudioEncoders::track_titles(),
+            &audio_titles,
         )?
     };
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1000.0;

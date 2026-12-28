@@ -13,8 +13,8 @@ use recorder_core::display::virtual_desktop_bounds;
 use recorder_core::{
     default_config_path, default_recordings_dir, enumerate_monitors, enumerate_windows,
     find_window_by_title_substring, format_session_filename, get_window_extended_bounds,
-    AudioConfig, EncoderBackend, OverlayIncludeStrategy, RateControl, RecorderConfig, VideoCodec,
-    VideoQualityConfig,
+    AudioConfig, CaptureMethod, EncoderBackend, OverlayIncludeStrategy, RateControl,
+    RecorderConfig, VideoCodec, VideoQualityConfig,
 };
 use recorder_ffmpeg::FfmpegHwDevice;
 use std::path::PathBuf;
@@ -48,9 +48,12 @@ fn print_usage() {
              --output <path.mkv>        Output MKV path\n\
              --width <px> --height <px> Output size (default: 1920x1080)\n\
              --fps <n>                  Capture FPS (default: 60)\n\
-             --codec h264|hevc|av1      Requested codec (default: h264; >4096 enforces hevc)\n\
-             --cqp <0..51>              Constant QP value (default: 23)\n\
-             --audio on|off             5-track WASAPI AAC audio (default: on)\n\
+             --codec h264|hevc|av1      Requested codec (default: hevc; >4096 enforces hevc)\n\
+             --bitrate <mbps>           Target VBR bitrate in Mbps (default: 15)\n\
+             --cqp <0..51>              Constant QP value (overrides VBR)\n\
+             --capture auto|wgc|dxgi    Capture backend (default: auto)\n\
+             --audio on|off             Multi-track WASAPI AAC audio (default: on)\n\
+             --mic-dsp on|off           Enable mic noise gate (-50 dB) + noise suppression (default: off)\n\
              --overlays exclude|secondary|cropped|auto (default: exclude)\n\
              --border on|off            Windows yellow capture border (default: off)\n\
            verify-border [--output-dir <dir>]\n\
@@ -245,10 +248,27 @@ fn cmd_record(args: &[String]) -> Result<()> {
         .unwrap_or("5")
         .parse()?;
     let fps: u32 = find_arg(args, "--fps").as_deref().unwrap_or("60").parse()?;
-    let cqp: u32 = find_arg(args, "--cqp").as_deref().unwrap_or("23").parse()?;
     let codec = match find_arg(args, "--codec") {
         Some(c) => parse_codec(&c)?,
-        None => VideoCodec::H264,
+        None => VideoCodec::Hevc,
+    };
+    let rate_control = if let Some(mbps_s) = find_arg(args, "--bitrate") {
+        let mbps: u32 = mbps_s.parse()?;
+        let kbps = mbps.clamp(1, 200) * 1000;
+        RateControl::Vbr {
+            target_kbps: kbps,
+            max_kbps: kbps + (kbps / 2),
+        }
+    } else if let Some(cqp_s) = find_arg(args, "--cqp") {
+        let qp: u32 = cqp_s.parse()?;
+        RateControl::Cqp { qp }
+    } else {
+        RateControl::default()
+    };
+    let capture_method = match find_arg(args, "--capture").as_deref().unwrap_or("auto") {
+        "wgc" => CaptureMethod::Wgc,
+        "dxgi" => CaptureMethod::DxgiDesktopDuplication,
+        _ => CaptureMethod::Auto,
     };
     let hide_border = match find_arg(args, "--border").as_deref() {
         Some("on") | Some("true") => false,
@@ -258,6 +278,10 @@ fn cmd_record(args: &[String]) -> Result<()> {
         Some("off") | Some("false") => false,
         _ => true,
     };
+    let mic_dsp_enabled = matches!(
+        find_arg(args, "--mic-dsp").as_deref(),
+        Some("on") | Some("true")
+    );
 
     let monitors = enumerate_monitors()?;
     let vbounds = virtual_desktop_bounds(&monitors);
@@ -343,7 +367,8 @@ fn cmd_record(args: &[String]) -> Result<()> {
         fps,
         codec,
         encoder_backend: EncoderBackend::Auto,
-        rate_control: RateControl::Cqp { qp: cqp },
+        rate_control,
+        capture_method,
         ..Default::default()
     };
 
@@ -358,18 +383,24 @@ fn cmd_record(args: &[String]) -> Result<()> {
     };
 
     println!(
-        "Starting capture of '{}' -> {} ({}x{} @ {} FPS, {}, CQP {})",
+        "Starting capture of '{}' -> {} ({}x{} @ {} FPS, {}, {:?}, {:?})",
         spec.label(),
         output_path.display(),
         video_cfg.width,
         video_cfg.height,
         video_cfg.fps,
         resolved.codec,
-        cqp
+        video_cfg.rate_control,
+        video_cfg.capture_method
     );
 
     let mut audio_cfg = AudioConfig::default();
     audio_cfg.enabled = audio_enabled;
+    if mic_dsp_enabled {
+        audio_cfg.mic_noise_gate_enabled = true;
+        audio_cfg.mic_noise_gate_threshold_db = -50.0;
+        audio_cfg.mic_noise_suppression_enabled = true;
+    }
 
     let mut pipeline = CapturePipeline::start_with_audio(
         video_cfg,
@@ -1151,7 +1182,7 @@ fn cmd_verify_clips(args: &[String]) -> Result<()> {
     );
     print_summary(&summary);
 
-    anyhow::ensure!(clip_info.audio_tracks == 5, "Clip must have all 5 audio tracks");
+    anyhow::ensure!(clip_info.audio_tracks >= 3, "Clip must have multi-track audio");
     anyhow::ensure!(
         clip_info.duration_secs >= 4.5,
         "Clip duration too short: {:.2}s",

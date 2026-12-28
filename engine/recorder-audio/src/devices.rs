@@ -179,6 +179,19 @@ pub fn default_capture_device_id() -> Option<String> {
     }
 }
 
+pub fn default_render_device_id() -> Option<String> {
+    let _com = ComInitGuard::init_mta();
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eCommunications))
+            .ok()?;
+        device_id_string(&dev).ok()
+    }
+}
+
 /// Discovers every process ID that currently has an open audio session on any active render endpoint
 /// (covers speakers, headsets, and virtual endpoints such as Sonar Gaming/Chat/Media).
 pub fn active_audio_session_pids() -> Vec<u32> {
@@ -410,6 +423,119 @@ pub fn classify_audio_pids(
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitAppPidAssignment {
+    pub game_pid: Option<u32>,
+    /// One deduplicated process-tree root PID list per configured app source index.
+    pub app_pids: Vec<Vec<u32>>,
+    /// Any remaining non-launcher, non-self, non-Sonar audio processes.
+    pub desktop_pids: Vec<u32>,
+}
+
+/// Assigns active audio-producing processes into strictly separated Game, per-application
+/// source buckets (e.g., Discord.exe, Spotify.exe), and remaining Desktop audio with zero overlap.
+pub fn classify_split_app_pids(
+    active_session_pids: &[u32],
+    tree: &HashMap<u32, ProcessNode>,
+    requested_game_pid: Option<u32>,
+    app_executables: &[String],
+    exclude_sonar_playback: bool,
+    current_pid: u32,
+) -> SplitAppPidAssignment {
+    let app_exes_lower: Vec<String> = app_executables
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    let game_pid = requested_game_pid.filter(|&pid| {
+        if pid == 0 || pid == current_pid {
+            return false;
+        }
+        tree.get(&pid)
+            .map(|n| !is_launcher_exe(&n.exe_name_lower) && !is_self_exe(&n.exe_name_lower))
+            .unwrap_or(true)
+    });
+
+    let game_ancestors: HashSet<u32> = game_pid
+        .map(|gp| collect_ancestors(gp, tree).into_iter().collect())
+        .unwrap_or_default();
+
+    let mut app_candidates: Vec<HashSet<u32>> = vec![HashSet::new(); app_exes_lower.len()];
+    let mut desktop_candidates = HashSet::new();
+
+    for &pid in active_session_pids {
+        if pid == 0 || pid == current_pid {
+            continue;
+        }
+        let Some(node) = tree.get(&pid) else {
+            continue;
+        };
+        let exe = node.exe_name_lower.as_str();
+
+        if is_self_exe(exe) {
+            continue;
+        }
+        if exclude_sonar_playback && is_sonar_exe(exe) {
+            continue;
+        }
+        if let Some(gp) = game_pid {
+            if is_descendant_of(pid, gp, tree) || game_ancestors.contains(&pid) {
+                continue;
+            }
+        }
+
+        let ancestors = collect_ancestors(pid, tree);
+        let mut matched_app_idx: Option<usize> = None;
+        for (idx, target_exe) in app_exes_lower.iter().enumerate() {
+            if target_exe.is_empty() {
+                continue;
+            }
+            let direct = exe == target_exe;
+            let via_ancestor = ancestors.iter().any(|anc| {
+                tree.get(anc).is_some_and(|an| {
+                    !is_launcher_exe(&an.exe_name_lower) && an.exe_name_lower == *target_exe
+                })
+            });
+            if direct || via_ancestor {
+                matched_app_idx = Some(idx);
+                break;
+            }
+        }
+
+        if let Some(idx) = matched_app_idx {
+            app_candidates[idx].insert(pid);
+            continue;
+        }
+
+        if is_launcher_exe(exe) {
+            continue;
+        }
+
+        desktop_candidates.insert(pid);
+    }
+
+    let mut app_pids = Vec::with_capacity(app_candidates.len());
+    let mut all_app_roots = Vec::new();
+    for cands in &app_candidates {
+        let roots = deduplicate_process_trees(cands, tree);
+        all_app_roots.extend(roots.iter().copied());
+        app_pids.push(roots);
+    }
+
+    desktop_candidates.retain(|&pid| {
+        !all_app_roots
+            .iter()
+            .any(|&ap| is_descendant_of(pid, ap, tree))
+    });
+    let desktop_roots = deduplicate_process_trees(&desktop_candidates, tree);
+
+    SplitAppPidAssignment {
+        game_pid,
+        app_pids,
+        desktop_pids: desktop_roots,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +603,34 @@ mod tests {
         assert_eq!(r2.game_pid, None);
         let r3 = classify_audio_pids(&[], &tree, Some(260), &[], true, 999);
         assert_eq!(r3.game_pid, None);
+    }
+
+    #[test]
+    fn split_app_pids_separates_game_discord_spotify_and_desktop() {
+        let tree: HashMap<u32, ProcessNode> = [
+            node(100, 4, "explorer.exe"),
+            node(200, 100, "steam.exe"),
+            node(300, 200, "Game.exe"),
+            node(301, 300, "GameAudio.exe"),
+            node(400, 100, "Discord.exe"),
+            node(401, 400, "Discord.exe"),
+            node(500, 100, "Spotify.exe"),
+            node(501, 500, "Spotify.exe"),
+            node(600, 100, "chrome.exe"),
+            node(700, 100, "SteelSeriesSonar.exe"),
+            node(999, 100, "afterimage-engine.exe"),
+        ]
+        .into_iter()
+        .collect();
+
+        let active = vec![100, 200, 300, 301, 400, 401, 500, 501, 600, 700, 999];
+        let apps = vec!["Discord.exe".to_string(), "Spotify.exe".to_string()];
+        let res = classify_split_app_pids(&active, &tree, Some(300), &apps, true, 999);
+
+        assert_eq!(res.game_pid, Some(300));
+        assert_eq!(res.app_pids.len(), 2);
+        assert_eq!(res.app_pids[0], vec![400]);
+        assert_eq!(res.app_pids[1], vec![500]);
+        assert_eq!(res.desktop_pids, vec![600]);
     }
 }

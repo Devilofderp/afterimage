@@ -1,6 +1,8 @@
+use parking_lot::Mutex;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
@@ -54,8 +56,8 @@ pub struct MetricsTracker {
     total_ticks: u64,
     encoded_frames: u64,
     repeated_frames: u64,
-    gpu_before: Option<GpuSample>,
-    gpu_during: Option<GpuSample>,
+    gpu_before: Arc<Mutex<Option<GpuSample>>>,
+    gpu_during: Arc<Mutex<Option<GpuSample>>>,
 }
 
 impl MetricsTracker {
@@ -64,19 +66,26 @@ impl MetricsTracker {
             .map(|n| n.get() as f64)
             .unwrap_or(1.0);
         let start_cpu_100ns = current_process_cpu_100ns();
-        let gpu_before = sample_nvidia_smi();
+        let gpu_before = Arc::new(Mutex::new(None));
+        // Never spawn nvidia-smi synchronously on the capture thread (causes 80-130ms startup frame dups).
+        let gb_bg = Arc::clone(&gpu_before);
+        let _ = std::thread::Builder::new()
+            .name("gpu-metrics-before".to_string())
+            .spawn(move || {
+                *gb_bg.lock() = sample_nvidia_smi();
+            });
         Self {
             started_at: Instant::now(),
             start_cpu_100ns,
             logical_cores,
-            frame_work_ms: Vec::with_capacity(4096),
+            frame_work_ms: Vec::with_capacity(1024),
             peak_ws_mb: 0.0,
             peak_private_mb: 0.0,
             total_ticks: 0,
             encoded_frames: 0,
             repeated_frames: 0,
             gpu_before,
-            gpu_during: None,
+            gpu_during: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -86,14 +95,25 @@ impl MetricsTracker {
         if is_repeat {
             self.repeated_frames += 1;
         }
-        self.frame_work_ms.push(work_ms);
+        // Keep a bounded sliding sample window so multi-hour sessions never grow unboundedly.
+        if self.frame_work_ms.len() < 3600 {
+            self.frame_work_ms.push(work_ms);
+        } else {
+            let slot = (self.total_ticks as usize) % 3600;
+            self.frame_work_ms[slot] = work_ms;
+        }
         if self.total_ticks % 60 == 0 {
             self.sample_memory();
         }
     }
 
     pub fn sample_gpu_during(&mut self) {
-        self.gpu_during = sample_nvidia_smi();
+        let gd_bg = Arc::clone(&self.gpu_during);
+        let _ = std::thread::Builder::new()
+            .name("gpu-metrics-during".to_string())
+            .spawn(move || {
+                *gd_bg.lock() = sample_nvidia_smi();
+            });
     }
 
     pub fn sample_memory(&mut self) {
@@ -123,9 +143,8 @@ impl MetricsTracker {
 
     pub fn finish(mut self) -> SessionMetricsReport {
         let snap = self.snapshot();
-        if self.gpu_during.is_none() {
-            self.gpu_during = sample_nvidia_smi();
-        }
+        let gpu_before = self.gpu_before.lock().clone();
+        let gpu_during = self.gpu_during.lock().clone();
         let mut sorted = self.frame_work_ms;
         sorted.sort_by(|a, b| a.total_cmp(b));
         let avg = if sorted.is_empty() {
@@ -152,8 +171,8 @@ impl MetricsTracker {
             avg_process_cpu_percent: snap.process_cpu_percent,
             peak_working_set_mb: self.peak_ws_mb.max(snap.working_set_mb),
             peak_private_commit_mb: self.peak_private_mb.max(snap.private_commit_mb),
-            gpu_before: self.gpu_before,
-            gpu_during: self.gpu_during,
+            gpu_before,
+            gpu_during,
         }
     }
 }

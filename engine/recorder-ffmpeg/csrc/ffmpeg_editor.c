@@ -80,10 +80,17 @@ static AVCodecContext *open_export_video_encoder(
 
         if (strstr(candidates[i], "_nvenc") != NULL) {
             ctx->pix_fmt = AV_PIX_FMT_NV12;
-            av_opt_set(ctx->priv_data, "preset", "p4", 0);
+            av_opt_set(ctx->priv_data, "preset", "p5", 0);
             av_opt_set(ctx->priv_data, "tune", "hq", 0);
-            av_opt_set(ctx->priv_data, "rc", "constqp", 0);
-            av_opt_set(ctx->priv_data, "qp", "21", 0);
+            av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+            av_opt_set(ctx->priv_data, "multipass", "qres", 0);
+            av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
+            av_opt_set(ctx->priv_data, "temporal-aq", "1", 0);
+            av_opt_set(ctx->priv_data, "aq-strength", "8", 0);
+            av_opt_set(ctx->priv_data, "cq", "20", 0);
+            ctx->bit_rate = 0;
+            ctx->rc_max_rate = 22500000;
+            ctx->rc_buffer_size = 45000000;
             av_opt_set(ctx->priv_data, "profile", "high", 0);
         } else if (strstr(candidates[i], "_amf") != NULL || strstr(candidates[i], "_qsv") != NULL) {
             ctx->pix_fmt = AV_PIX_FMT_NV12;

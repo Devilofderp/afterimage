@@ -71,6 +71,7 @@ public partial class ViewerView : UserControl
     private bool _suppressScrubSeek;
     private bool _previewTrimRange;
     private int _totalAudioStreamCount;
+    private bool _track0IsFullMix;
 
     public event Action? ClipExported;
 
@@ -153,11 +154,17 @@ public partial class ViewerView : UserControl
         _totalAudioStreamCount = count;
         var titles = _mediaInfo?.AudioTitles ?? new List<string>();
 
-        if (count >= 5)
+        bool firstIsFullMix = count >= 2 && (
+            (titles.Count > 0 && (titles[0].Equals("Full Mix", StringComparison.OrdinalIgnoreCase)
+                               || titles[0].Equals("All Audio", StringComparison.OrdinalIgnoreCase)))
+            || count >= 3);
+        _track0IsFullMix = firstIsFullMix;
+
+        if (firstIsFullMix)
         {
-            // For 5-track recordings, Track 0 is Full Mix and Tracks 1..4 are isolated stems (Mic, Game, Voice, Desktop).
-            // Expose the 4 isolated stems so toggling/adjusting each one gives independent control without doubling Track 1.
-            string[] fallbackNames = { "Full Mix", "Mic", "Game", "Voice", "Desktop" };
+            // Track 0 is Full Mix and Tracks 1..N-1 are isolated stems (Mic, Game, Discord, Spotify, etc.).
+            // Expose the isolated stems so toggling/adjusting each gives independent control without doubling Track 0.
+            string[] fallbackNames = { "Full Mix", "Microphone", "Game", "Voice", "Desktop" };
             for (int i = 1; i < count; i++)
             {
                 string title = i < titles.Count && !string.IsNullOrWhiteSpace(titles[i])
@@ -191,7 +198,7 @@ public partial class ViewerView : UserControl
     private void ApplyCurrentAudioMixToMpv()
     {
         if (!MpvHost.IsReady) return;
-        MpvHost.ApplyTrackMix(BuildFullStreamGainsArray());
+        MpvHost.ApplyTrackMix(BuildFullStreamGainsArray(), _track0IsFullMix);
     }
 
     public void StopPlayback()

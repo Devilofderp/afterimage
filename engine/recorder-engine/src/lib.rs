@@ -1,5 +1,6 @@
 pub mod auto_recorder;
 pub mod autostart;
+pub mod capture_worker;
 pub mod db;
 pub mod detection;
 pub mod game_matcher;
@@ -15,6 +16,7 @@ pub use auto_recorder::{
     EngineStatusSnapshot, GameTarget,
 };
 pub use autostart::{is_start_with_windows_enabled, set_start_with_windows};
+pub use capture_worker::{CaptureWorker, LiveCaptureSnapshot, PreparedClipWrite};
 pub use db::{
     GamePlaytimeStat, NewRecordingEntry, PlaySessionRecord, RecorderDb, RecordingEntry,
     RecordingKind,

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Text.Json.Serialization;
 
@@ -328,8 +329,29 @@ public sealed class MonitorDto
     [JsonPropertyName("height")]
     public uint Height { get; set; }
 
+    [JsonPropertyName("refresh_hz")]
+    public uint RefreshHz { get; set; } = 60;
+
     public string DisplayLabel =>
-        $"{DeviceName} ({Width}x{Height}{(IsPrimary ? " — Primary" : "")})";
+        $"{DeviceName} ({Width}x{Height} @ {RefreshHz}Hz{(IsPrimary ? " — Primary" : "")})";
+}
+
+public sealed class GpuAdapterDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("vendor_id")]
+    public uint VendorId { get; set; }
+
+    [JsonPropertyName("device_id")]
+    public uint DeviceId { get; set; }
+
+    [JsonPropertyName("dedicated_vram_mb")]
+    public ulong DedicatedVramMb { get; set; }
+
+    public string DisplayLabel =>
+        DedicatedVramMb > 0 ? $"{Name} ({DedicatedVramMb:N0} MiB VRAM)" : Name;
 }
 
 public sealed class HardwareProbeDto
@@ -339,6 +361,9 @@ public sealed class HardwareProbeDto
 
     [JsonPropertyName("dedicated_vram_mb")]
     public ulong DedicatedVramMb { get; set; }
+
+    [JsonPropertyName("adapters")]
+    public List<GpuAdapterDto> Adapters { get; set; } = new();
 
     [JsonPropertyName("encoders")]
     public List<EncoderCapabilityDto> Encoders { get; set; } = new();
@@ -512,6 +537,12 @@ public sealed class OverlayCaptureConfigDto
 
 public sealed class VideoQualityConfigDto
 {
+    [JsonPropertyName("quality_preset")]
+    public string QualityPreset { get; set; } = "high";
+
+    [JsonPropertyName("native_resolution")]
+    public bool NativeResolution { get; set; }
+
     [JsonPropertyName("width")]
     public uint Width { get; set; } = 1920;
 
@@ -522,16 +553,25 @@ public sealed class VideoQualityConfigDto
     public uint Fps { get; set; } = 60;
 
     [JsonPropertyName("codec")]
-    public string Codec { get; set; } = "h264";
+    public string Codec { get; set; } = "hevc";
 
     [JsonPropertyName("encoder_backend")]
     public string EncoderBackend { get; set; } = "auto";
 
     [JsonPropertyName("rate_control")]
-    public RateControlDto RateControl { get; set; } = new() { Mode = "cqp", Qp = 23 };
+    public RateControlDto RateControl { get; set; } = new() { Mode = "vbr", TargetKbps = 15000, MaxKbps = 22500 };
 
     [JsonPropertyName("preset")]
     public string Preset { get; set; } = "balanced";
+
+    [JsonPropertyName("capture_method")]
+    public string CaptureMethod { get; set; } = "auto";
+
+    [JsonPropertyName("gpu_adapter")]
+    public string? GpuAdapter { get; set; }
+
+    [JsonPropertyName("preferred_monitor")]
+    public string? PreferredMonitor { get; set; }
 
     [JsonPropertyName("capture_cursor")]
     public bool CaptureCursor { get; set; } = true;
@@ -558,13 +598,87 @@ public sealed class StorageConfigDto
     public bool IncludeClipsInStorageLimit { get; set; }
 }
 
+public sealed class AudioAppSourceDto : INotifyPropertyChanged
+{
+    private string _executable = "";
+    private bool _enabled = true;
+    private float _volume = 1.0f;
+
+    [JsonPropertyName("executable")]
+    public string Executable
+    {
+        get => _executable;
+        set
+        {
+            if (_executable != value)
+            {
+                _executable = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Executable)));
+            }
+        }
+    }
+
+    [JsonPropertyName("enabled")]
+    public bool Enabled
+    {
+        get => _enabled;
+        set
+        {
+            if (_enabled != value)
+            {
+                _enabled = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Enabled)));
+            }
+        }
+    }
+
+    [JsonPropertyName("volume")]
+    public float Volume
+    {
+        get => _volume;
+        set
+        {
+            if (Math.Abs(_volume - value) > 0.001f)
+            {
+                _volume = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Volume)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(VolumePercentText)));
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public string VolumePercentText => $"{Volume * 100f:F0}%";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
 public sealed class AudioConfigDto
 {
     [JsonPropertyName("enabled")]
     public bool Enabled { get; set; } = true;
 
+    [JsonPropertyName("capture_mode")]
+    public string CaptureMode { get; set; } = "split_by_process";
+
+    [JsonPropertyName("multiple_audio_tracks")]
+    public bool MultipleAudioTracks { get; set; } = true;
+
+    [JsonPropertyName("output_device_id")]
+    public string? OutputDeviceId { get; set; }
+
+    [JsonPropertyName("output_gain")]
+    public float OutputGain { get; set; } = 1.0f;
+
     [JsonPropertyName("mic_device_id")]
     public string? MicDeviceId { get; set; }
+
+    [JsonPropertyName("app_sources")]
+    public List<AudioAppSourceDto> AppSources { get; set; } = new()
+    {
+        new() { Executable = "Discord.exe", Enabled = true, Volume = 1.0f },
+        new() { Executable = "Spotify.exe", Enabled = true, Volume = 1.0f },
+    };
 
     [JsonPropertyName("voice_app_executables")]
     public List<string> VoiceAppExecutables { get; set; } = new() { "Discord.exe" };
@@ -601,6 +715,18 @@ public sealed class AudioConfigDto
 
     [JsonPropertyName("desktop_gain")]
     public float DesktopGain { get; set; } = 1.0f;
+
+    [JsonPropertyName("mic_noise_gate_enabled")]
+    public bool MicNoiseGateEnabled { get; set; }
+
+    [JsonPropertyName("mic_noise_gate_threshold_db")]
+    public float MicNoiseGateThresholdDb { get; set; } = -50.0f;
+
+    [JsonPropertyName("mic_noise_suppression_enabled")]
+    public bool MicNoiseSuppressionEnabled { get; set; }
+
+    [JsonPropertyName("sync_offset_ms")]
+    public int SyncOffsetMs { get; set; }
 }
 
 public sealed class DetectionConfigDto

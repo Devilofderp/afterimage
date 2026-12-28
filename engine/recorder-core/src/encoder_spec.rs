@@ -14,7 +14,7 @@ pub enum VideoCodec {
 
 impl Default for VideoCodec {
     fn default() -> Self {
-        Self::H264
+        Self::Hevc
     }
 }
 
@@ -93,14 +93,14 @@ impl EncoderBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RateControl {
-    /// Constant Quantization Parameter (NVENC constqp). Default is CQP 23.
+    /// Constant Quantization Parameter (NVENC constqp).
     Cqp { qp: u32 },
     /// Constant Quality VBR (target quality with optional peak bitrate cap).
     CqVbr {
         cq: u32,
         max_bitrate_kbps: Option<u32>,
     },
-    /// Variable bitrate with target and max kbps.
+    /// Variable bitrate with target and max kbps. Portable default is 15 Mbps target / 22.5 Mbps peak.
     Vbr { target_kbps: u32, max_kbps: u32 },
     /// Constant bitrate in kbps.
     Cbr { bitrate_kbps: u32 },
@@ -108,8 +108,53 @@ pub enum RateControl {
 
 impl Default for RateControl {
     fn default() -> Self {
-        Self::Cqp { qp: 23 }
+        Self::Vbr {
+            target_kbps: 15_000,
+            max_kbps: 22_500,
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoQualityPreset {
+    Low,
+    Medium,
+    High,
+    Ultra,
+    Custom,
+}
+
+impl Default for VideoQualityPreset {
+    fn default() -> Self {
+        Self::High
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMethod {
+    /// Uses DXGI Desktop Duplication for monitors & overlay-included foreground games,
+    /// and zero-starvation WGC for overlay-excluded windows (with DXGI fullscreen fallback).
+    Auto,
+    /// Always use Windows Graphics Capture (WGC).
+    Wgc,
+    /// Always use DXGI Desktop Duplication on the target monitor (cropped for windowed games).
+    DxgiDesktopDuplication,
+}
+
+impl Default for CaptureMethod {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_vram_mb: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

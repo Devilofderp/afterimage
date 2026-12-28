@@ -1,11 +1,13 @@
 pub mod d3d11;
+pub mod dxgi_dupl;
 pub mod keyboard_overlay;
 pub mod metrics;
 pub mod pipeline;
 pub mod source;
 pub mod wgc;
 
-pub use d3d11::{compute_letterbox_rect, GpuContext, GpuScaler};
+pub use d3d11::{compute_letterbox_rect, enumerate_gpu_adapters, GpuContext, GpuScaler};
+pub use dxgi_dupl::{DxgiDuplSession, DxgiGpuFrame};
 pub use keyboard_overlay::{
     current_pressed_key_mask, overlay_canvas_dimensions, render_keyboard_overlay_bgra,
     set_synthetic_key_mask_for_test, GpuOverlayCompositor, OnScreenKeyboardWindow,

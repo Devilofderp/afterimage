@@ -1,6 +1,8 @@
+use crate::capture_worker::{CaptureWorker, PreparedClipWrite};
 use crate::db::{NewRecordingEntry, RecorderDb, RecordingKind};
 use crate::detection::{WinEventWatcher, WindowEventKind};
 use crate::game_matcher::{DetectedGame, GameMatcher};
+use crate::replay::SharedReplayBuffer;
 use crate::storage::{
     enforce_storage_cleanup, ensure_storage_writable, inspect_storage_status, StorageStatus,
     MIN_REQUIRED_FREE_BYTES,
@@ -8,7 +10,7 @@ use crate::storage::{
 use anyhow::{anyhow, Result};
 use chrono::Local;
 use recorder_audio::AudioTrackLevels;
-use recorder_capture::{CapturePipeline, CaptureSourceSpec, CompletedSegment, PacketObserver};
+use recorder_capture::{CaptureSourceSpec, CompletedSegment, PacketObserver};
 use recorder_core::display::virtual_desktop_bounds;
 use recorder_core::{
     enumerate_monitors, find_monitor_for_window, format_session_filename,
@@ -205,7 +207,7 @@ pub struct AutoRecorder {
     matcher: GameMatcher,
     watcher: WinEventWatcher,
     db: RecorderDb,
-    pipeline: Option<CapturePipeline>,
+    worker: Option<CaptureWorker>,
     current_target: DesiredTarget,
     active_file_path: Option<PathBuf>,
     active_segment_started_at: Option<String>,
@@ -233,7 +235,7 @@ impl AutoRecorder {
             matcher,
             watcher,
             db,
-            pipeline: None,
+            worker: None,
             current_target: DesiredTarget::Idle,
             active_file_path: None,
             active_segment_started_at: None,
@@ -254,7 +256,7 @@ impl AutoRecorder {
     }
 
     pub fn handle_display_change(&mut self) {
-        if self.pipeline.is_some() {
+        if self.worker.is_some() {
             tracing::info!("Display configuration changed; gracefully splitting and rebuilding capture");
             let _ = self.stop_pipeline();
             self.current_target = DesiredTarget::Idle;
@@ -293,12 +295,21 @@ impl AutoRecorder {
         &self.db
     }
 
-    pub fn pipeline(&self) -> Option<&CapturePipeline> {
-        self.pipeline.as_ref()
+    pub fn is_recording(&self) -> bool {
+        self.worker.is_some()
     }
 
-    pub fn pipeline_mut(&mut self) -> Option<&mut CapturePipeline> {
-        self.pipeline.as_mut()
+    pub fn prepare_clip(
+        &self,
+        replay: &SharedReplayBuffer,
+        duration_secs: u32,
+        output_path: &Path,
+    ) -> Result<PreparedClipWrite> {
+        let worker = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| anyhow!("No active recording or replay buffer running yet"))?;
+        worker.prepare_clip_write(replay, duration_secs, output_path)
     }
 
     pub fn current_target(&self) -> &DesiredTarget {
@@ -314,25 +325,50 @@ impl AutoRecorder {
     }
 
     pub fn update_config(&mut self, new_cfg: RecorderConfig) {
-        let video_changed = new_cfg.video.width != self.cfg.video.width
+        let pipeline_changed = new_cfg.video.width != self.cfg.video.width
             || new_cfg.video.height != self.cfg.video.height
+            || new_cfg.video.native_resolution != self.cfg.video.native_resolution
             || new_cfg.video.fps != self.cfg.video.fps
             || new_cfg.video.codec != self.cfg.video.codec
             || new_cfg.video.encoder_backend != self.cfg.video.encoder_backend
             || new_cfg.video.rate_control != self.cfg.video.rate_control
             || new_cfg.video.preset != self.cfg.video.preset
+            || new_cfg.video.capture_method != self.cfg.video.capture_method
+            || new_cfg.video.gpu_adapter != self.cfg.video.gpu_adapter
+            || new_cfg.video.preferred_monitor != self.cfg.video.preferred_monitor
+            || new_cfg.video.capture_cursor != self.cfg.video.capture_cursor
+            || new_cfg.video.keyframe_interval_secs != self.cfg.video.keyframe_interval_secs
             || new_cfg.audio.enabled != self.cfg.audio.enabled
-            || new_cfg.audio.mic_device_id != self.cfg.audio.mic_device_id;
+            || new_cfg.audio.capture_mode != self.cfg.audio.capture_mode
+            || new_cfg.audio.multiple_audio_tracks != self.cfg.audio.multiple_audio_tracks
+            || new_cfg.audio.output_device_id != self.cfg.audio.output_device_id
+            || (new_cfg.audio.output_gain - self.cfg.audio.output_gain).abs() > 0.001
+            || new_cfg.audio.mic_device_id != self.cfg.audio.mic_device_id
+            || new_cfg.audio.app_sources != self.cfg.audio.app_sources
+            || new_cfg.audio.voice_app_executables != self.cfg.audio.voice_app_executables
+            || new_cfg.audio.exclude_sonar_playback != self.cfg.audio.exclude_sonar_playback
+            || new_cfg.audio.bitrate_kbps != self.cfg.audio.bitrate_kbps
+            || new_cfg.audio.record_mic != self.cfg.audio.record_mic
+            || new_cfg.audio.record_game != self.cfg.audio.record_game
+            || new_cfg.audio.record_voice != self.cfg.audio.record_voice
+            || new_cfg.audio.record_desktop != self.cfg.audio.record_desktop
+            || (new_cfg.audio.mic_gain - self.cfg.audio.mic_gain).abs() > 0.001
+            || (new_cfg.audio.game_gain - self.cfg.audio.game_gain).abs() > 0.001
+            || (new_cfg.audio.voice_gain - self.cfg.audio.voice_gain).abs() > 0.001
+            || (new_cfg.audio.desktop_gain - self.cfg.audio.desktop_gain).abs() > 0.001
+            || new_cfg.audio.mic_noise_gate_enabled != self.cfg.audio.mic_noise_gate_enabled
+            || (new_cfg.audio.mic_noise_gate_threshold_db - self.cfg.audio.mic_noise_gate_threshold_db).abs() > 0.05
+            || new_cfg.audio.mic_noise_suppression_enabled != self.cfg.audio.mic_noise_suppression_enabled
+            || new_cfg.audio.sync_offset_ms != self.cfg.audio.sync_offset_ms;
 
         self.matcher.reload(new_cfg.detection.clone());
         self.cfg = new_cfg;
 
-        if let Some(pipe) = self.pipeline.as_mut() {
-            pipe.set_keyboard_overlay_config(self.cfg.keyboard_overlay.clone());
+        if let Some(worker) = self.worker.as_ref() {
+            worker.set_keyboard_overlay_config(self.cfg.keyboard_overlay.clone());
         }
 
-        if video_changed && self.pipeline.is_some() {
-            // Restart pipeline cleanly with new video/audio settings on next tick.
+        if pipeline_changed && self.worker.is_some() {
             let _ = self.stop_pipeline();
         }
     }
@@ -382,7 +418,7 @@ impl AutoRecorder {
         let events = self.watcher.drain_events();
         let mut need_eval = !events.is_empty()
             || self.last_sanity_check.elapsed() >= Duration::from_secs(1)
-            || self.pipeline.is_none();
+            || self.worker.is_none();
 
         // Check if active window closed/minimized right away from events.
         for ev in &events {
@@ -405,28 +441,33 @@ impl AutoRecorder {
         // Update live playtime counters (total + focused).
         self.tick_playtime();
 
-        // Step one capture frame if pipeline is active; otherwise sleep briefly so idle CPU stays ~0%.
-        if let Some(pipe) = self.pipeline.as_mut() {
-            if let Err(e) = pipe.step_frame(false) {
+        // Drain completed segments & check worker health without blocking the dedicated capture thread.
+        let worker_poll = self
+            .worker
+            .as_ref()
+            .map(|w| (w.take_completed_segments(), w.fatal_error()));
+        if let Some((completed, fatal_err)) = worker_poll {
+            if !completed.is_empty() {
+                self.record_completed_segments(completed);
+            }
+            if let Some(err_msg) = fatal_err {
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
                 let backoff_ms = (500u64 << self.consecutive_errors.min(4)).min(5000);
                 tracing::warn!(
-                    "Capture tick error ({}); recovering cleanly after {} ms",
-                    e,
+                    "Capture worker error ({}); recovering cleanly after {} ms",
+                    err_msg,
                     backoff_ms
                 );
-                self.last_warning = Some(format!("Capture interrupted ({}); recovering...", e));
+                self.last_warning = Some(format!("Capture interrupted ({}); recovering...", err_msg));
                 let _ = self.stop_pipeline();
                 self.current_target = DesiredTarget::Idle;
                 self.retry_after = Some(Instant::now() + Duration::from_millis(backoff_ms));
             } else {
                 self.consecutive_errors = 0;
-                let completed = pipe.take_completed_segments();
-                self.record_completed_segments(completed);
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(25));
         }
+        // Control thread sleeps lightly (~20ms) while dedicated capture thread runs uninterrupted at full FPS.
+        std::thread::sleep(Duration::from_millis(20));
 
         // Mid-recording disk health check every 10s (detects full disk or unplugged USB drive before corruption).
         if self.last_drive_check.elapsed() >= Duration::from_secs(10) {
@@ -526,8 +567,8 @@ impl AutoRecorder {
         }
 
         if next == self.current_target {
-            // Even when target didn't change, ensure pipeline is running if it should be (e.g. after storage returned).
-            if !matches!(next, DesiredTarget::Idle) && self.pipeline.is_none() {
+            // Even when target didn't change, ensure capture worker is running if it should be.
+            if !matches!(next, DesiredTarget::Idle) && self.worker.is_none() {
                 self.apply_target_change(next, observer_factory)?;
             }
             return Ok(());
@@ -613,26 +654,29 @@ impl AutoRecorder {
 
         let (spec, effective_video_cfg) = self.build_capture_spec_for_target(&next)?;
 
-        // If pipeline is already running with matching video dimensions, do a seamless single-encoder hot-swap!
-        let can_hot_swap = self.pipeline.as_ref().is_some_and(|p| {
-            let vc = p.video_config();
-            vc.width == effective_video_cfg.width
-                && vc.height == effective_video_cfg.height
-                && vc.fps == effective_video_cfg.fps
+        // If capture worker is already running with matching video dimensions, do a seamless hot-swap!
+        let can_hot_swap = self.worker.as_ref().is_some_and(|w| {
+            let snap = w.snapshot();
+            snap.fatal_error.is_none()
+                && snap.width == effective_video_cfg.width
+                && snap.height == effective_video_cfg.height
+                && snap.fps == effective_video_cfg.fps
         });
 
+        let is_game_target = matches!(next, DesiredTarget::Game(_));
+
         if can_hot_swap {
-            let pipe = self.pipeline.as_mut().unwrap();
-            let switch_res = pipe.switch_source_optional_file(
-                &spec,
-                output_path.as_deref(),
+            let worker = self.worker.as_ref().unwrap();
+            let switch_res = worker.switch_source_optional_file(
+                spec.clone(),
+                output_path.clone(),
                 Duration::from_secs(2),
+                self.cfg.keyboard_overlay.clone(),
+                is_game_target,
             );
             match switch_res {
                 Ok(_) => {
-                    let completed = pipe.take_completed_segments();
-                    pipe.set_keyboard_overlay_config(self.cfg.keyboard_overlay.clone());
-                    pipe.set_active_source_is_game(matches!(next, DesiredTarget::Game(_)));
+                    let completed = worker.take_completed_segments();
                     self.record_completed_segments(completed);
                     self.active_file_path = output_path;
                     self.active_segment_started_at = Some(Local::now().to_rfc3339());
@@ -641,18 +685,19 @@ impl AutoRecorder {
                     return Ok(());
                 }
                 Err(e) => {
-                    // Exclusive fullscreen fallback: if window capture timed out on a game, capture its monitor instead.
                     if let DesiredTarget::Game(ref g) = next {
                         if let Ok(mon) = find_monitor_for_window(HWND(g.hwnd_raw as *mut _)) {
                             let fallback_spec = CaptureSourceSpec::Monitor {
                                 monitor: mon,
                                 label: g.game_name.clone(),
                             };
-                            if pipe
+                            if worker
                                 .switch_source_optional_file(
-                                    &fallback_spec,
-                                    output_path.as_deref(),
+                                    fallback_spec,
+                                    output_path.clone(),
                                     Duration::from_secs(2),
+                                    self.cfg.keyboard_overlay.clone(),
+                                    true,
                                 )
                                 .is_ok()
                             {
@@ -660,7 +705,7 @@ impl AutoRecorder {
                                     "{} did not deliver window frames (exclusive fullscreen?); capturing monitor instead.",
                                     g.game_name
                                 ));
-                                let completed = pipe.take_completed_segments();
+                                let completed = worker.take_completed_segments();
                                 self.record_completed_segments(completed);
                                 self.active_file_path = output_path;
                                 self.active_segment_started_at = Some(Local::now().to_rfc3339());
@@ -670,47 +715,54 @@ impl AutoRecorder {
                             }
                         }
                     }
-                    tracing::warn!("Hot-swap failed ({}); restarting pipeline cleanly", e);
+                    tracing::warn!("Hot-swap failed ({}); restarting capture worker cleanly", e);
                     let _ = self.stop_pipeline();
                 }
             }
-        } else if self.pipeline.is_some() {
+        } else if self.worker.is_some() {
             let _ = self.stop_pipeline();
         }
 
-        // Start a fresh CapturePipeline for `next`.
-        let started = CapturePipeline::start_with_audio(
+        // Start a fresh dedicated CaptureWorker for `next`.
+        let obs1 = observer_factory.map(|f| f());
+        let started = CaptureWorker::start(
             effective_video_cfg.clone(),
             self.cfg.audio.clone(),
-            &spec,
-            output_path.as_deref(),
+            spec,
+            output_path.clone(),
             self.cfg.overlays.hide_capture_border,
             Duration::from_secs(2),
+            obs1,
+            self.cfg.keyboard_overlay.clone(),
+            is_game_target,
         );
 
-        let mut pipe = match started {
-            Ok(p) => p,
+        let worker = match started {
+            Ok(w) => w,
             Err(e) => {
-                // Exclusive fullscreen fallback for initial start as well.
                 if let DesiredTarget::Game(ref g) = next {
                     if let Ok(mon) = find_monitor_for_window(HWND(g.hwnd_raw as *mut _)) {
                         let fallback_spec = CaptureSourceSpec::Monitor {
                             monitor: mon,
                             label: g.game_name.clone(),
                         };
-                        let p = CapturePipeline::start_with_audio(
+                        let obs2 = observer_factory.map(|f| f());
+                        let w = CaptureWorker::start(
                             effective_video_cfg,
                             self.cfg.audio.clone(),
-                            &fallback_spec,
-                            output_path.as_deref(),
+                            fallback_spec,
+                            output_path.clone(),
                             self.cfg.overlays.hide_capture_border,
                             Duration::from_secs(2),
+                            obs2,
+                            self.cfg.keyboard_overlay.clone(),
+                            true,
                         )?;
                         self.last_warning = Some(format!(
                             "{} did not deliver window frames (exclusive fullscreen?); capturing monitor instead.",
                             g.game_name
                         ));
-                        p
+                        w
                     } else {
                         return Err(e);
                     }
@@ -720,13 +772,7 @@ impl AutoRecorder {
             }
         };
 
-        if let Some(factory) = observer_factory {
-            pipe.set_packet_observer(Some(factory()));
-        }
-        pipe.set_keyboard_overlay_config(self.cfg.keyboard_overlay.clone());
-        pipe.set_active_source_is_game(matches!(next, DesiredTarget::Game(_)));
-
-        self.pipeline = Some(pipe);
+        self.worker = Some(worker);
         self.active_file_path = output_path;
         self.active_segment_started_at = Some(Local::now().to_rfc3339());
         self.active_segment_start_instant = Some(Instant::now());
@@ -750,8 +796,16 @@ impl AutoRecorder {
                 Ok((spec, video_cfg))
             }
             DesiredTarget::Desktop { .. } => {
-                let (spec, _) = build_desktop_source_spec(&self.cfg.recording.desktop_target)?;
-                if matches!(self.cfg.recording.desktop_target, DesktopTarget::AllMonitors) {
+                let effective_target = match (&self.cfg.recording.desktop_target, &self.cfg.video.preferred_monitor) {
+                    (DesktopTarget::Primary, Some(dev)) if !dev.trim().is_empty() => {
+                        DesktopTarget::SpecificMonitor {
+                            device_name: dev.clone(),
+                        }
+                    }
+                    (other, _) => other.clone(),
+                };
+                let (spec, _) = build_desktop_source_spec(&effective_target)?;
+                if matches!(effective_target, DesktopTarget::AllMonitors) {
                     if let Ok(mons) = enumerate_monitors() {
                         let vb = virtual_desktop_bounds(&mons);
                         video_cfg.width = (vb.width().max(320) as u32) & !1;
@@ -765,9 +819,14 @@ impl AutoRecorder {
     }
 
     fn stop_pipeline(&mut self) -> Result<()> {
-        if let Some(pipe) = self.pipeline.take() {
-            let summary = pipe.finish()?;
-            self.record_completed_segments(summary.segments);
+        if let Some(worker) = self.worker.take() {
+            let mut segments = worker.take_completed_segments();
+            if let Ok(summary) = worker.stop() {
+                segments.extend(summary.segments);
+            }
+            if !segments.is_empty() {
+                self.record_completed_segments(segments);
+            }
         }
         self.active_file_path = None;
         self.active_segment_started_at = None;
@@ -779,9 +838,10 @@ impl AutoRecorder {
         let fps = self.cfg.video.fps.max(1) as f64;
         let ended_at = Local::now().to_rfc3339();
         let codec = self
-            .pipeline
+            .worker
             .as_ref()
-            .map(|p| p.encoder_name().to_string())
+            .map(|w| w.snapshot().encoder_name)
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.cfg.video.effective_codec().codec.display_name().to_string());
 
         for seg in segments {
@@ -828,7 +888,7 @@ impl AutoRecorder {
             return;
         }
         let secs = elapsed.as_secs() as i64;
-        ps.last_tick = Instant::now();
+        ps.last_tick += Duration::from_secs(secs as u64);
         ps.pending_total_secs += secs;
         let fg = unsafe { GetForegroundWindow() };
         if fg.0 as isize == ps.hwnd_raw {
@@ -875,16 +935,32 @@ impl AutoRecorder {
             _ => None,
         };
 
-        let (active_source_label, encoder_name, audio_tracks, audio_levels) =
-            if let Some(p) = &self.pipeline {
+        let (active_source_label, encoder_name, width, height, fps, audio_tracks, audio_levels) =
+            if let Some(w) = &self.worker {
+                let s = w.snapshot();
                 (
-                    Some(p.active_source_label().to_string()),
-                    Some(p.encoder_name().to_string()),
-                    p.audio_track_count(),
-                    p.audio_levels(),
+                    Some(s.active_source_label),
+                    if s.encoder_name.is_empty() {
+                        None
+                    } else {
+                        Some(s.encoder_name)
+                    },
+                    s.width,
+                    s.height,
+                    s.fps,
+                    s.audio_tracks,
+                    s.audio_levels,
                 )
             } else {
-                (None, None, 0, AudioTrackLevels::default())
+                (
+                    None,
+                    None,
+                    self.cfg.video.width,
+                    self.cfg.video.height,
+                    self.cfg.video.fps,
+                    0,
+                    AudioTrackLevels::default(),
+                )
             };
 
         let elapsed_secs = self
@@ -894,7 +970,7 @@ impl AutoRecorder {
 
         EngineStatusSnapshot {
             state: state.to_string(),
-            is_recording: self.pipeline.is_some(),
+            is_recording: self.worker.is_some(),
             active_source_label,
             active_game_name,
             active_file_path: self
@@ -903,9 +979,9 @@ impl AutoRecorder {
                 .map(|p| p.to_string_lossy().into_owned()),
             elapsed_secs,
             encoder_name,
-            width: self.cfg.video.width,
-            height: self.cfg.video.height,
-            fps: self.cfg.video.fps,
+            width,
+            height,
+            fps,
             audio_tracks,
             audio_levels,
             replay_buffer_secs,

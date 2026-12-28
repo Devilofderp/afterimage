@@ -4,11 +4,15 @@ pub mod display;
 pub mod encoder_spec;
 pub mod paths;
 
-pub use clock::{qpc_delta_100ns, qpc_delta_samples, qpc_delta_secs, qpc_frequency, qpc_now};
+pub use clock::{
+    qpc_delta_100ns, qpc_delta_samples, qpc_delta_secs, qpc_frequency, qpc_now, qpc_now_100ns,
+    qpc_to_100ns,
+};
 pub use config::{
-    AltTabBehavior, AudioConfig, ClipHotkeyBinding, DesktopTarget, DetectionConfig, GeneralConfig,
-    HotkeysConfig, KeyboardOverlayConfig, KeyboardOverlayStyle, OverlayCaptureConfig,
-    OverlayIncludeStrategy, RecorderConfig, RecordingConfig, StorageConfig, VideoQualityConfig,
+    AltTabBehavior, AudioAppSource, AudioCaptureMode, AudioConfig, ClipHotkeyBinding,
+    DesktopTarget, DetectionConfig, GeneralConfig, HotkeysConfig, KeyboardOverlayConfig,
+    KeyboardOverlayStyle, OverlayCaptureConfig, OverlayIncludeStrategy, RecorderConfig,
+    RecordingConfig, StorageConfig, VideoQualityConfig,
 };
 pub use display::{
     enumerate_monitors, enumerate_windows, find_monitor_for_window, find_window_by_title_substring,
@@ -17,8 +21,8 @@ pub use display::{
     query_process_exe_path, MonitorInfo, Rect, WindowInfo,
 };
 pub use encoder_spec::{
-    EncoderBackend, EncoderCapability, EncoderPreset, RateControl, ResolvedVideoCodec, VideoCodec,
-    H264_MAX_DIMENSION,
+    CaptureMethod, EncoderBackend, EncoderCapability, EncoderPreset, GpuAdapterInfo, RateControl,
+    ResolvedVideoCodec, VideoCodec, VideoQualityPreset, H264_MAX_DIMENSION,
 };
 pub use paths::{
     clips_dir, default_config_path, default_data_dir, default_database_path,

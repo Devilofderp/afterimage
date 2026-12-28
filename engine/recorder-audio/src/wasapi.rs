@@ -1,7 +1,8 @@
-use crate::devices::ComInitGuard;
+use crate::devices::{ComInitGuard, enumerate_audio_devices};
+use crate::dsp::{MicDspChain, MicDspSettings};
 use crate::ring::TimedPcmBuffer;
 use anyhow::{anyhow, Context, Result};
-use recorder_core::{qpc_delta_samples, qpc_now};
+use recorder_core::{qpc_delta_samples, qpc_now, qpc_now_100ns, qpc_to_100ns};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, ActivateAudioInterfaceAsync,
+    eCapture, eCommunications, eConsole, eRender, ActivateAudioInterfaceAsync,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -25,19 +26,21 @@ use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORM
 use windows::Win32::Media::Multimedia::{
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
 };
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IAgileObject, IAgileObject_Impl, BLOB, CLSCTX_ALL,
 };
-use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
-use windows::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForSingleObject,
-};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
-use windows_core::{implement, Interface, HSTRING, HRESULT};
+use windows_core::{implement, Interface, HRESULT, HSTRING};
 
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
 const WAVE_FORMAT_PCM_TAG: u16 = 1;
+/// Low-latency 20 ms shared WASAPI buffer (in 100-ns units) matching 2x Windows 10 ms period.
+const WASAPI_BUFFER_100NS: i64 = 200_000;
 
 fn make_target_float_waveformat() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -157,7 +160,6 @@ fn convert_to_48k_stereo_f32(
         return;
     }
 
-    // Linear interpolation resampler when fallback native sample rate != 48 kHz.
     let out_frames =
         ((num_frames as u64 * TARGET_SAMPLE_RATE as u64) / fmt.sample_rate as u64).max(1) as usize;
     out.reserve(out_frames * 2);
@@ -284,13 +286,45 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient> {
     Ok(client)
 }
 
+#[derive(Clone, Copy)]
+enum DefaultDeviceWatch {
+    None,
+    Capture,
+    Render,
+}
+
+/// Computes the exact master-clock sample index of the FIRST frame in a WASAPI packet using
+/// `pu64QPCPosition` (100-ns QPC units) whenever valid, eliminating wakeup and queue latency.
+#[inline]
+fn compute_packet_start_sample(
+    origin_qpc: i64,
+    origin_100ns: i64,
+    qpc_pos_100ns: u64,
+    out_frames: usize,
+) -> i64 {
+    let now_qpc = qpc_now();
+    let now_100ns = qpc_now_100ns();
+    if qpc_pos_100ns > 0 {
+        let pos_i64 = qpc_pos_100ns as i64;
+        // Sanity check: hardware QPC position should lie within +-500 ms of current QPC.
+        if (now_100ns - pos_i64).abs() < 5_000_000 {
+            let delta_100ns = pos_i64 - origin_100ns;
+            return ((delta_100ns as i128 * TARGET_SAMPLE_RATE as i128) / 10_000_000i128) as i64;
+        }
+    }
+    // Fallback if a virtual driver omits pu64QPCPosition.
+    qpc_delta_samples(origin_qpc, now_qpc, TARGET_SAMPLE_RATE) - out_frames as i64
+}
+
 fn run_capture_loop(
     client: &IAudioClient,
     capture_fmt: CaptureFormat,
     buffer: &TimedPcmBuffer,
     origin_qpc: i64,
     stop: &AtomicBool,
-    check_default_device_id: Option<&str>,
+    watch: DefaultDeviceWatch,
+    expected_default_id: Option<&str>,
+    mut dsp: Option<&mut MicDspChain>,
 ) -> Result<()> {
     let event = unsafe { CreateEventW(None, false, false, None).context("CreateEventW failed")? };
     unsafe {
@@ -308,21 +342,28 @@ fn run_capture_loop(
         client.Start().context("IAudioClient::Start failed")?;
     }
 
+    let origin_100ns = qpc_to_100ns(origin_qpc);
     let mut converted = Vec::with_capacity(4096);
     let mut last_default_check = Instant::now();
+    let mut logged_timing = false;
     let mut loop_result: Result<()> = Ok(());
 
     while !stop.load(Ordering::Acquire) {
-        let _wait = unsafe { WaitForSingleObject(event, 40) };
+        let _wait = unsafe { WaitForSingleObject(event, 20) };
 
-        // Periodically detect Windows default mic changes when user selected "Default Microphone".
-        if let Some(expected_id) = check_default_device_id {
+        // Periodically detect Windows default mic/output changes when user selected "Auto".
+        if let Some(expected_id) = expected_default_id {
             if last_default_check.elapsed() >= Duration::from_secs(1) {
                 last_default_check = Instant::now();
-                if let Some(current_def) = crate::devices::default_capture_device_id() {
+                let current_def = match watch {
+                    DefaultDeviceWatch::Capture => crate::devices::default_capture_device_id(),
+                    DefaultDeviceWatch::Render => crate::devices::default_render_device_id(),
+                    DefaultDeviceWatch::None => None,
+                };
+                if let Some(current_def) = current_def {
                     if current_def != expected_id {
                         tracing::info!(
-                            "Default capture device changed ({} -> {}), reinitializing mic capture",
+                            "Default audio device changed ({} -> {}), reinitializing capture",
                             expected_id,
                             current_def
                         );
@@ -369,18 +410,50 @@ fn run_capture_loop(
                 break;
             }
 
-            let now_qpc = qpc_now();
-            let expected_end = qpc_delta_samples(origin_qpc, now_qpc, TARGET_SAMPLE_RATE);
-
             let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
-            if !is_silent && frames_avail > 0 && !data_ptr.is_null() {
-                convert_to_48k_stereo_f32(
-                    data_ptr as *const u8,
-                    frames_avail as usize,
-                    capture_fmt,
-                    &mut converted,
-                );
-                buffer.push_interleaved(&converted, expected_end);
+            if frames_avail > 0 {
+                if !is_silent && !data_ptr.is_null() {
+                    convert_to_48k_stereo_f32(
+                        data_ptr as *const u8,
+                        frames_avail as usize,
+                        capture_fmt,
+                        &mut converted,
+                    );
+                    let out_frames = converted.len() / 2;
+                    if !logged_timing {
+                        logged_timing = true;
+                        let now_100ns = qpc_now_100ns();
+                        let qpc_delta_ms = if qpc_pos > 0 {
+                            (now_100ns - qpc_pos as i64) as f64 / 10_000.0
+                        } else {
+                            f64::NAN
+                        };
+                        tracing::debug!(
+                            "WASAPI first audio packet: thread={} frames={} qpc_pos={} now_100ns={} age_ms={:.2}",
+                            std::thread::current().name().unwrap_or("wasapi"),
+                            out_frames,
+                            qpc_pos,
+                            now_100ns,
+                            qpc_delta_ms
+                        );
+                    }
+                    let mut expected_start =
+                        compute_packet_start_sample(origin_qpc, origin_100ns, qpc_pos, out_frames);
+                    if let Some(chain) = dsp.as_deref_mut() {
+                        chain.process_in_place(&mut converted);
+                        expected_start -= chain.latency_samples();
+                    }
+                    buffer.push_interleaved_at_start(&converted, expected_start);
+                } else if let Some(chain) = dsp.as_deref_mut() {
+                    if chain.is_active() {
+                        let out_frames = ((frames_avail as u64 * TARGET_SAMPLE_RATE as u64)
+                            / capture_fmt.sample_rate.max(8000) as u64)
+                            .max(1) as usize;
+                        converted.clear();
+                        converted.resize(out_frames * 2, 0.0);
+                        chain.process_in_place(&mut converted);
+                    }
+                }
             }
 
             let _ = unsafe { capture_client.ReleaseBuffer(frames_avail) };
@@ -444,16 +517,20 @@ impl ProcessLoopbackHandle {
                         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                    // 100ms shared buffer (1_000_000 in 100ns units).
+                    // Low-latency 20 ms shared buffer; fall back to device default (0) if rejected.
                     let init_res = unsafe {
-                        client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            flags,
-                            1_000_000,
-                            0,
-                            &wfx,
-                            None,
-                        )
+                        client
+                            .Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                flags,
+                                WASAPI_BUFFER_100NS,
+                                0,
+                                &wfx,
+                                None,
+                            )
+                            .or_else(|_| {
+                                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wfx, None)
+                            })
                     };
                     if let Err(e) = init_res {
                         tracing::debug!(
@@ -470,8 +547,16 @@ impl ProcessLoopbackHandle {
                         channels: TARGET_CHANNELS,
                         kind: NativeSampleKind::F32,
                     };
-                    if let Err(e) = run_capture_loop(&client, fmt, &buf_bg, origin_qpc, &stop_bg, None)
-                    {
+                    if let Err(e) = run_capture_loop(
+                        &client,
+                        fmt,
+                        &buf_bg,
+                        origin_qpc,
+                        &stop_bg,
+                        DefaultDeviceWatch::None,
+                        None,
+                        None,
+                    ) {
                         tracing::debug!(
                             "Process loopback for PID {} ended ({}); will retry if still active",
                             target_pid,
@@ -509,24 +594,51 @@ impl Drop for ProcessLoopbackHandle {
     }
 }
 
-fn open_mic_device(requested_id: Option<&str>) -> Result<(IMMDevice, String, bool)> {
+fn open_endpoint_device(
+    is_capture: bool,
+    requested: Option<&str>,
+) -> Result<(IMMDevice, String, bool)> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
 
-        if let Some(id) = requested_id.filter(|s| !s.is_empty()) {
-            let h_id = HSTRING::from(id);
+        if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            // 1. Try direct IMMDevice ID lookup.
+            let h_id = HSTRING::from(req);
             if let Ok(dev) = enumerator.GetDevice(&h_id) {
-                return Ok((dev, id.to_string(), false));
+                return Ok((dev, req.to_string(), false));
             }
-            tracing::warn!("Configured mic device '{}' unavailable, falling back to default mic", id);
+            // 2. Try case-insensitive friendly name lookup (portable across device re-enumeration).
+            if let Ok(devs) = enumerate_audio_devices(is_capture) {
+                if let Some(matched) = devs
+                    .into_iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(req))
+                {
+                    let mh = HSTRING::from(matched.id.as_str());
+                    if let Ok(dev) = enumerator.GetDevice(&mh) {
+                        return Ok((dev, matched.id, false));
+                    }
+                }
+            }
+            tracing::warn!(
+                "Configured {} device '{}' unavailable, falling back to system default",
+                if is_capture { "mic" } else { "output" },
+                req
+            );
         }
 
-        let dev = enumerator
-            .GetDefaultAudioEndpoint(eCapture, eCommunications)
-            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
-            .context("No active default microphone found")?;
+        let dev = if is_capture {
+            enumerator
+                .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+                .context("No active default microphone found")?
+        } else {
+            enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eCommunications))
+                .context("No active default output device found")?
+        };
         let pwstr = dev.GetId()?;
         let id = pwstr.to_string().unwrap_or_default();
         CoTaskMemFree(Some(pwstr.0 as *const c_void));
@@ -534,8 +646,61 @@ fn open_mic_device(requested_id: Option<&str>) -> Result<(IMMDevice, String, boo
     }
 }
 
+fn init_client_for_capture(
+    client: &IAudioClient,
+    extra_flags: u32,
+) -> Result<CaptureFormat> {
+    let target_wfx = make_target_float_waveformat();
+    let auto_flags = extra_flags
+        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let auto_ok = unsafe {
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                auto_flags,
+                WASAPI_BUFFER_100NS,
+                0,
+                &target_wfx,
+                None,
+            )
+            .or_else(|_| client.Initialize(AUDCLNT_SHAREMODE_SHARED, auto_flags, 0, 0, &target_wfx, None))
+            .is_ok()
+    };
+    if auto_ok {
+        return Ok(CaptureFormat {
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            kind: NativeSampleKind::F32,
+        });
+    }
+
+    // Fallback: open with the device's native mix format and convert in software.
+    let mix_ptr = unsafe { client.GetMixFormat().context("GetMixFormat failed")? };
+    let native_fmt = unsafe { parse_waveformat(&*mix_ptr) };
+    let native_flags = extra_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    let res = unsafe {
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                native_flags,
+                WASAPI_BUFFER_100NS,
+                0,
+                mix_ptr,
+                None,
+            )
+            .or_else(|_| client.Initialize(AUDCLNT_SHAREMODE_SHARED, native_flags, 0, 0, mix_ptr, None))
+    };
+    unsafe {
+        CoTaskMemFree(Some(mix_ptr as *const c_void));
+    }
+    res.context("Native IAudioClient::Initialize failed")?;
+    Ok(native_fmt)
+}
+
 /// Manages live WASAPI microphone capture with automatic hot-plug, headset disconnect,
-/// and default-device switch recovery.
+/// default-device switch recovery, and optional zero-lag noise gate / spectral noise suppression.
 pub struct MicCaptureHandle {
     stop: Arc<AtomicBool>,
     buffer: Arc<TimedPcmBuffer>,
@@ -544,6 +709,14 @@ pub struct MicCaptureHandle {
 
 impl MicCaptureHandle {
     pub fn spawn(device_id: Option<String>, origin_qpc: i64) -> Self {
+        Self::spawn_with_dsp(device_id, origin_qpc, MicDspSettings::default())
+    }
+
+    pub fn spawn_with_dsp(
+        device_id: Option<String>,
+        origin_qpc: i64,
+        dsp_settings: MicDspSettings,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let buffer = Arc::new(TimedPcmBuffer::new());
         let stop_bg = Arc::clone(&stop);
@@ -555,7 +728,7 @@ impl MicCaptureHandle {
                 let _com = ComInitGuard::init_mta();
                 while !stop_bg.load(Ordering::Acquire) {
                     let (dev, active_id, using_default) =
-                        match open_mic_device(device_id.as_deref()) {
+                        match open_endpoint_device(true, device_id.as_deref()) {
                             Ok(v) => v,
                             Err(e) => {
                                 tracing::debug!("Mic open waiting for device: {}", e);
@@ -578,67 +751,31 @@ impl MicCaptureHandle {
                         }
                     };
 
-                    // First attempt: WASAPI auto-convert straight into 48 kHz stereo f32.
-                    let target_wfx = make_target_float_waveformat();
-                    let auto_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                    let capture_fmt = match unsafe {
-                        client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            auto_flags,
-                            1_000_000,
-                            0,
-                            &target_wfx,
-                            None,
-                        )
-                    } {
-                        Ok(()) => CaptureFormat {
-                            sample_rate: TARGET_SAMPLE_RATE,
-                            channels: TARGET_CHANNELS,
-                            kind: NativeSampleKind::F32,
-                        },
-                        Err(_) => {
-                            // Fallback: open with the device's native mix format and convert in software.
-                            let mix_ptr = match unsafe { client.GetMixFormat() } {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    tracing::warn!("Mic GetMixFormat failed: {}", e);
-                                    thread::sleep(Duration::from_millis(300));
-                                    continue;
-                                }
-                            };
-                            let native_fmt = unsafe { parse_waveformat(&*mix_ptr) };
-                            let res = unsafe {
-                                client.Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    1_000_000,
-                                    0,
-                                    mix_ptr,
-                                    None,
-                                )
-                            };
-                            unsafe {
-                                CoTaskMemFree(Some(mix_ptr as *const c_void));
-                            }
-                            if let Err(e) = res {
-                                tracing::warn!("Mic native Initialize failed: {}", e);
-                                thread::sleep(Duration::from_millis(300));
-                                continue;
-                            }
-                            native_fmt
+                    let capture_fmt = match init_client_for_capture(&client, 0) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            tracing::warn!("Mic Initialize failed: {}", e);
+                            thread::sleep(Duration::from_millis(300));
+                            continue;
                         }
                     };
 
+                    let mut dsp_chain = MicDspChain::new(dsp_settings);
                     let check_id = if using_default {
                         Some(active_id.as_str())
                     } else {
                         None
                     };
-                    if let Err(e) =
-                        run_capture_loop(&client, capture_fmt, &buf_bg, origin_qpc, &stop_bg, check_id)
-                    {
+                    if let Err(e) = run_capture_loop(
+                        &client,
+                        capture_fmt,
+                        &buf_bg,
+                        origin_qpc,
+                        &stop_bg,
+                        DefaultDeviceWatch::Capture,
+                        check_id,
+                        Some(&mut dsp_chain),
+                    ) {
                         tracing::info!("Mic capture interrupted ({}); recovering cleanly", e);
                         thread::sleep(Duration::from_millis(250));
                     }
@@ -659,6 +796,103 @@ impl MicCaptureHandle {
 }
 
 impl Drop for MicCaptureHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Manages live WASAPI render endpoint loopback capture (used in `AllPcAudio` mode)
+/// with automatic default-output switch and disconnect recovery.
+pub struct RenderLoopbackHandle {
+    stop: Arc<AtomicBool>,
+    buffer: Arc<TimedPcmBuffer>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RenderLoopbackHandle {
+    pub fn spawn(device_id: Option<String>, origin_qpc: i64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let buffer = Arc::new(TimedPcmBuffer::new());
+        let stop_bg = Arc::clone(&stop);
+        let buf_bg = Arc::clone(&buffer);
+
+        let thread = thread::Builder::new()
+            .name("wasapi-render-loopback".to_string())
+            .spawn(move || {
+                let _com = ComInitGuard::init_mta();
+                while !stop_bg.load(Ordering::Acquire) {
+                    let (dev, active_id, using_default) =
+                        match open_endpoint_device(false, device_id.as_deref()) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::debug!("Render loopback waiting for output device: {}", e);
+                                for _ in 0..10 {
+                                    if stop_bg.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    thread::sleep(Duration::from_millis(50));
+                                }
+                                continue;
+                            }
+                        };
+
+                    let client = match unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!("Render loopback IAudioClient activate failed: {}", e);
+                            thread::sleep(Duration::from_millis(300));
+                            continue;
+                        }
+                    };
+
+                    let capture_fmt =
+                        match init_client_for_capture(&client, AUDCLNT_STREAMFLAGS_LOOPBACK) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                tracing::warn!("Render loopback Initialize failed: {}", e);
+                                thread::sleep(Duration::from_millis(300));
+                                continue;
+                            }
+                        };
+
+                    let check_id = if using_default {
+                        Some(active_id.as_str())
+                    } else {
+                        None
+                    };
+                    if let Err(e) = run_capture_loop(
+                        &client,
+                        capture_fmt,
+                        &buf_bg,
+                        origin_qpc,
+                        &stop_bg,
+                        DefaultDeviceWatch::Render,
+                        check_id,
+                        None,
+                    ) {
+                        tracing::info!("Render loopback interrupted ({}); recovering cleanly", e);
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            stop,
+            buffer,
+            thread,
+        }
+    }
+
+    pub fn buffer(&self) -> &Arc<TimedPcmBuffer> {
+        &self.buffer
+    }
+}
+
+impl Drop for RenderLoopbackHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {

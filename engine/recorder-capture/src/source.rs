@@ -1,10 +1,11 @@
 use crate::d3d11::{GpuContext, MultiMonitorCanvas};
-use crate::wgc::{WgcCaptureOptions, WgcCaptureSession, WgcGpuFrame, WgcSessionDiagnostics};
+use crate::dxgi_dupl::DxgiDuplSession;
+use crate::wgc::{WgcCaptureOptions, WgcCaptureSession, WgcSessionDiagnostics};
 use anyhow::{anyhow, Context, Result};
 use recorder_core::display::virtual_desktop_bounds;
 use recorder_core::{
-    find_monitor_for_window, get_window_extended_bounds, is_window_minimized, MonitorInfo,
-    OverlayIncludeStrategy, Rect,
+    find_monitor_for_window, get_window_extended_bounds, is_window_minimized, CaptureMethod,
+    MonitorInfo, OverlayIncludeStrategy, Rect,
 };
 use recorder_ffmpeg::FfmpegHwDevice;
 use windows::Win32::Foundation::HWND;
@@ -43,8 +44,73 @@ pub struct FrameSample {
     pub texture: ID3D11Texture2D,
     pub crop: Option<Rect>,
     pub frame_seq: u64,
-    /// Keeps any WGC capture frame alive for the duration of GPU blitting.
-    _keep_alive: Vec<WgcGpuFrame>,
+}
+
+enum MonitorBackend {
+    Dxgi(DxgiDuplSession),
+    Wgc(WgcCaptureSession),
+}
+
+impl MonitorBackend {
+    fn open(
+        gpu: &GpuContext,
+        monitor: &MonitorInfo,
+        capture_cursor: bool,
+        hide_capture_border: bool,
+        method: CaptureMethod,
+    ) -> Result<Self> {
+        let wgc_opts = WgcCaptureOptions {
+            capture_cursor,
+            hide_capture_border,
+            include_secondary_windows: false,
+        };
+        if method != CaptureMethod::Wgc {
+            match DxgiDuplSession::for_monitor(gpu, monitor.hmonitor()) {
+                Ok(dupl) => return Ok(Self::Dxgi(dupl)),
+                Err(e) => {
+                    tracing::info!(
+                        "DXGI Desktop Duplication unavailable for {} ({}); falling back to WGC",
+                        monitor.device_name,
+                        e
+                    );
+                }
+            }
+        }
+        let session = WgcCaptureSession::for_monitor(gpu, monitor.hmonitor(), wgc_opts)?;
+        Ok(Self::Wgc(session))
+    }
+
+    fn has_frame(&self) -> bool {
+        match self {
+            Self::Dxgi(s) => s.has_frame(),
+            Self::Wgc(s) => s.has_frame(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Dxgi(s) => s.is_closed(),
+            Self::Wgc(s) => s.is_closed(),
+        }
+    }
+
+    fn diagnostics(&self) -> Option<&WgcSessionDiagnostics> {
+        match self {
+            Self::Dxgi(_) => None,
+            Self::Wgc(s) => Some(s.diagnostics()),
+        }
+    }
+
+    fn latest_frame(&self) -> Option<(ID3D11Texture2D, u32, u32, u64)> {
+        match self {
+            Self::Dxgi(s) => s
+                .latest_frame()
+                .map(|f| (f.texture, f.width, f.height, f.seq)),
+            Self::Wgc(s) => s
+                .latest_frame()
+                .map(|f| (f.texture, f.content_width, f.content_height, f.seq)),
+        }
+    }
 }
 
 enum SourceKind {
@@ -52,21 +118,20 @@ enum SourceKind {
         hwnd: HWND,
         session: WgcCaptureSession,
     },
-    /// Monitor capture cropped to the target window (catches every visible external overlay).
-    /// Also holds a window-capture fallback session so if the window loses foreground in Auto mode,
-    /// unrelated covering windows never leak into the recording.
+    /// Monitor capture (DXGI Desktop Duplication or WGC) cropped to the target window,
+    /// with optional WGC window fallback when covered in strict foreground gate mode.
     CroppedMonitorWindow {
         hwnd: HWND,
         monitor: MonitorInfo,
-        monitor_session: WgcCaptureSession,
+        monitor_session: MonitorBackend,
         window_fallback: Option<WgcCaptureSession>,
         strict_foreground_gate: bool,
     },
     SingleMonitor {
-        session: WgcCaptureSession,
+        session: MonitorBackend,
     },
     AllMonitors {
-        sessions: Vec<(MonitorInfo, WgcCaptureSession)>,
+        sessions: Vec<(MonitorInfo, MonitorBackend)>,
         canvas: MultiMonitorCanvas,
     },
 }
@@ -82,6 +147,7 @@ impl ActiveSource {
         spec: &CaptureSourceSpec,
         capture_cursor: bool,
         hide_capture_border: bool,
+        capture_method: CaptureMethod,
     ) -> Result<Self> {
         let label = spec.label().to_string();
         match spec {
@@ -96,15 +162,49 @@ impl ActiveSource {
                     return Err(anyhow!("Target window '{}' is minimized", label));
                 }
 
-                if *include_overlays && matches!(strategy, OverlayIncludeStrategy::CroppedMonitorFallback) {
+                // Explicit DXGI Desktop Duplication mode captures the monitor directly (cropped to window)
+                // for lowest latency and zero DWM window throttling.
+                if capture_method == CaptureMethod::DxgiDesktopDuplication {
                     let monitor = find_monitor_for_window(hwnd)
-                        .context("Failed to locate monitor for window cropped-monitor overlay mode")?;
-                    let mon_opts = WgcCaptureOptions {
+                        .context("Failed to locate monitor for DXGI window capture")?;
+                    let monitor_session = MonitorBackend::open(
+                        gpu,
+                        &monitor,
                         capture_cursor,
                         hide_capture_border,
-                        include_secondary_windows: false,
+                        CaptureMethod::DxgiDesktopDuplication,
+                    )?;
+                    let win_opts = WgcCaptureOptions {
+                        capture_cursor,
+                        hide_capture_border,
+                        include_secondary_windows: *include_overlays,
                     };
-                    let monitor_session = WgcCaptureSession::for_monitor(gpu, monitor.hmonitor(), mon_opts)?;
+                    let window_fallback = WgcCaptureSession::for_window(gpu, hwnd, win_opts).ok();
+                    return Ok(Self {
+                        label,
+                        kind: SourceKind::CroppedMonitorWindow {
+                            hwnd,
+                            monitor,
+                            monitor_session,
+                            window_fallback,
+                            strict_foreground_gate: false,
+                        },
+                    });
+                }
+
+                if *include_overlays
+                    && matches!(strategy, OverlayIncludeStrategy::CroppedMonitorFallback)
+                {
+                    let monitor = find_monitor_for_window(hwnd).context(
+                        "Failed to locate monitor for window cropped-monitor overlay mode",
+                    )?;
+                    let monitor_session = MonitorBackend::open(
+                        gpu,
+                        &monitor,
+                        capture_cursor,
+                        hide_capture_border,
+                        capture_method,
+                    )?;
                     let win_opts = WgcCaptureOptions {
                         capture_cursor,
                         hide_capture_border,
@@ -124,15 +224,14 @@ impl ActiveSource {
                 }
 
                 if *include_overlays && matches!(strategy, OverlayIncludeStrategy::Auto) {
-                    // Auto mode uses cropped monitor while target window is foreground (catching unowned
-                    // top-most overlays like Discord/Game Bar) and falls back to window capture when covered.
                     let monitor = find_monitor_for_window(hwnd)?;
-                    let mon_opts = WgcCaptureOptions {
+                    let monitor_session = MonitorBackend::open(
+                        gpu,
+                        &monitor,
                         capture_cursor,
                         hide_capture_border,
-                        include_secondary_windows: false,
-                    };
-                    let monitor_session = WgcCaptureSession::for_monitor(gpu, monitor.hmonitor(), mon_opts)?;
+                        capture_method,
+                    )?;
                     let win_opts = WgcCaptureOptions {
                         capture_cursor,
                         hide_capture_border,
@@ -151,7 +250,7 @@ impl ActiveSource {
                     });
                 }
 
-                // Exclude overlays (default) or SecondaryWindowsOnly mode.
+                // Exclude overlays (default) or SecondaryWindowsOnly mode: zero-starvation WGC window capture.
                 let opts = WgcCaptureOptions {
                     capture_cursor,
                     hide_capture_border,
@@ -164,12 +263,13 @@ impl ActiveSource {
                 })
             }
             CaptureSourceSpec::Monitor { monitor, .. } => {
-                let opts = WgcCaptureOptions {
+                let session = MonitorBackend::open(
+                    gpu,
+                    monitor,
                     capture_cursor,
                     hide_capture_border,
-                    include_secondary_windows: false,
-                };
-                let session = WgcCaptureSession::for_monitor(gpu, monitor.hmonitor(), opts)?;
+                    capture_method,
+                )?;
                 Ok(Self {
                     label,
                     kind: SourceKind::SingleMonitor { session },
@@ -181,14 +281,15 @@ impl ActiveSource {
                 }
                 let vbounds = virtual_desktop_bounds(monitors);
                 let canvas = MultiMonitorCanvas::new(gpu, vbounds)?;
-                let opts = WgcCaptureOptions {
-                    capture_cursor,
-                    hide_capture_border,
-                    include_secondary_windows: false,
-                };
                 let mut sessions = Vec::with_capacity(monitors.len());
                 for mon in monitors {
-                    let s = WgcCaptureSession::for_monitor(gpu, mon.hmonitor(), opts)?;
+                    let s = MonitorBackend::open(
+                        gpu,
+                        mon,
+                        capture_cursor,
+                        hide_capture_border,
+                        capture_method,
+                    )?;
                     sessions.push((mon.clone(), s));
                 }
                 Ok(Self {
@@ -205,21 +306,25 @@ impl ActiveSource {
 
     pub fn primary_diagnostics(&self) -> Option<&WgcSessionDiagnostics> {
         match &self.kind {
-            SourceKind::SingleWindow { session, .. }
-            | SourceKind::SingleMonitor { session } => Some(session.diagnostics()),
-            SourceKind::CroppedMonitorWindow { monitor_session, .. } => {
-                Some(monitor_session.diagnostics())
-            }
+            SourceKind::SingleWindow { session, .. } => Some(session.diagnostics()),
+            SourceKind::SingleMonitor { session } => session.diagnostics(),
+            SourceKind::CroppedMonitorWindow {
+                monitor_session,
+                window_fallback,
+                ..
+            } => monitor_session
+                .diagnostics()
+                .or_else(|| window_fallback.as_ref().map(|w| w.diagnostics())),
             SourceKind::AllMonitors { sessions, .. } => {
-                sessions.first().map(|(_, s)| s.diagnostics())
+                sessions.first().and_then(|(_, s)| s.diagnostics())
             }
         }
     }
 
     pub fn has_real_frame(&self) -> bool {
         match &self.kind {
-            SourceKind::SingleWindow { session, .. }
-            | SourceKind::SingleMonitor { session } => session.has_frame(),
+            SourceKind::SingleWindow { session, .. } => session.has_frame(),
+            SourceKind::SingleMonitor { session } => session.has_frame(),
             SourceKind::CroppedMonitorWindow {
                 monitor_session,
                 window_fallback,
@@ -260,8 +365,7 @@ impl ActiveSource {
         hw_device: &FfmpegHwDevice,
     ) -> Option<FrameSample> {
         match &self.kind {
-            SourceKind::SingleWindow { session, .. }
-            | SourceKind::SingleMonitor { session } => {
+            SourceKind::SingleWindow { session, .. } => {
                 let frame = session.latest_frame()?;
                 let crop = Some(Rect {
                     left: 0,
@@ -269,13 +373,24 @@ impl ActiveSource {
                     right: frame.content_width as i32,
                     bottom: frame.content_height as i32,
                 });
-                let texture = frame.texture.clone();
-                let seq = frame.seq;
+                Some(FrameSample {
+                    texture: frame.texture,
+                    crop,
+                    frame_seq: frame.seq,
+                })
+            }
+            SourceKind::SingleMonitor { session } => {
+                let (texture, w, h, seq) = session.latest_frame()?;
+                let crop = Some(Rect {
+                    left: 0,
+                    top: 0,
+                    right: w as i32,
+                    bottom: h as i32,
+                });
                 Some(FrameSample {
                     texture,
                     crop,
                     frame_seq: seq,
-                    _keep_alive: vec![frame],
                 })
             }
             SourceKind::CroppedMonitorWindow {
@@ -291,7 +406,7 @@ impl ActiveSource {
                     true
                 };
                 if use_monitor {
-                    if let (Some(mframe), Ok(win_rect)) = (
+                    if let (Some((texture, _mw, _mh, seq)), Ok(win_rect)) = (
                         monitor_session.latest_frame(),
                         get_window_extended_bounds(*hwnd),
                     ) {
@@ -303,18 +418,14 @@ impl ActiveSource {
                                 right: clipped.right - monitor.bounds.left,
                                 bottom: clipped.bottom - monitor.bounds.top,
                             };
-                            let texture = mframe.texture.clone();
-                            let seq = mframe.seq;
                             return Some(FrameSample {
                                 texture,
                                 crop: Some(local_crop),
                                 frame_seq: seq,
-                                _keep_alive: vec![mframe],
                             });
                         }
                     }
                 }
-                // Fallback to direct window capture when covered or out of focus.
                 let wframe = window_fallback.as_ref()?.latest_frame()?;
                 let crop = Some(Rect {
                     left: 0,
@@ -322,42 +433,32 @@ impl ActiveSource {
                     right: wframe.content_width as i32,
                     bottom: wframe.content_height as i32,
                 });
-                let texture = wframe.texture.clone();
-                let seq = wframe.seq;
                 Some(FrameSample {
-                    texture,
+                    texture: wframe.texture,
                     crop,
-                    frame_seq: seq,
-                    _keep_alive: vec![wframe],
+                    frame_seq: wframe.seq,
                 })
             }
             SourceKind::AllMonitors { sessions, canvas } => {
-                let mut frames = Vec::with_capacity(sessions.len());
+                let mut any_frame = false;
                 let mut total_seq = 0u64;
                 {
                     let _lock = hw_device.lock();
                     for (mon, sess) in sessions {
-                        if let Some(f) = sess.latest_frame() {
-                            canvas.blit_monitor(
-                                gpu,
-                                mon.bounds,
-                                &f.texture,
-                                f.content_width,
-                                f.content_height,
-                            );
-                            total_seq = total_seq.wrapping_add(f.seq);
-                            frames.push(f);
+                        if let Some((tex, cw, ch, seq)) = sess.latest_frame() {
+                            canvas.blit_monitor(gpu, mon.bounds, &tex, cw, ch);
+                            total_seq = total_seq.wrapping_add(seq);
+                            any_frame = true;
                         }
                     }
                 }
-                if frames.is_empty() {
+                if !any_frame {
                     return None;
                 }
                 Some(FrameSample {
                     texture: canvas.texture.clone(),
                     crop: None,
                     frame_seq: total_seq,
-                    _keep_alive: frames,
                 })
             }
         }

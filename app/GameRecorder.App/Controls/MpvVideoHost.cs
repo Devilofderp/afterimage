@@ -80,6 +80,12 @@ public sealed class MpvVideoHost : HwndHost
         MpvNative.SetOptionString(_mpv, "vo", "gpu");
         MpvNative.SetOptionString(_mpv, "gpu-api", "d3d11");
         MpvNative.SetOptionString(_mpv, "hwdec", "auto-safe");
+        MpvNative.SetOptionString(_mpv, "scale", "spline36");
+        MpvNative.SetOptionString(_mpv, "dscale", "mitchell");
+        MpvNative.SetOptionString(_mpv, "cscale", "spline36");
+        MpvNative.SetOptionString(_mpv, "correct-downscaling", "yes");
+        MpvNative.SetOptionString(_mpv, "dither-depth", "auto");
+        MpvNative.SetOptionString(_mpv, "video-sync", "audio");
         MpvNative.SetOptionString(_mpv, "keep-open", "yes");
         MpvNative.SetOptionString(_mpv, "hr-seek", "yes");
         MpvNative.SetOptionString(_mpv, "osc", "no");
@@ -160,11 +166,33 @@ public sealed class MpvVideoHost : HwndHost
 
     /// <summary>
     /// Applies live per-track mute and volume gains in libmpv so preview playback matches the exported MP4 mix.
-    /// `gains` is indexed by 0-based audio stream index (mpv aid = index + 1).
+    /// When `track0IsFullMix` is true and every isolated stem is at default 100% unity gain, plays Track 1 (Full Mix)
+    /// directly with zero lavfi-complex filtergraph overhead.
     /// </summary>
-    public void ApplyTrackMix(IReadOnlyList<float> gains)
+    public void ApplyTrackMix(IReadOnlyList<float> gains, bool track0IsFullMix = false)
     {
         if (!IsReady || gains.Count == 0) return;
+
+        if (track0IsFullMix && gains.Count >= 2)
+        {
+            bool allStemsUnity = true;
+            for (int i = 1; i < gains.Count; i++)
+            {
+                if (Math.Abs(gains[i] - 1.0f) > 0.015f)
+                {
+                    allStemsUnity = false;
+                    break;
+                }
+            }
+            if (allStemsUnity)
+            {
+                MpvNative.SetPropertyString(_mpv, "lavfi-complex", "");
+                MpvNative.SetPropertyFlag(_mpv, "mute", false);
+                MpvNative.SetPropertyInt64(_mpv, "aid", 1);
+                MpvNative.SetPropertyDouble(_mpv, "volume", 100.0);
+                return;
+            }
+        }
 
         var active = new List<(int Aid, float Gain)>();
         for (int i = 0; i < gains.Count; i++)
@@ -200,7 +228,7 @@ public sealed class MpvVideoHost : HwndHost
             parts.Add($"[aid{aid}]volume={g.ToString("F3", CultureInfo.InvariantCulture)}[{label}]");
             mixInputs.Add($"[{label}]");
         }
-        parts.Add($"{string.Join("", mixInputs)}amix=inputs={active.Count}:duration=longest:normalize=0[ao]");
+        parts.Add($"{string.Join("", mixInputs)}amix=inputs={active.Count}:duration=longest:dropout_transition=0:normalize=0[ao]");
         MpvNative.SetPropertyString(_mpv, "lavfi-complex", string.Join(";", parts));
     }
 

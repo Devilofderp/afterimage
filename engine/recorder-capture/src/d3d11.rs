@@ -1,10 +1,11 @@
 use anyhow::{anyhow, Context, Result};
-use recorder_core::Rect;
+use recorder_core::{GpuAdapterInfo, Rect};
 use recorder_ffmpeg::FfmpegHwDevice;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
@@ -24,9 +25,78 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+    DXGI_ADAPTER_FLAG_SOFTWARE,
+};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows_core::Interface;
+
+/// Enumerates all hardware DXGI GPU adapters on the machine (excluding WARP/software adapters).
+pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    let mut out = Vec::new();
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return out;
+    };
+    let mut idx = 0u32;
+    loop {
+        let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(idx) } {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        idx += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+            continue;
+        }
+        let nul = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..nul])
+            .trim()
+            .to_string();
+        if !name.is_empty() {
+            out.push(GpuAdapterInfo {
+                name,
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                dedicated_vram_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
+            });
+        }
+    }
+    out
+}
+
+fn find_adapter_by_name(name: &str) -> Option<IDXGIAdapter> {
+    let target = name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok()? };
+    let mut idx = 0u32;
+    loop {
+        let adapter1: IDXGIAdapter1 = unsafe { factory.EnumAdapters1(idx).ok()? };
+        idx += 1;
+        if let Ok(desc) = unsafe { adapter1.GetDesc1() } {
+            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            let nul = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let found = String::from_utf16_lossy(&desc.Description[..nul]);
+            if found.trim().eq_ignore_ascii_case(target) {
+                return adapter1.cast::<IDXGIAdapter>().ok();
+            }
+        }
+    }
+}
 
 /// Shared GPU context holding the single D3D11 device used across WGC, VideoProcessor scaling, and NVENC.
 pub struct GpuContext {
@@ -42,14 +112,25 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn new() -> Result<Self> {
+        Self::new_for_adapter(None)
+    }
+
+    pub fn new_for_adapter(preferred_adapter_name: Option<&str>) -> Result<Self> {
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
 
+        let chosen_adapter = preferred_adapter_name.and_then(find_adapter_by_name);
+        let driver_type = if chosen_adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                chosen_adapter.as_ref(),
+                driver_type,
                 windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&feature_levels),

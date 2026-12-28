@@ -5,11 +5,12 @@ use crate::source::{ActiveSource, CaptureSourceSpec};
 use crate::wgc::WgcSessionDiagnostics;
 use anyhow::{anyhow, Context, Result};
 use recorder_audio::{
-    AudioEngine, AudioTrackId, AudioTrackLevels, MultiTrackAudioEncoders, TimedPcmBuffer,
-    AUDIO_SAMPLE_RATE, AUDIO_TRACK_COUNT,
+    engine::resolve_audio_track_titles, AudioEngine, AudioTrackId, AudioTrackLevels,
+    MultiTrackAudioEncoders, TimedPcmBuffer, AUDIO_SAMPLE_RATE,
 };
 use recorder_core::{
-    qpc_delta_secs, qpc_frequency, qpc_now, AudioConfig, KeyboardOverlayConfig, VideoQualityConfig,
+    enumerate_monitors, find_monitor_for_window, qpc_delta_secs, qpc_frequency, qpc_now,
+    AudioConfig, KeyboardOverlayConfig, VideoQualityConfig,
 };
 use recorder_ffmpeg::{
     EncodedPacket, FfmpegAudioEncoder, FfmpegHwDevice, FfmpegHwEncoder, MkvMuxer, VideoEncoder,
@@ -169,6 +170,34 @@ pub struct PipelineSummary {
     pub metrics: SessionMetricsReport,
 }
 
+fn resolve_native_dimensions(spec: &CaptureSourceSpec) -> Option<(u32, u32)> {
+    match spec {
+        CaptureSourceSpec::Monitor { monitor, .. } => Some((monitor.width(), monitor.height())),
+        CaptureSourceSpec::Window { hwnd_raw, .. } => {
+            let hwnd = HWND(*hwnd_raw as *mut _);
+            find_monitor_for_window(hwnd)
+                .ok()
+                .map(|m| (m.width(), m.height()))
+        }
+        CaptureSourceSpec::AllMonitors { monitors, .. } => {
+            if monitors.is_empty() {
+                None
+            } else {
+                let vb = recorder_core::display::virtual_desktop_bounds(monitors);
+                Some((vb.width().max(320) as u32, vb.height().max(240) as u32))
+            }
+        }
+    }
+    .or_else(|| {
+        enumerate_monitors().ok().and_then(|mons| {
+            mons.iter()
+                .find(|m| m.is_primary)
+                .or_else(|| mons.first())
+                .map(|m| (m.width(), m.height()))
+        })
+    })
+}
+
 fn source_game_pid(spec: &CaptureSourceSpec) -> Option<u32> {
     match spec {
         CaptureSourceSpec::Window { hwnd_raw, .. } => {
@@ -241,18 +270,24 @@ impl CapturePipeline {
         )
     }
 
-    /// Starts the full zero-copy video + optional 5-track WASAPI audio capture pipeline.
+    /// Starts the full zero-copy video + optional multi-track WASAPI audio capture pipeline.
     /// `initial_output_path` may be `None` when running in replay-buffer-only mode (`save_full_sessions = false`).
     pub fn start_with_audio(
-        video_cfg: VideoQualityConfig,
+        mut video_cfg: VideoQualityConfig,
         audio_cfg: AudioConfig,
         initial_source: &CaptureSourceSpec,
         initial_output_path: Option<&Path>,
         hide_capture_border: bool,
         first_frame_timeout: Duration,
     ) -> Result<Self> {
+        if video_cfg.native_resolution {
+            if let Some((nw, nh)) = resolve_native_dimensions(initial_source) {
+                video_cfg.width = (nw & !1).max(320);
+                video_cfg.height = (nh & !1).max(240);
+            }
+        }
         video_cfg.validate()?;
-        let gpu = GpuContext::new()?;
+        let gpu = GpuContext::new_for_adapter(video_cfg.gpu_adapter.as_deref())?;
         let hw_device = FfmpegHwDevice::from_d3d11_device(&gpu.device)?;
         let encoder = FfmpegHwEncoder::open(&hw_device, &video_cfg)?;
         let scaler = GpuScaler::new(video_cfg.width, video_cfg.height, video_cfg.fps);
@@ -262,6 +297,7 @@ impl CapturePipeline {
             initial_source,
             video_cfg.capture_cursor,
             hide_capture_border,
+            video_cfg.capture_method,
         )?;
 
         let wait_start = Instant::now();
@@ -276,14 +312,20 @@ impl CapturePipeline {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let origin_qpc = qpc_now();
-        let (audio_engine, audio_encoders) = if audio_cfg.enabled {
-            let game_pid = source_game_pid(initial_source);
-            let encs = MultiTrackAudioEncoders::open(audio_cfg.bitrate_kbps)?;
-            let eng = AudioEngine::start(audio_cfg, origin_qpc, game_pid);
-            (Some(eng), Some(encs))
+        // Open AAC encoders and initial MKV muxer BEFORE anchoring `origin_qpc` so startup I/O
+        // never introduces catch-up duplicate frames or initial A/V offset!
+        let audio_encoders = if audio_cfg.enabled {
+            let titles = resolve_audio_track_titles(&audio_cfg);
+            if titles.is_empty() {
+                None
+            } else {
+                Some(MultiTrackAudioEncoders::open_with_titles(
+                    audio_cfg.bitrate_kbps,
+                    titles,
+                )?)
+            }
         } else {
-            (None, None)
+            None
         };
 
         let active_muxer = match initial_output_path {
@@ -293,6 +335,14 @@ impl CapturePipeline {
                 path,
             )?),
             None => None,
+        };
+
+        let origin_qpc = qpc_now();
+        let audio_engine = if audio_cfg.enabled && audio_encoders.is_some() {
+            let game_pid = source_game_pid(initial_source);
+            Some(AudioEngine::start(audio_cfg, origin_qpc, game_pid))
+        } else {
+            None
         };
 
         let pacer = HighResPacer::new(video_cfg.fps, origin_qpc);
@@ -345,7 +395,8 @@ impl CapturePipeline {
     ) -> Result<MkvMuxer> {
         if let Some(aencs) = audio_encoders {
             let refs = aencs.encoder_refs();
-            encoder.open_mkv_muxer_with_audio(path, &refs, MultiTrackAudioEncoders::track_titles())
+            let titles = aencs.track_title_strs();
+            encoder.open_mkv_muxer_with_audio(path, &refs, &titles)
         } else {
             encoder.open_mkv_muxer(path)
         }
@@ -366,12 +417,18 @@ impl CapturePipeline {
             .unwrap_or_default()
     }
 
+    pub fn audio_track_titles(&self) -> Vec<&str> {
+        self.audio_encoders
+            .as_ref()
+            .map(|a| a.track_title_strs())
+            .unwrap_or_default()
+    }
+
     pub fn audio_track_count(&self) -> u32 {
-        if self.audio_encoders.is_some() {
-            AUDIO_TRACK_COUNT as u32
-        } else {
-            0
-        }
+        self.audio_encoders
+            .as_ref()
+            .map(|a| a.track_count() as u32)
+            .unwrap_or(0)
     }
 
     pub fn audio_levels(&self) -> AudioTrackLevels {
@@ -474,6 +531,7 @@ impl CapturePipeline {
             new_spec,
             self.capture_cursor,
             self.hide_capture_border,
+            self.video_cfg.capture_method,
         )
         .with_context(|| format!("Failed to open new source '{}'", new_spec.label()))?;
 
@@ -715,10 +773,12 @@ impl CapturePipeline {
             }
 
             // Route to the segment whose audio range contains `pkt.pts`.
+            // Allow AAC encoder priming packets (e.g. -1024 samples) at segment start so Matroska
+            // CodecDelay and MP4 edit lists align the first decoded audio sample to exact 0.000s.
             let mut routed_to_draining = false;
             for dm in self.draining_muxers.iter_mut() {
                 if pkt.pts < dm.audio_end_pts {
-                    if pkt.pts >= dm.audio_start_pts {
+                    if pkt.pts >= dm.audio_start_pts - 2048 {
                         dm.muxer
                             .write_audio_packet(track_idx, &pkt, dm.audio_start_pts)?;
                     }
@@ -728,7 +788,7 @@ impl CapturePipeline {
             }
             if !routed_to_draining {
                 if let Some(muxer) = self.active_muxer.as_mut() {
-                    if pkt.pts >= self.active_segment_audio_start_pts {
+                    if pkt.pts >= self.active_segment_audio_start_pts - 2048 {
                         muxer.write_audio_packet(
                             track_idx,
                             &pkt,

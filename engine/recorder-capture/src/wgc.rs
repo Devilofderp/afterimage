@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Instant;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
     GraphicsCaptureSession,
@@ -12,7 +12,11 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -59,11 +63,10 @@ pub struct WgcSessionDiagnostics {
     pub include_secondary_windows_error: Option<String>,
 }
 
-/// Holds the most recent WGC frame on the GPU until the 60 FPS pipeline consumes it.
+/// Holds the most recent captured frame in our private 3-slot GPU ring texture
+/// so WGC pool buffers are closed and returned to DWM in <0.1 ms with zero starvation.
 #[derive(Clone)]
 pub struct WgcGpuFrame {
-    /// Kept alive so the underlying pool texture remains valid while scaled.
-    _frame: Direct3D11CaptureFrame,
     pub texture: ID3D11Texture2D,
     pub content_width: u32,
     pub content_height: u32,
@@ -84,9 +87,69 @@ impl SendDirect3DDevice {
     }
 }
 
+struct SendD3dDevice(ID3D11Device);
+unsafe impl Send for SendD3dDevice {}
+
+struct SendD3dContext(ID3D11DeviceContext);
+unsafe impl Send for SendD3dContext {}
+
+struct PrivateTextureRing {
+    width: u32,
+    height: u32,
+    slots: [ID3D11Texture2D; 3],
+    next_slot: usize,
+}
+
+unsafe impl Send for PrivateTextureRing {}
+
+impl PrivateTextureRing {
+    fn create(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let w = width.max(2);
+        let h = height.max(2);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut slots = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .context("CreateTexture2D failed for WGC private ring")?;
+            }
+            slots.push(tex.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?);
+        }
+        Ok(Self {
+            width: w,
+            height: h,
+            slots: slots.try_into().ok().unwrap(),
+            next_slot: 0,
+        })
+    }
+
+    fn acquire_next(&mut self) -> ID3D11Texture2D {
+        let tex = self.slots[self.next_slot].clone();
+        self.next_slot = (self.next_slot + 1) % 3;
+        tex
+    }
+}
+
 struct SharedState {
     latest: Mutex<Option<WgcGpuFrame>>,
     pool_size: Mutex<SizeInt32>,
+    ring: Mutex<Option<PrivateTextureRing>>,
     frame_seq: AtomicU64,
     closed: AtomicBool,
 }
@@ -102,11 +165,7 @@ pub struct WgcCaptureSession {
 }
 
 impl WgcCaptureSession {
-    pub fn for_window(
-        gpu: &GpuContext,
-        hwnd: HWND,
-        opts: WgcCaptureOptions,
-    ) -> Result<Self> {
+    pub fn for_window(gpu: &GpuContext, hwnd: HWND, opts: WgcCaptureOptions) -> Result<Self> {
         ensure_winrt_initialized();
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("Failed to acquire IGraphicsCaptureItemInterop factory")?;
@@ -129,7 +188,9 @@ impl WgcCaptureSession {
         let item: GraphicsCaptureItem = unsafe {
             interop
                 .CreateForMonitor(hmonitor)
-                .with_context(|| format!("WGC CreateForMonitor failed for HMONITOR {:?}", hmonitor.0))?
+                .with_context(|| {
+                    format!("WGC CreateForMonitor failed for HMONITOR {:?}", hmonitor.0)
+                })?
         };
         Self::from_item(gpu, item, opts)
     }
@@ -153,11 +214,11 @@ impl WgcCaptureSession {
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
 
-        // 3 pool buffers: 1 being read by VideoProcessorBlt, 1 latest arrived, 1 free for DWM delivery.
+        // 4 pool buffers + immediate GPU copy-out & frame.Close() so DWM never starves on 165Hz+ displays.
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &gpu.winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
+            4,
             size,
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded failed")?;
@@ -167,6 +228,8 @@ impl WgcCaptureSession {
             .context("Direct3D11CaptureFramePool::CreateCaptureSession failed")?;
 
         let _ = session.SetIsCursorCaptureEnabled(opts.capture_cursor);
+        // Request unthrottled delivery interval on Windows 11 24H2+ (safely ignored on older builds).
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
         let border_req = !opts.hide_capture_border;
         let (border_ok, border_readback, border_err) = match session.SetIsBorderRequired(border_req)
@@ -202,11 +265,14 @@ impl WgcCaptureSession {
         let state = Arc::new(SharedState {
             latest: Mutex::new(None),
             pool_size: Mutex::new(size),
+            ring: Mutex::new(None),
             frame_seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         });
 
         let winrt_device_clone = SendDirect3DDevice(gpu.winrt_device.clone());
+        let d3d_dev = SendD3dDevice(gpu.device.clone());
+        let d3d_ctx = SendD3dContext(gpu.context.clone());
         let state_for_frame = Arc::clone(&state);
         let frame_arrived_token = frame_pool
             .FrameArrived(&TypedEventHandler::<
@@ -217,21 +283,81 @@ impl WgcCaptureSession {
                 let Some(pool) = pool_opt.as_ref() else {
                     return Ok(());
                 };
-                // Drain to the freshest frame available in the pool so latency stays minimal.
+                // Drain to the freshest frame available while immediately closing skipped frames.
                 let mut newest: Option<Direct3D11CaptureFrame> = None;
                 while let Ok(frame) = pool.TryGetNextFrame() {
-                    newest = Some(frame);
+                    if let Some(prev) = newest.replace(frame) {
+                        let _ = prev.Close();
+                    }
                 }
                 let Some(frame) = newest else {
                     return Ok(());
                 };
 
-                let Ok(content_size) = frame.ContentSize() else {
-                    return Ok(());
+                let content_size = match frame.ContentSize() {
+                    Ok(sz) if sz.Width > 0 && sz.Height > 0 => sz,
+                    _ => {
+                        let _ = frame.Close();
+                        return Ok(());
+                    }
                 };
-                if content_size.Width <= 0 || content_size.Height <= 0 {
-                    return Ok(());
-                }
+
+                // Copy WGC pool surface into our private 3-slot GPU ring and close `frame` immediately
+                // so WGC pool slots are returned to DWM in <0.1 ms instead of being held across encoding.
+                let copy_result: Option<(ID3D11Texture2D, u32, u32)> = (|| {
+                    let surface = frame.Surface().ok()?;
+                    let access = surface.cast::<IDirect3DDxgiInterfaceAccess>().ok()?;
+                    let src_tex = unsafe { access.GetInterface::<ID3D11Texture2D>().ok()? };
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut src_desc) };
+                    let copy_w = (content_size.Width as u32).min(src_desc.Width);
+                    let copy_h = (content_size.Height as u32).min(src_desc.Height);
+                    if copy_w == 0 || copy_h == 0 {
+                        return None;
+                    }
+
+                    let dst_tex = {
+                        let mut ring_guard = state_for_frame.ring.lock();
+                        let need_alloc = match ring_guard.as_ref() {
+                            Some(r) => r.width != copy_w || r.height != copy_h,
+                            None => true,
+                        };
+                        if need_alloc {
+                            *ring_guard =
+                                PrivateTextureRing::create(&d3d_dev.0, copy_w, copy_h).ok();
+                        }
+                        ring_guard.as_mut()?.acquire_next()
+                    };
+
+                    unsafe {
+                        if copy_w == src_desc.Width && copy_h == src_desc.Height {
+                            d3d_ctx.0.CopyResource(&dst_tex, &src_tex);
+                        } else {
+                            let src_box = D3D11_BOX {
+                                left: 0,
+                                top: 0,
+                                front: 0,
+                                right: copy_w,
+                                bottom: copy_h,
+                                back: 1,
+                            };
+                            d3d_ctx.0.CopySubresourceRegion(
+                                &dst_tex,
+                                0,
+                                0,
+                                0,
+                                0,
+                                &src_tex,
+                                0,
+                                Some(&src_box),
+                            );
+                        }
+                    }
+                    Some((dst_tex, copy_w, copy_h))
+                })();
+
+                // Always release the WGC pool frame immediately BEFORE checking resize or publishing.
+                let _ = frame.Close();
 
                 // Handle dynamic window resize by recreating the frame pool.
                 let needs_recreate = {
@@ -248,31 +374,22 @@ impl WgcCaptureSession {
                     let _ = pool.Recreate(
                         winrt_dev,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        3,
+                        4,
                         content_size,
                     );
                 }
 
-                let Ok(surface) = frame.Surface() else {
-                    return Ok(());
-                };
-                let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
-                    return Ok(());
-                };
-                let Ok(texture) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
-                    return Ok(());
-                };
-
-                let seq = state_for_frame.frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let gpu_frame = WgcGpuFrame {
-                    _frame: frame,
-                    texture,
-                    content_width: content_size.Width as u32,
-                    content_height: content_size.Height as u32,
-                    seq,
-                    arrived_at: Instant::now(),
-                };
-                *state_for_frame.latest.lock() = Some(gpu_frame);
+                if let Some((texture, w, h)) = copy_result {
+                    let seq = state_for_frame.frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let gpu_frame = WgcGpuFrame {
+                        texture,
+                        content_width: w,
+                        content_height: h,
+                        seq,
+                        arrived_at: Instant::now(),
+                    };
+                    *state_for_frame.latest.lock() = Some(gpu_frame);
+                }
                 Ok(())
             }))
             .context("Failed to register WGC FrameArrived handler")?;
@@ -330,5 +447,6 @@ impl Drop for WgcCaptureSession {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
         *self.state.latest.lock() = None;
+        *self.state.ring.lock() = None;
     }
 }

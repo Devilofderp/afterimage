@@ -273,8 +273,28 @@ impl FfmpegHwEncoder {
         if let Some(reason) = &resolved.override_reason {
             tracing::warn!("{}", reason);
         }
-        let (backend, encoder_name) =
-            hw_device.select_encoder_name(video.encoder_backend, resolved.codec)?;
+        let (backend, effective_codec, encoder_name) = match hw_device
+            .select_encoder_name(video.encoder_backend, resolved.codec)
+        {
+            Ok((b, name)) => (b, resolved.codec, name),
+            Err(primary_err)
+                if video.encoder_backend == EncoderBackend::Auto
+                    && resolved.codec != VideoCodec::H264 =>
+            {
+                tracing::warn!(
+                    "Requested codec {} unavailable ({}); falling back automatically to H.264",
+                    resolved.codec,
+                    primary_err
+                );
+                let (b, name) = hw_device
+                    .select_encoder_name(EncoderBackend::Auto, VideoCodec::H264)
+                    .map_err(|fallback_err| {
+                        anyhow!("{}; H.264 fallback failed: {}", primary_err, fallback_err)
+                    })?;
+                (b, VideoCodec::H264, name)
+            }
+            Err(e) => return Err(e),
+        };
 
         let c_name = CString::new(encoder_name)?;
         let c_preset = CString::new(video.preset.nvenc_preset_name())?;
@@ -324,7 +344,7 @@ impl FfmpegHwEncoder {
         Ok(Self {
             raw,
             backend,
-            codec: resolved.codec,
+            codec: effective_codec,
             encoder_name: encoder_name.to_string(),
         })
     }

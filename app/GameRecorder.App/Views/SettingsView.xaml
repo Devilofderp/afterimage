@@ -36,95 +36,144 @@
                                             DockPanel.Dock="Right" Click="ReprobeGpu_Click" />
                                 </DockPanel>
                                 <TextBlock x:Name="GpuCapabilitiesSummary" Text="Probing hardware encoders..."
-                                           FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                           FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,12" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="200" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="40" />
+                                        <RowDefinition Height="40" />
+                                        <RowDefinition Height="40" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="GPU Adapter" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <ComboBox Grid.Row="0" Grid.Column="1" x:Name="GpuAdapterCombo" Width="360" HorizontalAlignment="Left" VerticalAlignment="Center" />
+
+                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Capture Monitor" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <ComboBox Grid.Row="1" Grid.Column="1" x:Name="PreferredMonitorCombo" Width="360" HorizontalAlignment="Left" VerticalAlignment="Center" />
+
+                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Capture Method" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CaptureMethodCombo" Width="360" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                        <ComboBoxItem Content="Auto (DXGI + Zero-Starvation WGC — Recommended)" Tag="auto" />
+                                        <ComboBoxItem Content="Windows Graphics Capture (WGC)" Tag="wgc" />
+                                        <ComboBoxItem Content="DXGI Desktop Duplication (Direct Display)" Tag="dxgi_desktop_duplication" />
+                                    </ComboBox>
+                                </Grid>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
                             <Grid>
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="220" />
+                                    <ColumnDefinition Width="200" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
+                                    <RowDefinition Height="42" />
+                                    <RowDefinition Height="42" />
+                                    <RowDefinition Height="42" />
+                                    <RowDefinition Height="42" />
+                                    <RowDefinition Height="42" />
                                     <RowDefinition Height="44" />
-                                    <RowDefinition Height="44" />
-                                    <RowDefinition Height="44" />
-                                    <RowDefinition Height="44" />
-                                    <RowDefinition Height="44" />
-                                    <RowDefinition Height="44" />
-                                    <RowDefinition Height="44" />
+                                    <RowDefinition Height="42" />
                                     <RowDefinition Height="40" />
                                 </Grid.RowDefinitions>
 
-                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Resolution" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <ComboBox x:Name="ResolutionCombo" Width="190" SelectionChanged="ResolutionCombo_SelectionChanged">
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Quality Preset" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                <ComboBox Grid.Row="0" Grid.Column="1" x:Name="QualityPresetCombo" Width="320" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                          SelectionChanged="QualityPresetCombo_SelectionChanged">
+                                    <ComboBoxItem Content="Low (720p • 30 FPS • 6 Mbps)" Tag="low" />
+                                    <ComboBoxItem Content="Medium (1080p • 30 FPS • 10 Mbps)" Tag="medium" />
+                                    <ComboBoxItem Content="High (1080p • 60 FPS • 15 Mbps — Recommended)" Tag="high" />
+                                    <ComboBoxItem Content="Ultra (1080p • 60 FPS • 25 Mbps • Quality)" Tag="ultra" />
+                                    <ComboBoxItem Content="Custom" Tag="custom" />
+                                </ComboBox>
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Resolution" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ComboBox x:Name="ResolutionCombo" Width="210" SelectionChanged="ResolutionCombo_SelectionChanged">
+                                        <ComboBoxItem Content="Native (Monitor Resolution)" Tag="native" />
                                         <ComboBoxItem Content="1280 x 720 (720p)" Tag="1280x720" />
                                         <ComboBoxItem Content="1920 x 1080 (1080p)" Tag="1920x1080" />
                                         <ComboBoxItem Content="2560 x 1440 (1440p)" Tag="2560x1440" />
                                         <ComboBoxItem Content="3840 x 2160 (4K)" Tag="3840x2160" />
                                         <ComboBoxItem Content="Custom" Tag="custom" />
                                     </ComboBox>
-                                    <TextBox x:Name="CustomWidthBox" Width="76" Margin="10,0,6,0" ToolTip="Width (even px)" />
+                                    <TextBox x:Name="CustomWidthBox" Width="72" Margin="10,0,6,0" ToolTip="Width (even px)" TextChanged="ManualVideoSetting_TextChanged" />
                                     <TextBlock Text="x" VerticalAlignment="Center" Foreground="{StaticResource TextMutedBrush}" />
-                                    <TextBox x:Name="CustomHeightBox" Width="76" Margin="6,0,0,0" ToolTip="Height (even px)" />
+                                    <TextBox x:Name="CustomHeightBox" Width="72" Margin="6,0,0,0" ToolTip="Height (even px)" TextChanged="ManualVideoSetting_TextChanged" />
                                 </StackPanel>
 
-                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Frame Rate (FPS)" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                <ComboBox Grid.Row="1" Grid.Column="1" x:Name="FpsCombo" Width="160" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Frame Rate (FPS)" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                <ComboBox Grid.Row="2" Grid.Column="1" x:Name="FpsCombo" Width="160" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                          SelectionChanged="ManualVideoSetting_Changed">
                                     <ComboBoxItem Content="30 FPS" Tag="30" />
                                     <ComboBoxItem Content="60 FPS" Tag="60" />
                                     <ComboBoxItem Content="120 FPS" Tag="120" />
                                 </ComboBox>
 
-                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Video Codec" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <ComboBox x:Name="CodecCombo" Width="245" />
+                                <TextBlock Grid.Row="3" Grid.Column="0" Text="Video Codec" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ComboBox x:Name="CodecCombo" Width="255" />
                                     <TextBlock x:Name="CodecNoteText" Margin="12,0,0,0" FontSize="11.5"
                                                Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
                                 </StackPanel>
 
-                                <TextBlock Grid.Row="3" Grid.Column="0" Text="Hardware Encoder" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                <ComboBox Grid.Row="3" Grid.Column="1" x:Name="BackendCombo" Width="240" HorizontalAlignment="Left" VerticalAlignment="Center">
-                                    <ComboBoxItem Content="Auto (Best Hardware)" Tag="auto" />
-                                    <ComboBoxItem Content="NVIDIA NVENC" Tag="nvenc" />
-                                    <ComboBoxItem Content="AMD AMF" Tag="amf" />
-                                    <ComboBoxItem Content="Intel Quick Sync" Tag="qsv" />
-                                    <ComboBoxItem Content="Windows Media Foundation" Tag="media_foundation" />
-                                </ComboBox>
-
                                 <TextBlock Grid.Row="4" Grid.Column="0" Text="Rate Control" VerticalAlignment="Center" FontWeight="SemiBold" />
                                 <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <ComboBox x:Name="RateControlCombo" Width="210" SelectionChanged="RateControlCombo_SelectionChanged">
+                                    <ComboBox x:Name="RateControlCombo" Width="225" SelectionChanged="RateControlCombo_SelectionChanged">
+                                        <ComboBoxItem Content="VBR (Recommended)" Tag="vbr" />
+                                        <ComboBoxItem Content="CBR (Constant Bitrate)" Tag="cbr" />
                                         <ComboBoxItem Content="CQP (Constant Quality)" Tag="cqp" />
                                         <ComboBoxItem Content="CQ-VBR (Quality + Peak)" Tag="cq_vbr" />
-                                        <ComboBoxItem Content="VBR (Target / Max kbps)" Tag="vbr" />
-                                        <ComboBoxItem Content="CBR (Constant kbps)" Tag="cbr" />
                                     </ComboBox>
-                                    <StackPanel x:Name="QpPanel" Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center">
-                                        <TextBlock Text="QP:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource TextSecondaryBrush}" />
-                                        <Slider x:Name="QpSlider" Minimum="14" Maximum="35" Value="23" Width="130" IsSnapToTickEnabled="True" TickFrequency="1"
-                                                ValueChanged="QpSlider_ValueChanged" />
-                                        <TextBlock x:Name="QpValueText" Text="23" FontWeight="Bold" Margin="8,0,0,0" VerticalAlignment="Center" Width="28" />
+                                    <StackPanel x:Name="BitrateMbpsPanel" Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="Bitrate:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource TextSecondaryBrush}" />
+                                        <Slider x:Name="BitrateMbpsSlider" Minimum="2" Maximum="80" Value="15" Width="140"
+                                                IsSnapToTickEnabled="True" TickFrequency="1" ValueChanged="BitrateMbpsSlider_ValueChanged" />
+                                        <TextBox x:Name="BitrateMbpsBox" Width="68" Margin="8,0,6,0" Text="15" TextChanged="BitrateMbpsBox_TextChanged" />
+                                        <TextBlock Text="Mbps" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                        <TextBlock x:Name="PeakBitrateHintText" Text="(Peak 22.5 Mbps)" Margin="10,0,0,0" FontSize="11.5"
+                                                   Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" />
                                     </StackPanel>
-                                    <StackPanel x:Name="BitratePanel" Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
-                                        <TextBlock Text="Target kbps:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource TextSecondaryBrush}" />
-                                        <TextBox x:Name="TargetBitrateBox" Width="80" Text="20000" />
-                                        <TextBlock Text="Max kbps:" VerticalAlignment="Center" Margin="10,0,6,0" Foreground="{StaticResource TextSecondaryBrush}" />
-                                        <TextBox x:Name="MaxBitrateBox" Width="80" Text="30000" />
+                                    <StackPanel x:Name="QpPanel" Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                                        <TextBlock Text="QP:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource TextSecondaryBrush}" />
+                                        <Slider x:Name="QpSlider" Minimum="14" Maximum="35" Value="21" Width="125" IsSnapToTickEnabled="True" TickFrequency="1"
+                                                ValueChanged="QpSlider_ValueChanged" />
+                                        <TextBlock x:Name="QpValueText" Text="21" FontWeight="Bold" Margin="8,0,0,0" VerticalAlignment="Center" Width="26" />
+                                        <StackPanel x:Name="CqPeakPanel" Orientation="Horizontal" Margin="10,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                                            <TextBlock Text="Peak:" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="{StaticResource TextSecondaryBrush}" />
+                                            <TextBox x:Name="CqPeakMbpsBox" Width="68" Text="25" />
+                                            <TextBlock Text="Mbps" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{StaticResource TextSecondaryBrush}" />
+                                        </StackPanel>
                                     </StackPanel>
                                 </StackPanel>
 
-                                <TextBlock Grid.Row="5" Grid.Column="0" Text="Encoder Preset" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                <ComboBox Grid.Row="5" Grid.Column="1" x:Name="PresetCombo" Width="180" HorizontalAlignment="Left" VerticalAlignment="Center">
-                                    <ComboBoxItem Content="Fast (Lowest Latency)" Tag="fast" />
-                                    <ComboBoxItem Content="Balanced" Tag="balanced" />
-                                    <ComboBoxItem Content="Quality" Tag="quality" />
-                                </ComboBox>
+                                <TextBlock Grid.Row="5" Grid.Column="0" Text="Encoder Quality &amp; Engine" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                <StackPanel Grid.Row="5" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ComboBox x:Name="PresetCombo" Width="195" SelectionChanged="ManualVideoSetting_Changed">
+                                        <ComboBoxItem Content="Fast (Lowest Overhead)" Tag="fast" />
+                                        <ComboBoxItem Content="Balanced (Recommended)" Tag="balanced" />
+                                        <ComboBoxItem Content="Quality (Highest Sharpness)" Tag="quality" />
+                                    </ComboBox>
+                                    <TextBlock Text="Backend:" VerticalAlignment="Center" Margin="14,0,6,0" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    <ComboBox x:Name="BackendCombo" Width="210">
+                                        <ComboBoxItem Content="Auto (Best Hardware)" Tag="auto" />
+                                        <ComboBoxItem Content="NVIDIA NVENC" Tag="nvenc" />
+                                        <ComboBoxItem Content="AMD AMF" Tag="amf" />
+                                        <ComboBoxItem Content="Intel Quick Sync" Tag="qsv" />
+                                        <ComboBoxItem Content="Windows Media Foundation" Tag="media_foundation" />
+                                    </ComboBox>
+                                </StackPanel>
 
                                 <TextBlock Grid.Row="6" Grid.Column="0" Text="Keyframe Interval (sec)" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                <TextBox Grid.Row="6" Grid.Column="1" x:Name="KeyframeBox" Width="80" HorizontalAlignment="Left" VerticalAlignment="Center" Text="2" />
+                                <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBox x:Name="KeyframeBox" Width="70" Text="2" />
+                                    <TextBlock Text="2s recommended for fast scrubbing and instant clip slicing" Margin="12,0,0,0"
+                                               FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" />
+                                </StackPanel>
 
                                 <TextBlock Grid.Row="7" Grid.Column="0" Text="Capture Mouse Cursor" VerticalAlignment="Center" FontWeight="SemiBold" />
                                 <CheckBox Grid.Row="7" Grid.Column="1" x:Name="CaptureCursorCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Include cursor in recordings" />
@@ -206,90 +255,155 @@
             </TabItem>
 
             <!-- TAB 3: AUDIO -->
-            <TabItem Header="Audio (5-Track)">
+            <TabItem Header="Audio">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>
                         <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
                             <StackPanel>
-                                <CheckBox x:Name="AudioEnabledCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,14"
-                                          Content="Enable 5-track multi-track audio (Track 1: Full Mix, 2: Mic, 3: Game, 4: Voice, 5: Desktop)" />
+                                <CheckBox x:Name="AudioEnabledCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
+                                          Content="Enable audio recording" />
+                                <CheckBox x:Name="MultipleAudioTracksCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,14"
+                                          Content="Multiple Audio Tracks (save each source as an isolated editable track alongside Full Mix)" />
+
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="200" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <Grid.RowDefinitions>
-                                        <RowDefinition Height="44" />
-                                        <RowDefinition Height="44" />
-                                        <RowDefinition Height="40" />
+                                        <RowDefinition Height="42" />
+                                        <RowDefinition Height="42" />
+                                        <RowDefinition Height="42" />
+                                        <RowDefinition Height="42" />
+                                        <RowDefinition Height="42" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Microphone Device" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                    <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <ComboBox x:Name="MicDeviceCombo" Width="340" />
+                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Audio Capture Mode" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <ComboBox Grid.Row="0" Grid.Column="1" x:Name="AudioCaptureModeCombo" Width="400" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                              SelectionChanged="AudioCaptureModeCombo_SelectionChanged">
+                                        <ComboBoxItem Content="Split by Process (Game + Apps — Recommended)" Tag="split_by_process" />
+                                        <ComboBoxItem Content="All PC Audio (Single Output Device)" Tag="all_pc_audio" />
+                                    </ComboBox>
+
+                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Output Device" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ComboBox x:Name="OutputDeviceCombo" Width="400" />
+                                        <Slider x:Name="OutputGainSlider" Minimum="0" Maximum="2" Value="1" Width="110" Margin="14,0,0,0"
+                                                SmallChange="0.05" ValueChanged="GainSlider_Changed" ToolTip="Output volume in All PC Audio mode" />
+                                        <TextBlock x:Name="OutputGainText" Text="100%" VerticalAlignment="Center" Margin="8,0,0,0" Width="44" />
+                                    </StackPanel>
+
+                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Microphone Device" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ComboBox x:Name="MicDeviceCombo" Width="400" />
                                         <Button Content="Refresh" Style="{StaticResource SecondaryButtonStyle}" Margin="8,0,0,0" Click="RefreshAudio_Click" />
                                     </StackPanel>
 
-                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Audio Bitrate (AAC)" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                    <ComboBox Grid.Row="1" Grid.Column="1" x:Name="AudioBitrateCombo" Width="160" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                    <TextBlock Grid.Row="3" Grid.Column="0" Text="Audio Bitrate (AAC)" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <ComboBox Grid.Row="3" Grid.Column="1" x:Name="AudioBitrateCombo" Width="220" HorizontalAlignment="Left" VerticalAlignment="Center">
                                         <ComboBoxItem Content="128 kbps" Tag="128" />
-                                        <ComboBoxItem Content="192 kbps (Default)" Tag="192" />
+                                        <ComboBoxItem Content="192 kbps (Recommended)" Tag="192" />
                                         <ComboBoxItem Content="256 kbps" Tag="256" />
                                         <ComboBoxItem Content="320 kbps" Tag="320" />
                                     </ComboBox>
 
-                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Sonar Echo Guard" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                    <CheckBox Grid.Row="2" Grid.Column="1" x:Name="ExcludeSonarCheck" Style="{StaticResource SwitchCheckBoxStyle}"
-                                              Content="Exclude SteelSeriesSonar.exe playback stream from Desktop track" />
+                                    <TextBlock Grid.Row="4" Grid.Column="0" Text="Audio Sync Offset" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Slider x:Name="SyncOffsetSlider" Minimum="-500" Maximum="500" Value="0" Width="220"
+                                                IsSnapToTickEnabled="True" TickFrequency="5" ValueChanged="SyncOffsetSlider_ValueChanged" />
+                                        <TextBlock x:Name="SyncOffsetText" Text="0 ms" FontWeight="Bold" VerticalAlignment="Center" Margin="10,0,10,0" Width="62" />
+                                        <Button Content="Reset" Style="{StaticResource SecondaryButtonStyle}" Padding="10,4" FontSize="11.5" Click="ResetSyncOffset_Click" />
+                                    </StackPanel>
                                 </Grid>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
                             <StackPanel>
-                                <TextBlock Text="Per-Track Capture &amp; Track 1 Mix Gain" FontSize="14.5" FontWeight="Bold" Margin="0,0,0,10" />
-                                <Grid>
+                                <TextBlock Text="Microphone Volume &amp; Processing" FontSize="14.5" FontWeight="Bold" Margin="0,0,0,10" />
+                                <Grid Margin="0,0,0,10">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="220" />
                                         <ColumnDefinition Width="220" />
                                         <ColumnDefinition Width="60" />
                                     </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="38" />
-                                        <RowDefinition Height="38" />
-                                        <RowDefinition Height="38" />
-                                        <RowDefinition Height="38" />
-                                    </Grid.RowDefinitions>
-
-                                    <CheckBox Grid.Row="0" Grid.Column="0" x:Name="RecMicCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Track 2: Microphone" />
-                                    <Slider Grid.Row="0" Grid.Column="1" x:Name="MicGainSlider" Minimum="0" Maximum="2" Value="1" SmallChange="0.05" ValueChanged="GainSlider_Changed" />
-                                    <TextBlock Grid.Row="0" Grid.Column="2" x:Name="MicGainText" Text="100%" VerticalAlignment="Center" Margin="10,0,0,0" />
-
-                                    <CheckBox Grid.Row="1" Grid.Column="0" x:Name="RecGameCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Track 3: Game Audio" />
-                                    <Slider Grid.Row="1" Grid.Column="1" x:Name="GameGainSlider" Minimum="0" Maximum="2" Value="1" SmallChange="0.05" ValueChanged="GainSlider_Changed" />
-                                    <TextBlock Grid.Row="1" Grid.Column="2" x:Name="GameGainText" Text="100%" VerticalAlignment="Center" Margin="10,0,0,0" />
-
-                                    <CheckBox Grid.Row="2" Grid.Column="0" x:Name="RecVoiceCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Track 4: Voice Apps" />
-                                    <Slider Grid.Row="2" Grid.Column="1" x:Name="VoiceGainSlider" Minimum="0" Maximum="2" Value="1" SmallChange="0.05" ValueChanged="GainSlider_Changed" />
-                                    <TextBlock Grid.Row="2" Grid.Column="2" x:Name="VoiceGainText" Text="100%" VerticalAlignment="Center" Margin="10,0,0,0" />
-
-                                    <CheckBox Grid.Row="3" Grid.Column="0" x:Name="RecDesktopCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Track 5: Desktop / Music" />
-                                    <Slider Grid.Row="3" Grid.Column="1" x:Name="DesktopGainSlider" Minimum="0" Maximum="2" Value="1" SmallChange="0.05" ValueChanged="GainSlider_Changed" />
-                                    <TextBlock Grid.Row="3" Grid.Column="2" x:Name="DesktopGainText" Text="100%" VerticalAlignment="Center" Margin="10,0,0,0" />
+                                    <CheckBox Grid.Column="0" x:Name="RecMicCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Record Microphone" />
+                                    <Slider Grid.Column="1" x:Name="MicGainSlider" Minimum="0" Maximum="2" Value="1" SmallChange="0.05" ValueChanged="GainSlider_Changed" />
+                                    <TextBlock Grid.Column="2" x:Name="MicGainText" Text="100%" VerticalAlignment="Center" Margin="10,0,0,0" />
                                 </Grid>
+
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,10">
+                                    <CheckBox x:Name="MicNoiseGateCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Mic Noise Gate" Width="220"
+                                              Checked="MicNoiseGateCheck_Changed" Unchecked="MicNoiseGateCheck_Changed" />
+                                    <TextBlock Text="Threshold:" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    <Slider x:Name="MicNoiseGateSlider" Minimum="-80" Maximum="-10" Value="-50" Width="190"
+                                            IsSnapToTickEnabled="True" TickFrequency="1" ValueChanged="MicNoiseGateSlider_ValueChanged" />
+                                    <TextBlock x:Name="MicNoiseGateText" Text="-50 dB" FontWeight="Bold" VerticalAlignment="Center" Margin="10,0,0,0" Width="56" />
+                                </StackPanel>
+
+                                <CheckBox x:Name="MicNoiseSuppressionCheck" Style="{StaticResource SwitchCheckBoxStyle}"
+                                          Content="Mic Noise Suppression (reduces background fan/room noise with 0 ms A/V lag)" />
                             </StackPanel>
                         </Border>
 
-                        <Border Style="{StaticResource CardBorderStyle}">
+                        <Border x:Name="SplitSourcesCard" Style="{StaticResource CardBorderStyle}">
                             <StackPanel>
-                                <TextBlock Text="Track 4 Voice Applications" FontSize="14.5" FontWeight="Bold" Margin="0,0,0,8" />
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                                    <TextBox x:Name="AddVoiceAppBox" Width="240" ToolTip="Executable name, e.g. TeamSpeak.exe" />
-                                    <Button Content="Add Voice App" Style="{StaticResource SecondaryButtonStyle}" Margin="8,0,0,0" Click="AddVoiceApp_Click" />
-                                    <Button Content="Remove Selected" Style="{StaticResource SecondaryButtonStyle}" Margin="8,0,0,0" Click="RemoveVoiceApp_Click" />
+                                <DockPanel Margin="0,0,0,10" LastChildFill="False">
+                                    <TextBlock Text="Split-by-Process Audio Sources" FontSize="14.5" FontWeight="Bold" DockPanel.Dock="Left" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SplitModeHintText" Text="Game + each enabled app gets its own volume and isolated track"
+                                               FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" DockPanel.Dock="Right" VerticalAlignment="Center" />
+                                </DockPanel>
+
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="220" />
+                                        <ColumnDefinition Width="220" />
+                                        <ColumnDefinition Width="60" />
+                                    </Grid.ColumnDefinitions>
+                                    <CheckBox Grid.Column="0" x:Name="RecGameCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Game Audio (Auto-Detected)" />
+                                    <Slider Grid.Column="1" x:Name="GameGainSlider" Minimum="0" Maximum="2" Value="1" SmallChange="0.05" ValueChanged="GainSlider_Changed" />
+                                    <TextBlock Grid.Column="2" x:Name="GameGainText" Text="100%" VerticalAlignment="Center" Margin="10,0,0,0" />
+                                </Grid>
+
+                                <ItemsControl x:Name="AppSourcesList" Margin="0,2,0,10">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid Margin="0,4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="220" />
+                                                    <ColumnDefinition Width="220" />
+                                                    <ColumnDefinition Width="60" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <CheckBox Grid.Column="0" IsChecked="{Binding Enabled, Mode=TwoWay}"
+                                                          Style="{StaticResource SwitchCheckBoxStyle}" Content="{Binding Executable}" />
+                                                <Slider Grid.Column="1" Minimum="0" Maximum="2" Value="{Binding Volume, Mode=TwoWay}" SmallChange="0.05" />
+                                                <TextBlock Grid.Column="2" Text="{Binding VolumePercentText}" VerticalAlignment="Center" Margin="10,0,0,0" />
+                                                <Button Grid.Column="3" Content="Remove" Style="{StaticResource SecondaryButtonStyle}"
+                                                        Padding="10,3" FontSize="11" Margin="8,0,0,0" Tag="{Binding}" Click="RemoveAppSource_Click" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                    <TextBox x:Name="AddAppSourceBox" Width="240" ToolTip="Executable name, e.g. Discord.exe or Spotify.exe" />
+                                    <Button Content="+ Add App Source" Style="{StaticResource SecondaryButtonStyle}" Margin="8,0,0,0" Click="AddAppSource_Click" />
                                 </StackPanel>
-                                <ListBox x:Name="VoiceAppsList" Height="96" Background="{StaticResource BgInputBrush}"
-                                         Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderCrispBrush}" />
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="220" />
+                                        <ColumnDefinition Width="220" />
+                                        <ColumnDefinition Width="60" />
+                                    </Grid.ColumnDefinitions>
+                                    <CheckBox Grid.Column="0" x:Name="RecDesktopCheck" Style="{StaticResource SwitchCheckBoxStyle}" Content="Other Desktop Audio" />
+                                    <Slider Grid.Column="1" x:Name="DesktopGainSlider" Minimum="0" Maximum="2" Value="1" SmallChange="0.05" ValueChanged="GainSlider_Changed" />
+                                    <TextBlock Grid.Column="2" x:Name="DesktopGainText" Text="100%" VerticalAlignment="Center" Margin="10,0,0,0" />
+                                </Grid>
+
+                                <CheckBox x:Name="ExcludeSonarCheck" Style="{StaticResource SwitchCheckBoxStyle}"
+                                          Content="Sonar Echo Guard — exclude SteelSeriesSonar.exe playback stream" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
