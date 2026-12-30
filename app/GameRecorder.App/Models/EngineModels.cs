@@ -557,10 +557,10 @@ public sealed class VideoQualityConfigDto
     public string EncoderBackend { get; set; } = "auto";
 
     [JsonPropertyName("rate_control")]
-    public RateControlDto RateControl { get; set; } = new() { Mode = "vbr", TargetKbps = 15000, MaxKbps = 22500 };
+    public RateControlDto RateControl { get; set; } = new() { Mode = "cq_vbr", Cq = 19, MaxBitrateKbps = 50000 };
 
     [JsonPropertyName("preset")]
-    public string Preset { get; set; } = "balanced";
+    public string Preset { get; set; } = "quality";
 
     [JsonPropertyName("capture_method")]
     public string CaptureMethod { get; set; } = "auto";

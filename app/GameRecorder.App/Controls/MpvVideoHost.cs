@@ -16,6 +16,8 @@ public sealed class MpvVideoHost : HwndHost
     private const int WmLButtonUp = 0x0202;
     private const int WmKeyDown = 0x0100;
     private const int VkEscape = 0x1B;
+    private const int WmPaint = 0x000F;
+    private const int EmptyViewerColorRef = 0x0E0A09;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateWindowExW(
@@ -37,6 +39,34 @@ public sealed class MpvVideoHost : HwndHost
 
     [DllImport("user32.dll")]
     private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PaintStruct
+    {
+        public IntPtr Hdc;
+        public int Erase;
+        public int Left, Top, Right, Bottom;
+        public int Restore;
+        public int IncUpdate;
+        public long Reserved0, Reserved1, Reserved2, Reserved3;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr BeginPaint(IntPtr hwnd, out PaintStruct ps);
+
+    [DllImport("user32.dll")]
+    private static extern bool EndPaint(IntPtr hwnd, in PaintStruct ps);
+
+    [DllImport("user32.dll")]
+    private static extern int FillRect(IntPtr hdc, in NativeRect rect, IntPtr brush);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativeRect(int Left, int Top, int Right, int Bottom);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateSolidBrush(int colorRef);
+
+    private static readonly IntPtr EmptyViewerBrush = CreateSolidBrush(EmptyViewerColorRef);
 
     private IntPtr _childHwnd;
     private IntPtr _mpv;
@@ -92,6 +122,20 @@ public sealed class MpvVideoHost : HwndHost
             _filterHooked = true;
         }
         return new HandleRef(this, _childHwnd);
+    }
+
+    protected override IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        // A static control paints itself near-white until mpv opens its video window.
+        if (msg == WmPaint)
+        {
+            var hdc = BeginPaint(hwnd, out var ps);
+            FillRect(hdc, new NativeRect(ps.Left, ps.Top, ps.Right, ps.Bottom), EmptyViewerBrush);
+            EndPaint(hwnd, ps);
+            handled = true;
+            return IntPtr.Zero;
+        }
+        return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
     }
 
     private bool IsVideoHwnd(IntPtr hwnd) =>

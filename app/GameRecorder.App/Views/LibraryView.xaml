@@ -77,9 +77,18 @@
                             <Button Grid.Column="1" Content="{Binding PinButtonText}" Style="{StaticResource GhostButtonStyle}"
                                     Padding="6,3" FontSize="11" Margin="0,0,2,0"
                                     Click="Pin_Click" Tag="{Binding Entry}" ToolTip="Pin so auto-cleanup keeps it" />
-                            <Button Grid.Column="2" Content="Dir" Style="{StaticResource GhostButtonStyle}"
-                                    Padding="6,3" FontSize="11" Margin="0,0,2,0"
-                                    Click="RevealFile_Click" Tag="{Binding Entry}" ToolTip="Show in file manager" />
+                            <Button Grid.Column="2" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="6,3" Margin="0,0,2,0"
+                                    Click="RevealFile_Click" Tag="{Binding Entry}" ToolTip="Show in folder"
+                                    AutomationProperties.Name="Show in folder">
+                                <Viewbox Width="14" Height="14" Stretch="Uniform">
+                                    <Canvas Width="16" Height="16">
+                                        <Path Data="M 1.8,12 V 4 A 1.2,1.2 0 0 1 3,2.8 H 6 L 7.8,4.8 H 13 A 1.2,1.2 0 0 1 14.2,6 V 12 A 1.2,1.2 0 0 1 13,13.2 H 3 A 1.2,1.2 0 0 1 1.8,12 Z"
+                                              Stroke="{StaticResource TextSecondaryBrush}" StrokeThickness="1.5"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
                             <Button Grid.Column="3" Content="Delete" Style="{StaticResource GhostButtonStyle}"
                                     Padding="6,3" FontSize="11"
                                     Click="Delete_Click" Tag="{Binding Entry}" ToolTip="Delete recording" />

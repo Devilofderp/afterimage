@@ -5,17 +5,18 @@ use chrono::Local;
 use parking_lot::Mutex;
 use recorder_audio::{enumerate_capture_devices, enumerate_render_devices};
 use recorder_capture::{
-    current_pressed_key_mask, ensure_winrt_initialized, enumerate_gpu_adapters, GpuContext,
+    ensure_winrt_initialized, enumerate_gpu_adapters, should_show_on_screen_overlay, GpuContext,
     OnScreenKeyboardWindow, RawInputKeyTracker,
 };
 use recorder_core::{
     clips_dir, default_database_path, default_engine_log_path, default_thumbnails_dir,
-    enumerate_monitors, enumerate_windows, format_clip_filename, migrate_legacy_data_dir_if_needed,
-    sessions_dir, KeyboardOverlayStyle, RecorderConfig,
+    enumerate_monitors, enumerate_windows, find_monitor_for_window, format_clip_filename,
+    migrate_legacy_data_dir_if_needed, sessions_dir, DesktopTarget, KeyboardOverlayConfig, KeyboardOverlayStyle,
+    Rect, RecorderConfig,
 };
 use recorder_engine::{
     enforce_storage_cleanup, ensure_storage_writable, is_start_with_windows_enabled,
-    play_clip_saved_chime, set_start_with_windows, write_clip_snapshot, AutoRecorder,
+    play_clip_saved_chime, set_start_with_windows, write_clip_snapshot, AutoRecorder, DesiredTarget,
     GlobalHotkeyManager, IpcResponse, IpcServer, NewRecordingEntry, PendingIpcCall, RecorderDb,
     RecordingKind, SharedReplayBuffer, SystemEvent, SystemEventWatcher, TrayCommand,
     TrayController, TrayIconState, TrayVisualState, MIN_REQUIRED_FREE_BYTES,
@@ -31,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenEventW, SetEvent, SetPriorityClass,
     ABOVE_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE,
@@ -855,6 +856,35 @@ fn handle_ipc_call(
     let _ = call.reply_tx.send(resp);
 }
 
+fn desired_hud_state(auto: &AutoRecorder) -> (KeyboardOverlayConfig, bool, Rect) {
+    let cfg = auto.config();
+    let is_game = matches!(auto.current_target(), DesiredTarget::Game(_));
+    let mut bounds = Rect::default();
+    if should_show_on_screen_overlay(&cfg.keyboard_overlay, is_game) {
+        let monitor = match auto.current_target() {
+            DesiredTarget::Game(g) => find_monitor_for_window(HWND(g.hwnd_raw as *mut _)).ok(),
+            other => {
+                // Same precedence the capture source uses for desktop recordings.
+                let device = match (&cfg.recording.desktop_target, other) {
+                    (DesktopTarget::Primary, _) if cfg.video.preferred_monitor.is_some() => {
+                        cfg.video.preferred_monitor.as_ref()
+                    }
+                    (_, DesiredTarget::Desktop { monitor_device }) => monitor_device.as_ref(),
+                    _ => None,
+                };
+                enumerate_monitors().ok().and_then(|mons| {
+                    mons.iter()
+                        .find(|m| Some(&m.device_name) == device)
+                        .or_else(|| mons.iter().find(|m| m.is_primary))
+                        .cloned()
+                })
+            }
+        };
+        bounds = monitor.map(|m| m.bounds).unwrap_or_default();
+    }
+    (cfg.keyboard_overlay.clone(), is_game, bounds)
+}
+
 fn main() -> Result<()> {
     init_tracing();
     ensure_winrt_initialized();
@@ -897,16 +927,7 @@ fn main() -> Result<()> {
     let ipc = IpcServer::start(Arc::clone(&fast_status));
 
     let mut auto = AutoRecorder::new(cfg, db);
-    let mut last_hud_key_mask = u64::MAX;
-    let mut last_hud_game_active = false;
-    let mut last_hud_master = false;
-    let mut last_hud_show = false;
-    let mut last_hud_style = auto.config().keyboard_overlay.style;
-    let mut last_hud_disable_desk = auto.config().keyboard_overlay.disable_in_desktop_mode;
-    let mut last_hud_pos_x = auto.config().keyboard_overlay.position_x_pct.to_bits();
-    let mut last_hud_pos_y = auto.config().keyboard_overlay.position_y_pct.to_bits();
-    let mut last_hud_scale = auto.config().keyboard_overlay.scale.to_bits();
-    let mut last_hud_opacity = auto.config().keyboard_overlay.opacity.to_bits();
+    let mut last_hud: Option<(KeyboardOverlayConfig, bool, Rect)> = None;
     let (clip_done_tx, clip_done_rx): (Sender<ClipCompletedMsg>, Receiver<ClipCompletedMsg>) =
         mpsc::channel();
     let (thumb_done_tx, thumb_done_rx): (Sender<(PathBuf, PathBuf)>, Receiver<(PathBuf, PathBuf)>) =
@@ -1056,41 +1077,13 @@ fn main() -> Result<()> {
             );
         }
 
-        {
-            let kcfg = &auto.config().keyboard_overlay;
-            let key_mask = current_pressed_key_mask();
-            let is_game = matches!(auto.current_target(), recorder_engine::DesiredTarget::Game(_));
-            let pos_x = kcfg.position_x_pct.to_bits();
-            let pos_y = kcfg.position_y_pct.to_bits();
-            let scale = kcfg.scale.to_bits();
-            let opacity = kcfg.opacity.to_bits();
-            if key_mask != last_hud_key_mask
-                || is_game != last_hud_game_active
-                || kcfg.burn_into_recording != last_hud_master
-                || kcfg.show_on_screen != last_hud_show
-                || kcfg.style != last_hud_style
-                || kcfg.disable_in_desktop_mode != last_hud_disable_desk
-                || pos_x != last_hud_pos_x
-                || pos_y != last_hud_pos_y
-                || scale != last_hud_scale
-                || opacity != last_hud_opacity
-            {
-                last_hud_key_mask = key_mask;
-                last_hud_game_active = is_game;
-                last_hud_master = kcfg.burn_into_recording;
-                last_hud_show = kcfg.show_on_screen;
-                last_hud_style = kcfg.style;
-                last_hud_disable_desk = kcfg.disable_in_desktop_mode;
-                last_hud_pos_x = pos_x;
-                last_hud_pos_y = pos_y;
-                last_hud_scale = scale;
-                last_hud_opacity = opacity;
-                keyboard_hud.update(kcfg, is_game);
-            }
-        }
-
         if last_status_pub.elapsed() >= Duration::from_millis(100) {
             last_status_pub = Instant::now();
+            let hud = desired_hud_state(&auto);
+            if last_hud.as_ref() != Some(&hud) {
+                keyboard_hud.update(&hud.0, hud.1, hud.2);
+                last_hud = Some(hud);
+            }
             let rb = replay.stats();
             let snap = auto.status_snapshot(
                 rb.buffered_secs,

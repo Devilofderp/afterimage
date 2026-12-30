@@ -499,6 +499,9 @@ impl CapturePipeline {
             )
             .ok();
         }
+        if let Some(comp) = self.overlay_compositor.as_mut() {
+            comp.request_overlay(&cfg, current_pressed_key_mask());
+        }
         self.keyboard_overlay_cfg = cfg;
     }
 
@@ -730,6 +733,7 @@ impl CapturePipeline {
                 .ok();
             }
             if let Some(comp) = self.overlay_compositor.as_mut() {
+                comp.request_overlay(&self.keyboard_overlay_cfg, current_pressed_key_mask());
                 let comp_tex = comp.composite_texture().clone();
                 self.scaler.copy_or_scale_to_bgra(
                     &self.gpu,
@@ -741,11 +745,7 @@ impl CapturePipeline {
                 )?;
                 {
                     let _lock = self.hw_device.lock();
-                    comp.draw_overlay_onto_composite(
-                        &self.gpu,
-                        &self.keyboard_overlay_cfg,
-                        current_pressed_key_mask(),
-                    )?;
+                    comp.draw_overlay_onto_composite(&self.gpu, &self.keyboard_overlay_cfg)?;
                     unsafe {
                         self.gpu.context.CopyResource(&handoff_slot.texture, &comp_tex);
                     }
@@ -1680,7 +1680,7 @@ mod tests {
                 scale: 1.0,
                 opacity: 0.95,
             });
-            pipe.record_for(Duration::from_millis(400)).unwrap();
+            pipe.record_for(Duration::from_millis(1400)).unwrap();
             let summary = pipe.finish().unwrap();
             assert!(
                 summary.metrics.dropped_frames <= 1,
@@ -1704,7 +1704,7 @@ mod tests {
                 scale: 1.0,
                 opacity: 0.95,
             });
-            pipe.record_for(Duration::from_millis(400)).unwrap();
+            pipe.record_for(Duration::from_millis(1400)).unwrap();
             let _ = pipe.finish().unwrap();
         }
 
@@ -1712,8 +1712,9 @@ mod tests {
         stop.store(true, Ordering::Release);
         let _ = wnd_thread.join();
 
-        generate_thumbnail_bmp_at_fraction(&mkv_on, &bmp_on, 320, 180, 0.5, 0.0).unwrap();
-        generate_thumbnail_bmp_at_fraction(&mkv_off, &bmp_off, 320, 180, 0.5, 0.0).unwrap();
+        // Past the 1 s keyframe: the first overlay image lands a few frames into the recording.
+        generate_thumbnail_bmp_at_fraction(&mkv_on, &bmp_on, 320, 180, 0.9, 0.0).unwrap();
+        generate_thumbnail_bmp_at_fraction(&mkv_off, &bmp_off, 320, 180, 0.9, 0.0).unwrap();
 
         let count_crimson_and_dark_in_overlay_roi = |bmp_path: &Path| -> (usize, usize) {
             let bytes = std::fs::read(bmp_path).unwrap();

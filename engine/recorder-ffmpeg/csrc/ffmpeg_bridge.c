@@ -190,6 +190,8 @@ static int configure_encoder_options(
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
         /* Stay off CUDA/3D shaders (spatial-aq=0, multipass=disabled) and pipeline async surfaces/delay to avoid game GPU stalls. */
         av_opt_set(ctx->priv_data, "spatial-aq", "0", 0);
+        av_opt_set(ctx->priv_data, "temporal-aq", "0", 0);
+        av_opt_set(ctx->priv_data, "rc-lookahead", "0", 0);
         av_opt_set(ctx->priv_data, "multipass", "disabled", 0);
         snprintf(num_buf, sizeof(num_buf), "%u", surfaces);
         av_opt_set(ctx->priv_data, "surfaces", num_buf, 0);

@@ -198,9 +198,9 @@ public partial class SettingsView : UserControl
             BitrateMbpsBox.Text = mbps.ToString();
             _updatingBitrateControls = false;
 
-            QpSlider.Value = c.Video.RateControl.Qp ?? c.Video.RateControl.Cq ?? 21;
+            QpSlider.Value = c.Video.RateControl.Qp ?? c.Video.RateControl.Cq ?? 19;
             QpValueText.Text = ((int)QpSlider.Value).ToString();
-            uint cqPeakKbps = c.Video.RateControl.MaxBitrateKbps ?? 25000;
+            uint cqPeakKbps = c.Video.RateControl.MaxBitrateKbps ?? 50000;
             CqPeakMbpsBox.Text = Math.Clamp((int)Math.Round(cqPeakKbps / 1000.0), 2, 120).ToString();
             UpdateRateControlPanels();
 
@@ -343,18 +343,18 @@ public partial class SettingsView : UserControl
         c.Video.Fps = uint.TryParse(GetSelectedTag(FpsCombo), out uint fps) ? fps : 60;
         c.Video.Codec = GetSelectedTag(CodecCombo) ?? "hevc";
         c.Video.EncoderBackend = GetSelectedTag(BackendCombo) ?? "auto";
-        c.Video.Preset = GetSelectedTag(PresetCombo) ?? "balanced";
+        c.Video.Preset = GetSelectedTag(PresetCombo) ?? "quality";
         c.Video.KeyframeIntervalSecs = uint.TryParse(KeyframeBox.Text, out uint kf) && kf >= 1 ? kf : 2;
         c.Video.CaptureCursor = CaptureCursorCheck.IsChecked == true;
 
-        var rcMode = GetSelectedTag(RateControlCombo) ?? "vbr";
+        var rcMode = GetSelectedTag(RateControlCombo) ?? "cq_vbr";
         uint qp = (uint)Math.Round(QpSlider.Value);
         uint mbps = uint.TryParse(BitrateMbpsBox.Text, out uint bm)
             ? Math.Clamp(bm, 1u, 150u)
             : (uint)Math.Clamp((int)Math.Round(BitrateMbpsSlider.Value), 1, 150);
         uint targetKbps = mbps * 1000u;
         uint maxVbrKbps = targetKbps + (targetKbps / 2u);
-        uint cqPeakKbps = uint.TryParse(CqPeakMbpsBox.Text, out uint cm) ? Math.Clamp(cm, 2u, 150u) * 1000u : 25000u;
+        uint cqPeakKbps = uint.TryParse(CqPeakMbpsBox.Text, out uint cm) ? Math.Clamp(cm, 2u, 150u) * 1000u : 50000u;
 
         c.Video.RateControl = rcMode switch
         {
@@ -606,17 +606,15 @@ public partial class SettingsView : UserControl
                     CustomWidthBox.Text = "1920";
                     CustomHeightBox.Text = "1080";
                     SelectComboByTag(FpsCombo, "60");
-                    SelectComboByTag(RateControlCombo, "vbr");
-                    SetBitrateMbps(15);
-                    SelectComboByTag(PresetCombo, "balanced");
+                    SetCqVbr(19, 50);
+                    SelectComboByTag(PresetCombo, "quality");
                     break;
                 case "ultra":
                     SelectComboByTag(ResolutionCombo, "1920x1080");
                     CustomWidthBox.Text = "1920";
                     CustomHeightBox.Text = "1080";
                     SelectComboByTag(FpsCombo, "60");
-                    SelectComboByTag(RateControlCombo, "vbr");
-                    SetBitrateMbps(25);
+                    SetCqVbr(17, 65);
                     SelectComboByTag(PresetCombo, "quality");
                     break;
             }
@@ -627,6 +625,13 @@ public partial class SettingsView : UserControl
         {
             _applyingPreset = false;
         }
+    }
+
+    private void SetCqVbr(int cq, int peakMbps)
+    {
+        SelectComboByTag(RateControlCombo, "cq_vbr");
+        QpSlider.Value = cq;
+        CqPeakMbpsBox.Text = peakMbps.ToString();
     }
 
     private void SetBitrateMbps(int mbps)
@@ -721,6 +726,7 @@ public partial class SettingsView : UserControl
     private void QpSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (QpValueText != null) QpValueText.Text = ((int)Math.Round(e.NewValue)).ToString();
+        MarkVideoPresetCustom();
     }
 
     private void RamCapSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)

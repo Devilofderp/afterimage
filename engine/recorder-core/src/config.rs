@@ -123,11 +123,8 @@ impl Default for VideoQualityConfig {
             fps: 60,
             codec: VideoCodec::Hevc,
             encoder_backend: EncoderBackend::Auto,
-            rate_control: RateControl::Vbr {
-                target_kbps: 15_000,
-                max_kbps: 22_500,
-            },
-            preset: EncoderPreset::Balanced,
+            rate_control: RateControl::default(),
+            preset: EncoderPreset::Quality,
             capture_method: CaptureMethod::Auto,
             gpu_adapter: None,
             preferred_monitor: None,
@@ -473,7 +470,7 @@ impl KeyboardOverlayStyle {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyboardOverlayConfig {
     pub show_on_screen: bool,
@@ -594,12 +591,14 @@ mod tests {
         assert_eq!(cfg.video.codec, VideoCodec::Hevc);
         assert_eq!(
             cfg.video.rate_control,
-            RateControl::Vbr {
-                target_kbps: 15_000,
-                max_kbps: 22_500,
+            RateControl::CqVbr {
+                cq: 19,
+                max_bitrate_kbps: Some(50_000),
             }
         );
         assert_eq!(cfg.video.quality_preset, VideoQualityPreset::High);
+        assert_eq!(cfg.video.preset, EncoderPreset::Quality);
+        assert_eq!(cfg.video.preset.nvenc_preset_name(), "p6");
         assert_eq!(cfg.video.capture_method, CaptureMethod::Auto);
         assert_eq!(cfg.storage.max_storage_gb, 300);
         assert!(cfg.storage.auto_delete_oldest_sessions);

@@ -6,18 +6,19 @@ use recorder_audio::{
     enumerate_render_devices, snapshot_process_tree, AudioTrackId, AUDIO_SAMPLE_RATE,
 };
 use recorder_capture::{
-    ensure_winrt_initialized, CapturePipeline, CaptureSourceSpec, GpuContext, PipelineSummary,
-    WgcCaptureOptions, WgcCaptureSession,
+    ensure_winrt_initialized, set_synthetic_key_mask_for_test, CapturePipeline, CaptureSourceSpec, GpuContext,
+    PipelineSummary, WgcCaptureOptions, WgcCaptureSession,
 };
 use recorder_core::display::virtual_desktop_bounds;
 use recorder_core::{
     default_config_path, default_recordings_dir, enumerate_monitors, enumerate_windows,
     find_window_by_title_substring, format_session_filename, get_window_extended_bounds,
-    AudioConfig, CaptureMethod, EncoderBackend, OverlayIncludeStrategy, RateControl,
+    AudioConfig, CaptureMethod, EncoderBackend, EncoderPreset, KeyboardOverlayConfig,
+    OverlayIncludeStrategy, RateControl,
     RecorderConfig, VideoCodec, VideoQualityConfig,
 };
 use recorder_ffmpeg::FfmpegHwDevice;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use test_harness::{CapturedRegion, Rgb, TestWindowHandle, TestWindowPattern};
 use tracing_subscriber::EnvFilter;
@@ -33,7 +34,7 @@ fn init_tracing() {
 
 fn print_usage() {
     println!(
-        "recorder-cli (Phase 1 Capture Proof)\n\
+        "recorder-cli\n\
          \n\
          Subcommands:\n\
            probe                        Inspect GPU, monitors, portable paths, and hardware encoders\n\
@@ -49,12 +50,15 @@ fn print_usage() {
              --width <px> --height <px> Output size (default: 1920x1080)\n\
              --fps <n>                  Capture FPS (default: 60)\n\
              --codec h264|hevc|av1      Requested codec (default: hevc; >4096 enforces hevc)\n\
-             --bitrate <mbps>           Target VBR bitrate in Mbps (default: 15)\n\
+             --bitrate <mbps>           Target VBR bitrate in Mbps (overrides CQ-VBR)\n\
              --cqp <0..51>              Constant QP value (overrides VBR)\n\
+             --cq <0..51> --peak <mbps> CQ-VBR quality and peak bitrate (default: 19 / 50)\n\
+             --preset fast|balanced|quality  Encoder preset (default: quality)\n\
              --capture auto|wgc|dxgi    Capture backend (default: auto)\n\
              --audio on|off             Multi-track WASAPI AAC audio (default: on)\n\
              --mic-dsp on|off           Enable mic noise gate (-50 dB) + noise suppression (default: off)\n\
              --overlays exclude|secondary|cropped|auto (default: exclude)\n\
+             --key-churn                Burn in the overlay while its keys change every 40 ms\n\
              --border on|off            Windows yellow capture border (default: off)\n\
            verify-border [--output-dir <dir>]\n\
            verify-overlays [--output-dir <dir>]\n\
@@ -64,7 +68,7 @@ fn print_usage() {
            verify-auto [--output-dir <dir>]\n\
            verify-clips [--output-dir <dir>]\n\
            verify-export --input <path> --output <path.mp4> --start <sec> --end <sec>\n\
-           verify-keyboard [--output-dir <dir>]"
+           verify-keyboard [--output-dir <dir>] [--stills-only]"
     );
 }
 
@@ -104,6 +108,10 @@ fn print_summary(summary: &PipelineSummary) {
         summary.metrics.p99_frame_work_ms,
         summary.metrics.max_frame_work_ms,
         1000.0 / summary.fps as f64
+    );
+    println!(
+        "Encode Stage:      avg={:.3} ms  max={:.3} ms",
+        summary.metrics.avg_stages.encode_ms, summary.metrics.max_stages.encode_ms
     );
     println!(
         "Process Overhead:  CPU={:.2}%  PeakWS={:.1} MB  PeakPrivate={:.1} MB",
@@ -264,8 +272,20 @@ fn cmd_record(args: &[String]) -> Result<()> {
     } else if let Some(cqp_s) = find_arg(args, "--cqp") {
         let qp: u32 = cqp_s.parse()?;
         RateControl::Cqp { qp }
+    } else if let Some(cq_s) = find_arg(args, "--cq") {
+        let peak: u32 = find_arg(args, "--peak").as_deref().unwrap_or("50").parse()?;
+        RateControl::CqVbr {
+            cq: cq_s.parse()?,
+            max_bitrate_kbps: Some(peak.clamp(1, 200) * 1000),
+        }
     } else {
         RateControl::default()
+    };
+    let preset = match find_arg(args, "--preset").as_deref() {
+        Some("fast") => EncoderPreset::Fast,
+        Some("balanced") => EncoderPreset::Balanced,
+        None | Some("quality") => EncoderPreset::Quality,
+        Some(other) => return Err(anyhow!("Unsupported --preset '{}'", other)),
     };
     let capture_method = match find_arg(args, "--capture").as_deref().unwrap_or("auto") {
         "wgc" => CaptureMethod::Wgc,
@@ -370,6 +390,7 @@ fn cmd_record(args: &[String]) -> Result<()> {
         codec,
         encoder_backend: EncoderBackend::Auto,
         rate_control,
+        preset,
         capture_method,
         ..Default::default()
     };
@@ -414,6 +435,21 @@ fn cmd_record(args: &[String]) -> Result<()> {
     )?;
     if let Some(diag) = pipeline.active_diagnostics() {
         println!("WGC Diagnostics: {:?}", diag);
+    }
+    let key_churn = args.iter().any(|a| a == "--key-churn");
+    if key_churn {
+        pipeline.set_keyboard_overlay_config(KeyboardOverlayConfig {
+            burn_into_recording: true,
+            disable_in_desktop_mode: false,
+            ..Default::default()
+        });
+        std::thread::spawn(|| {
+            for step in 0u64.. {
+                let mask = step.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 45;
+                set_synthetic_key_mask_for_test(mask);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
     }
     pipeline.record_for(Duration::from_secs_f64(duration_secs))?;
     let summary = pipeline.finish()?;
@@ -1221,19 +1257,90 @@ fn cmd_verify_export(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn write_overlay_stills(out_dir: &Path) -> Result<()> {
+    use recorder_capture::{
+        OverlayFrameKey, OverlayRenderer, KEY_BIT_LMB, KEY_BIT_M4, KEY_BIT_M5, KEY_BIT_MMB,
+        KEY_BIT_RMB, KEY_BIT_SCROLL_DOWN, KEY_BIT_SCROLL_UP, KEY_BIT_SHIFT, KEY_BIT_SPACE,
+        KEY_BIT_W,
+    };
+    use recorder_core::KeyboardOverlayStyle;
+
+    let mut renderer = OverlayRenderer::new()?;
+    for (style, style_name) in [
+        (KeyboardOverlayStyle::ObsidianCrimson, "obsidian"),
+        (KeyboardOverlayStyle::MinimalGlass, "glass"),
+        (KeyboardOverlayStyle::CompactKeys, "compact"),
+    ] {
+        for (state, mask) in [
+            ("idle", 0),
+            (
+                "attack",
+                KEY_BIT_W | KEY_BIT_SHIFT | KEY_BIT_LMB | KEY_BIT_M4 | KEY_BIT_SCROLL_UP,
+            ),
+            (
+                "aim",
+                KEY_BIT_SPACE | KEY_BIT_RMB | KEY_BIT_M5 | KEY_BIT_MMB | KEY_BIT_SCROLL_DOWN,
+            ),
+        ] {
+            let cfg = KeyboardOverlayConfig {
+                style,
+                ..Default::default()
+            };
+            let t0 = std::time::Instant::now();
+            renderer.render(OverlayFrameKey::new(&cfg, mask))?;
+            println!(
+                "  {}_{}: redraw {:.2} ms",
+                style_name,
+                state,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            let (w, h, px) = renderer.image().ok_or_else(|| anyhow!("No overlay image"))?;
+
+            // Dark-to-bright backdrop shows legibility over any scene.
+            let mut bmp = Vec::with_capacity(54 + px.len());
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&(54 + px.len() as u32).to_le_bytes());
+            bmp.extend_from_slice(&[0; 4]);
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&(w as i32).to_le_bytes());
+            bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&[0; 24]);
+            for (i, p) in px.chunks_exact(4).enumerate() {
+                let t = (i as u32 % w) as f32 / w as f32;
+                let keep = 1.0 - p[3] as f32 / 255.0;
+                for (c, base) in [60.0f32, 48.0, 36.0].into_iter().enumerate() {
+                    let back = base + t * 150.0;
+                    bmp.push((p[c] as f32 + back * keep).round().min(255.0) as u8);
+                }
+                bmp.push(255);
+            }
+            std::fs::write(out_dir.join(format!("{}_{}.bmp", style_name, state)), bmp)?;
+        }
+    }
+    println!("Saved overlay stills to {}", out_dir.display());
+    Ok(())
+}
+
 fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
     use recorder_capture::{
-        set_synthetic_key_mask_for_test, OnScreenKeyboardWindow, KEY_BIT_D, KEY_BIT_LMB, KEY_BIT_W,
+        OnScreenKeyboardWindow, KEY_BIT_D, KEY_BIT_LMB, KEY_BIT_W,
     };
-    use recorder_core::{KeyboardOverlayConfig, KeyboardOverlayStyle};
+    use recorder_core::KeyboardOverlayStyle;
 
     ensure_winrt_initialized();
     let out_dir = PathBuf::from(
         find_arg(args, "--output-dir").unwrap_or_else(|| "test-output/keyboard".to_string()),
     );
     std::fs::create_dir_all(&out_dir)?;
+    write_overlay_stills(&out_dir)?;
+    if args.iter().any(|a| a == "--stills-only") {
+        return Ok(());
+    }
 
-    println!("=== PHASE 7 KEYBOARD OVERLAY VERIFICATION ===");
+    println!("=== KEYBOARD OVERLAY VERIFICATION ===");
 
     let mut kb_cfg = KeyboardOverlayConfig {
         show_on_screen: true,
@@ -1266,7 +1373,14 @@ fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
     };
 
     set_synthetic_key_mask_for_test(KEY_BIT_W | KEY_BIT_D | KEY_BIT_LMB);
-    hud.update(&kb_cfg, true);
+    let monitors = enumerate_monitors()?;
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .ok_or_else(|| anyhow!("No monitor detected"))?;
+    hud.update(&kb_cfg, true, primary.bounds);
 
     let out_burn = out_dir.join("01_game_burnin_obsidian.mkv");
     let mut pipe = CapturePipeline::start(
@@ -1281,19 +1395,12 @@ fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
     pipe.record_for(Duration::from_secs(1))?;
     let _ = pipe.finish()?;
 
-    let monitors = enumerate_monitors()?;
-    let primary = monitors
-        .iter()
-        .find(|m| m.is_primary)
-        .or_else(|| monitors.first())
-        .cloned()
-        .ok_or_else(|| anyhow!("No monitor detected"))?;
     let desk_spec = CaptureSourceSpec::Monitor {
-        monitor: primary,
+        monitor: primary.clone(),
         label: "Desktop".to_string(),
     };
     let out_desk = out_dir.join("02_desktop_privacy_suppressed.mkv");
-    hud.update(&kb_cfg, false);
+    hud.update(&kb_cfg, false, primary.bounds);
     let mut pipe2 = CapturePipeline::start(
         VideoQualityConfig::default(),
         &desk_spec,
@@ -1326,6 +1433,6 @@ fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
     }
 
     set_synthetic_key_mask_for_test(0);
-    println!("Saved Phase 7 keyboard overlay verification MKVs to {}", out_dir.display());
+    println!("Saved keyboard overlay verification MKVs to {}", out_dir.display());
     Ok(())
 }

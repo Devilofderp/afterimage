@@ -1,10 +1,12 @@
 use crate::d3d11::GpuContext;
+use crate::overlay_render::{OverlayFrameKey, OverlayRenderer, OverlayWorker};
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
-use recorder_core::{KeyboardOverlayConfig, KeyboardOverlayStyle};
+use recorder_core::{KeyboardOverlayConfig, Rect};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -17,24 +19,26 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-};
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_D, VK_E, VK_F, VK_LBUTTON, VK_LCONTROL,
+    VK_LSHIFT, VK_MBUTTON, VK_Q, VK_R, VK_RBUTTON, VK_RCONTROL, VK_RSHIFT, VK_S, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_W, VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
     RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowDisplayAffinity, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetWindowDisplayAffinity, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
     SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_MESSAGE,
-    MSG, RI_KEY_BREAK, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    RI_MOUSE_RIGHT_BUTTON_UP, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_INPUT, WM_USER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    MSG, RI_KEY_BREAK, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_INPUT, WM_TIMER, WM_USER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{PCSTR, PCWSTR};
 
@@ -53,22 +57,98 @@ pub const KEY_BIT_SPACE: u64 = 1 << 11;
 pub const KEY_BIT_LMB: u64 = 1 << 12;
 pub const KEY_BIT_RMB: u64 = 1 << 13;
 pub const KEY_BIT_MMB: u64 = 1 << 14;
+pub const KEY_BIT_M4: u64 = 1 << 15;
+pub const KEY_BIT_M5: u64 = 1 << 16;
+pub const KEY_BIT_SCROLL_UP: u64 = 1 << 17;
+pub const KEY_BIT_SCROLL_DOWN: u64 = 1 << 18;
+const KEY_BIT_COUNT: usize = 19;
+
+const TAP_HOLD_US: u64 = 65_000;
+const SCROLL_HOLD_US: u64 = 120_000;
+
+const POLLED_KEYS: [(VIRTUAL_KEY, u64); 17] = [
+    (VK_TAB, KEY_BIT_TAB),
+    (VK_Q, KEY_BIT_Q),
+    (VK_W, KEY_BIT_W),
+    (VK_E, KEY_BIT_E),
+    (VK_R, KEY_BIT_R),
+    (VK_F, KEY_BIT_F),
+    (VK_SHIFT, KEY_BIT_SHIFT),
+    (VK_A, KEY_BIT_A),
+    (VK_S, KEY_BIT_S),
+    (VK_D, KEY_BIT_D),
+    (VK_CONTROL, KEY_BIT_CTRL),
+    (VK_SPACE, KEY_BIT_SPACE),
+    (VK_LBUTTON, KEY_BIT_LMB),
+    (VK_RBUTTON, KEY_BIT_RMB),
+    (VK_MBUTTON, KEY_BIT_MMB),
+    (VK_XBUTTON1, KEY_BIT_M4),
+    (VK_XBUTTON2, KEY_BIT_M5),
+];
 
 fn vk_to_key_bit(vk: u16) -> u64 {
-    match vk {
-        0x09 => KEY_BIT_TAB,
-        0x51 => KEY_BIT_Q,
-        0x57 => KEY_BIT_W,
-        0x45 => KEY_BIT_E,
-        0x52 => KEY_BIT_R,
-        0x46 => KEY_BIT_F,
-        0x10 | 0xA0 | 0xA1 => KEY_BIT_SHIFT,
-        0x41 => KEY_BIT_A,
-        0x53 => KEY_BIT_S,
-        0x44 => KEY_BIT_D,
-        0x11 | 0xA2 | 0xA3 => KEY_BIT_CTRL,
-        0x20 => KEY_BIT_SPACE,
-        _ => 0,
+    let vk = match VIRTUAL_KEY(vk) {
+        VK_LSHIFT | VK_RSHIFT => VK_SHIFT,
+        VK_LCONTROL | VK_RCONTROL => VK_CONTROL,
+        other => other,
+    };
+    POLLED_KEYS
+        .iter()
+        .find(|(k, _)| *k == vk)
+        .map_or(0, |(_, bit)| *bit)
+}
+
+fn poll_key_mask(async_state: impl Fn(i32) -> i16) -> u64 {
+    // Only the high bit means "down now"; the low bit is a stale since-last-call flag.
+    POLLED_KEYS
+        .iter()
+        .filter(|(vk, _)| async_state(vk.0 as i32) as u16 & 0x8000 != 0)
+        .fold(0, |mask, (_, bit)| mask | bit)
+}
+
+// Press timestamps that expire by themselves, so a lost release event can never leave a key lit.
+struct InputPulses {
+    pressed_at_us: [AtomicU64; KEY_BIT_COUNT],
+}
+
+impl InputPulses {
+    const fn new() -> Self {
+        Self {
+            pressed_at_us: [const { AtomicU64::new(0) }; KEY_BIT_COUNT],
+        }
+    }
+
+    fn press(&self, bit: u64, now_us: u64) {
+        if let Some(slot) = self.pressed_at_us.get(bit.trailing_zeros() as usize) {
+            slot.store(now_us.max(1), Ordering::Release);
+        }
+    }
+
+    fn scroll(&self, delta: i16, now_us: u64) {
+        let (on, off) = match delta {
+            0 => return,
+            d if d > 0 => (KEY_BIT_SCROLL_UP, KEY_BIT_SCROLL_DOWN),
+            _ => (KEY_BIT_SCROLL_DOWN, KEY_BIT_SCROLL_UP),
+        };
+        self.pressed_at_us[off.trailing_zeros() as usize].store(0, Ordering::Release);
+        self.press(on, now_us);
+    }
+
+    fn active_mask(&self, now_us: u64) -> u64 {
+        let mut mask = 0;
+        for (idx, slot) in self.pressed_at_us.iter().enumerate() {
+            let bit = 1u64 << idx;
+            let hold = if bit & (KEY_BIT_SCROLL_UP | KEY_BIT_SCROLL_DOWN) != 0 {
+                SCROLL_HOLD_US
+            } else {
+                TAP_HOLD_US
+            };
+            let at = slot.load(Ordering::Acquire);
+            if at != 0 && now_us.saturating_sub(at) < hold {
+                mask |= bit;
+            }
+        }
+        mask
     }
 }
 
@@ -76,15 +156,52 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-static LIVE_KEY_MASK: AtomicU64 = AtomicU64::new(0);
+static PULSES: InputPulses = InputPulses::new();
 static SYNTHETIC_TEST_MASK: AtomicU64 = AtomicU64::new(0);
 
+fn now_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
 pub fn current_pressed_key_mask() -> u64 {
-    LIVE_KEY_MASK.load(Ordering::Acquire) | SYNTHETIC_TEST_MASK.load(Ordering::Acquire)
+    poll_key_mask(|vk| unsafe { GetAsyncKeyState(vk) })
+        | PULSES.active_mask(now_us())
+        | SYNTHETIC_TEST_MASK.load(Ordering::Acquire)
 }
 
 pub fn set_synthetic_key_mask_for_test(mask: u64) {
     SYNTHETIC_TEST_MASK.store(mask, Ordering::Release);
+}
+
+unsafe fn record_raw_input(raw: &RAWINPUT) {
+    if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+        let kb = raw.data.keyboard;
+        let bit = vk_to_key_bit(kb.VKey);
+        if bit != 0 && (kb.Flags as u32 & RI_KEY_BREAK) == 0 {
+            PULSES.press(bit, now_us());
+        }
+    } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        let buttons = raw.data.mouse.Anonymous.Anonymous;
+        let flags = buttons.usButtonFlags as u32;
+        if flags == 0 {
+            return;
+        }
+        for (down, bit) in [
+            (RI_MOUSE_LEFT_BUTTON_DOWN, KEY_BIT_LMB),
+            (RI_MOUSE_RIGHT_BUTTON_DOWN, KEY_BIT_RMB),
+            (RI_MOUSE_MIDDLE_BUTTON_DOWN, KEY_BIT_MMB),
+            (RI_MOUSE_BUTTON_4_DOWN, KEY_BIT_M4),
+            (RI_MOUSE_BUTTON_5_DOWN, KEY_BIT_M5),
+        ] {
+            if flags & down != 0 {
+                PULSES.press(bit, now_us());
+            }
+        }
+        if flags & RI_MOUSE_WHEEL != 0 {
+            PULSES.scroll(buttons.usButtonData as i16, now_us());
+        }
+    }
 }
 
 unsafe extern "system" fn raw_input_wnd_proc(
@@ -94,59 +211,17 @@ unsafe extern "system" fn raw_input_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_INPUT {
-        let mut size: u32 = 0;
-        let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-        let _ = GetRawInputData(
+        let mut raw = RAWINPUT::default();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let got = GetRawInputData(
             HRAWINPUT(lparam.0 as *mut _),
             RID_INPUT,
-            None,
+            Some(&mut raw as *mut _ as *mut _),
             &mut size,
-            header_size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
         );
-        if size > 0 && size <= 512 {
-            let mut buf = vec![0u8; size as usize];
-            let got = GetRawInputData(
-                HRAWINPUT(lparam.0 as *mut _),
-                RID_INPUT,
-                Some(buf.as_mut_ptr() as *mut _),
-                &mut size,
-                header_size,
-            );
-            if got != u32::MAX && (got as usize) >= std::mem::size_of::<RAWINPUTHEADER>() {
-                let raw = &*(buf.as_ptr() as *const RAWINPUT);
-                if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
-                    let kb = raw.data.keyboard;
-                    let bit = vk_to_key_bit(kb.VKey);
-                    if bit != 0 {
-                        let is_up = (kb.Flags as u32 & RI_KEY_BREAK) != 0;
-                        if is_up {
-                            LIVE_KEY_MASK.fetch_and(!bit, Ordering::AcqRel);
-                        } else {
-                            LIVE_KEY_MASK.fetch_or(bit, Ordering::AcqRel);
-                        }
-                    }
-                } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
-                    let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32;
-                    if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 {
-                        LIVE_KEY_MASK.fetch_or(KEY_BIT_LMB, Ordering::AcqRel);
-                    }
-                    if (flags & RI_MOUSE_LEFT_BUTTON_UP) != 0 {
-                        LIVE_KEY_MASK.fetch_and(!KEY_BIT_LMB, Ordering::AcqRel);
-                    }
-                    if (flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
-                        LIVE_KEY_MASK.fetch_or(KEY_BIT_RMB, Ordering::AcqRel);
-                    }
-                    if (flags & RI_MOUSE_RIGHT_BUTTON_UP) != 0 {
-                        LIVE_KEY_MASK.fetch_and(!KEY_BIT_RMB, Ordering::AcqRel);
-                    }
-                    if (flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 {
-                        LIVE_KEY_MASK.fetch_or(KEY_BIT_MMB, Ordering::AcqRel);
-                    }
-                    if (flags & RI_MOUSE_MIDDLE_BUTTON_UP) != 0 {
-                        LIVE_KEY_MASK.fetch_and(!KEY_BIT_MMB, Ordering::AcqRel);
-                    }
-                }
-            }
+        if got != u32::MAX && got > 0 {
+            record_raw_input(&raw);
         }
         return LRESULT(0);
     }
@@ -248,310 +323,14 @@ impl Drop for RawInputKeyTracker {
     }
 }
 
-struct KeycapDef {
-    label: &'static str,
-    bit: u64,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-const FULL_LAYOUT: &[KeycapDef] = &[
-    KeycapDef { label: "TAB", bit: KEY_BIT_TAB, x: 10, y: 10, w: 58, h: 42 },
-    KeycapDef { label: "Q", bit: KEY_BIT_Q, x: 74, y: 10, w: 46, h: 42 },
-    KeycapDef { label: "W", bit: KEY_BIT_W, x: 126, y: 10, w: 46, h: 42 },
-    KeycapDef { label: "E", bit: KEY_BIT_E, x: 178, y: 10, w: 46, h: 42 },
-    KeycapDef { label: "R", bit: KEY_BIT_R, x: 230, y: 10, w: 46, h: 42 },
-    KeycapDef { label: "LMB", bit: KEY_BIT_LMB, x: 294, y: 10, w: 56, h: 66 },
-    KeycapDef { label: "RMB", bit: KEY_BIT_RMB, x: 356, y: 10, w: 56, h: 66 },
-
-    KeycapDef { label: "SHF", bit: KEY_BIT_SHIFT, x: 10, y: 58, w: 68, h: 42 },
-    KeycapDef { label: "A", bit: KEY_BIT_A, x: 84, y: 58, w: 46, h: 42 },
-    KeycapDef { label: "S", bit: KEY_BIT_S, x: 136, y: 58, w: 46, h: 42 },
-    KeycapDef { label: "D", bit: KEY_BIT_D, x: 188, y: 58, w: 46, h: 42 },
-    KeycapDef { label: "F", bit: KEY_BIT_F, x: 240, y: 58, w: 36, h: 42 },
-
-    KeycapDef { label: "CTRL", bit: KEY_BIT_CTRL, x: 10, y: 106, w: 68, h: 40 },
-    KeycapDef { label: "SPACE", bit: KEY_BIT_SPACE, x: 84, y: 106, w: 192, h: 40 },
-    KeycapDef { label: "MMB", bit: KEY_BIT_MMB, x: 294, y: 84, w: 118, h: 62 },
-];
-
-const COMPACT_LAYOUT: &[KeycapDef] = &[
-    KeycapDef { label: "W", bit: KEY_BIT_W, x: 12, y: 12, w: 40, h: 40 },
-    KeycapDef { label: "A", bit: KEY_BIT_A, x: 58, y: 12, w: 40, h: 40 },
-    KeycapDef { label: "S", bit: KEY_BIT_S, x: 104, y: 12, w: 40, h: 40 },
-    KeycapDef { label: "D", bit: KEY_BIT_D, x: 150, y: 12, w: 40, h: 40 },
-    KeycapDef { label: "SHF", bit: KEY_BIT_SHIFT, x: 198, y: 12, w: 50, h: 40 },
-    KeycapDef { label: "SPC", bit: KEY_BIT_SPACE, x: 254, y: 12, w: 56, h: 40 },
-    KeycapDef { label: "LMB", bit: KEY_BIT_LMB, x: 318, y: 12, w: 48, h: 40 },
-    KeycapDef { label: "RMB", bit: KEY_BIT_RMB, x: 372, y: 12, w: 48, h: 40 },
-];
-
-pub fn overlay_canvas_dimensions(style: KeyboardOverlayStyle) -> (u32, u32) {
-    match style {
-        KeyboardOverlayStyle::CompactKeys => (432, 64),
-        KeyboardOverlayStyle::ObsidianCrimson | KeyboardOverlayStyle::MinimalGlass => (422, 156),
-    }
-}
-
-#[inline]
-fn blend_px(buf: &mut [u8], width: i32, height: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
-    if x < 0 || y < 0 || x >= width || y >= height || a == 0 {
-        return;
-    }
-    let idx = ((y * width + x) * 4) as usize;
-    let sa = a as f32 / 255.0;
-    let inv = 1.0 - sa;
-    let sr = (r as f32 * sa).min(255.0);
-    let sg = (g as f32 * sa).min(255.0);
-    let sb = (b as f32 * sa).min(255.0);
-
-    let db = buf[idx] as f32;
-    let dg = buf[idx + 1] as f32;
-    let dr = buf[idx + 2] as f32;
-    let da = buf[idx + 3] as f32;
-
-    buf[idx] = (sb + db * inv).min(255.0) as u8;
-    buf[idx + 1] = (sg + dg * inv).min(255.0) as u8;
-    buf[idx + 2] = (sr + dr * inv).min(255.0) as u8;
-    buf[idx + 3] = (a as f32 + da * inv).min(255.0) as u8;
-}
-
-fn draw_rounded_rect(
-    buf: &mut [u8],
-    cw: i32,
-    ch: i32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    radius: i32,
-    fill: (u8, u8, u8, u8),
-    border: (u8, u8, u8, u8),
-) {
-    let r = radius.min(w / 2).min(h / 2).max(0);
-    for py in y..(y + h) {
-        for px in x..(x + w) {
-            let lx = px - x;
-            let ly = py - y;
-            let mut inside = true;
-            let mut on_border = lx <= 1 || lx >= w - 2 || ly <= 1 || ly >= h - 2;
-            if r > 0 {
-                let cx = if lx < r {
-                    r - lx
-                } else if lx >= w - r {
-                    lx - (w - r - 1)
-                } else {
-                    0
-                };
-                let cy = if ly < r {
-                    r - ly
-                } else if ly >= h - r {
-                    ly - (h - r - 1)
-                } else {
-                    0
-                };
-                if cx > 0 && cy > 0 {
-                    let d2 = cx * cx + cy * cy;
-                    if d2 > r * r {
-                        inside = false;
-                    } else if d2 >= (r - 2).max(0) * (r - 2).max(0) {
-                        on_border = true;
-                    }
-                }
-            }
-            if !inside {
-                continue;
-            }
-            let c = if on_border { border } else { fill };
-            blend_px(buf, cw, ch, px, py, c.0, c.1, c.2, c.3);
-        }
-    }
-}
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        _ => [0; 7],
-    }
-}
-
-fn draw_centered_text(
-    buf: &mut [u8],
-    cw: i32,
-    ch: i32,
-    rx: i32,
-    ry: i32,
-    rw: i32,
-    rh: i32,
-    text: &str,
-    scale: i32,
-    color: (u8, u8, u8, u8),
-) {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return;
-    }
-    let char_w = 5 * scale;
-    let gap = scale.max(1) * 2;
-    let total_w = (chars.len() as i32) * char_w + ((chars.len() as i32 - 1) * gap);
-    let total_h = 7 * scale;
-    let start_x = rx + (rw - total_w) / 2;
-    let start_y = ry + (rh - total_h) / 2;
-
-    for (ci, ch_val) in chars.iter().enumerate() {
-        let g = glyph_5x7(*ch_val);
-        let gx = start_x + (ci as i32) * (char_w + gap);
-        for (row, &bits) in g.iter().enumerate() {
-            for col in 0..5 {
-                if (bits & (1 << (4 - col))) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            blend_px(
-                                buf,
-                                cw,
-                                ch,
-                                gx + col * scale + sx,
-                                start_y + (row as i32) * scale + sy,
-                                color.0,
-                                color.1,
-                                color.2,
-                                color.3,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn render_keyboard_overlay_bgra(
-    style: KeyboardOverlayStyle,
-    key_mask: u64,
-    opacity: f32,
-) -> (u32, u32, Vec<u8>) {
-    let (w, h) = overlay_canvas_dimensions(style);
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-    let op = opacity.clamp(0.25, 1.0);
-    let scale_a = |a: u8| -> u8 { ((a as f32 * op).round().clamp(0.0, 255.0)) as u8 };
-
-    let (layout, radius, bg_shell) = match style {
-        KeyboardOverlayStyle::ObsidianCrimson => (
-            FULL_LAYOUT,
-            6,
-            ((11, 12, 16, scale_a(210)), (40, 46, 62, scale_a(220))),
-        ),
-        KeyboardOverlayStyle::MinimalGlass => (
-            FULL_LAYOUT,
-            10,
-            ((16, 22, 32, scale_a(140)), (180, 210, 240, scale_a(95))),
-        ),
-        KeyboardOverlayStyle::CompactKeys => (
-            COMPACT_LAYOUT,
-            18,
-            ((12, 14, 20, scale_a(215)), (44, 50, 66, scale_a(215))),
-        ),
-    };
-
-    draw_rounded_rect(
-        &mut buf,
-        w as i32,
-        h as i32,
-        0,
-        0,
-        w as i32,
-        h as i32,
-        radius + 4,
-        bg_shell.0,
-        bg_shell.1,
-    );
-
-    for cap in layout {
-        let active = (key_mask & cap.bit) != 0;
-        let (fill, border, text_col) = match (style, active) {
-            (KeyboardOverlayStyle::ObsidianCrimson, true) => (
-                (220, 38, 38, scale_a(248)),
-                (248, 113, 113, scale_a(255)),
-                (255, 255, 255, scale_a(255)),
-            ),
-            (KeyboardOverlayStyle::ObsidianCrimson, false) => (
-                (22, 26, 36, scale_a(235)),
-                (52, 60, 80, scale_a(235)),
-                (210, 218, 232, scale_a(240)),
-            ),
-            (KeyboardOverlayStyle::MinimalGlass, true) => (
-                (56, 189, 248, scale_a(235)),
-                (224, 242, 254, scale_a(255)),
-                (11, 17, 32, scale_a(255)),
-            ),
-            (KeyboardOverlayStyle::MinimalGlass, false) => (
-                (255, 255, 255, scale_a(42)),
-                (255, 255, 255, scale_a(96)),
-                (240, 246, 252, scale_a(235)),
-            ),
-            (KeyboardOverlayStyle::CompactKeys, true) => (
-                (239, 68, 68, scale_a(250)),
-                (254, 202, 202, scale_a(255)),
-                (255, 255, 255, scale_a(255)),
-            ),
-            (KeyboardOverlayStyle::CompactKeys, false) => (
-                (28, 32, 46, scale_a(235)),
-                (56, 64, 86, scale_a(220)),
-                (185, 195, 212, scale_a(230)),
-            ),
-        };
-
-        draw_rounded_rect(
-            &mut buf,
-            w as i32,
-            h as i32,
-            cap.x,
-            cap.y,
-            cap.w,
-            cap.h,
-            radius,
-            fill,
-            border,
-        );
-        let text_scale = if cap.label.len() >= 4 { 1 } else { 2 };
-        draw_centered_text(
-            &mut buf,
-            w as i32,
-            h as i32,
-            cap.x,
-            cap.y,
-            cap.w,
-            cap.h,
-            cap.label,
-            text_scale,
-            text_col,
-        );
-    }
-
-    (w, h, buf)
-}
-
 const WM_HUD_REFRESH: u32 = WM_USER + 210;
+const HUD_TIMER_ID: usize = 1;
+const HUD_POLL_MS: u32 = 15;
 
 struct SharedHudState {
     cfg: KeyboardOverlayConfig,
     is_game_active: bool,
+    monitor: Rect,
     last_affinity: u32,
 }
 
@@ -567,80 +346,96 @@ pub fn should_show_on_screen_overlay(cfg: &KeyboardOverlayConfig, is_game_active
     cfg.burn_into_recording && cfg.show_on_screen && (!cfg.disable_in_desktop_mode || is_game_active)
 }
 
-unsafe fn update_layered_hud(hwnd: HWND) {
-    let Some(shared) = SHARED_HUD.get() else {
-        return;
+fn overlay_origin(cfg: &KeyboardOverlayConfig, area: (i32, i32), size: (u32, u32)) -> (i32, i32) {
+    let place = |area: i32, pct: f32, size: u32| {
+        let wanted = (area as f32 * pct.clamp(0.0, 0.92)).round() as i32;
+        wanted.min(area - size as i32).max(0)
     };
-    let (cfg, is_game_active) = {
-        let st = shared.lock();
-        (st.cfg.clone(), st.is_game_active)
-    };
+    (
+        place(area.0, cfg.position_x_pct, size.0),
+        place(area.1, cfg.position_y_pct, size.1),
+    )
+}
 
-    let visible = should_show_on_screen_overlay(&cfg, is_game_active);
-    if !visible {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        return;
-    }
+struct HudPainter {
+    hwnd: HWND,
+    renderer: Option<OverlayRenderer>,
+    shown: Option<(OverlayFrameKey, i32, i32)>,
+    polling: bool,
+}
 
-    let mask = current_pressed_key_mask();
-    let (w, h, bgra) = render_keyboard_overlay_bgra(cfg.style, mask, cfg.opacity);
+impl HudPainter {
+    unsafe fn refresh(&mut self) {
+        let Some(shared) = SHARED_HUD.get() else {
+            return;
+        };
+        let (cfg, is_game_active, monitor) = {
+            let st = shared.lock();
+            (st.cfg.clone(), st.is_game_active, st.monitor)
+        };
 
-    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(640);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(480);
-    let dst_x = ((screen_w as f32) * cfg.position_x_pct.clamp(0.0, 0.9)) as i32;
-    let dst_y = ((screen_h as f32) * cfg.position_y_pct.clamp(0.0, 0.9)) as i32;
+        if !should_show_on_screen_overlay(&cfg, is_game_active) || monitor.is_empty() {
+            if self.polling {
+                let _ = KillTimer(Some(self.hwnd), HUD_TIMER_ID);
+                self.polling = false;
+            }
+            if self.shown.take().is_some() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            return;
+        }
+        if !self.polling {
+            self.polling = SetTimer(Some(self.hwnd), HUD_TIMER_ID, HUD_POLL_MS, None) != 0;
+        }
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(h as i32), // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+        let key = OverlayFrameKey::new(&cfg, current_pressed_key_mask());
+        let (w, h) = key.pixel_size();
+        let (dx, dy) = overlay_origin(&cfg, (monitor.width(), monitor.height()), (w, h));
+        let next = (key, monitor.left + dx, monitor.top + dy);
+        if self.shown == Some(next) {
+            return;
+        }
 
-    let mem_dc = CreateCompatibleDC(None);
-    if mem_dc.0.is_null() {
-        return;
-    }
-    let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    if let Ok(hbmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
-        if !bits_ptr.is_null() {
-            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, bgra.len());
-            let old = SelectObject(mem_dc, hbmp.into());
-            let pt_dst = POINT { x: dst_x, y: dst_y };
-            let sz = SIZE {
+        if self.renderer.is_none() {
+            self.renderer = OverlayRenderer::new().ok();
+        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if let Err(e) = renderer.render(key) {
+            tracing::warn!("Keyboard HUD render failed: {}", e);
+            return;
+        }
+        let Some(dc) = renderer.image_dc() else {
+            return;
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let updated = UpdateLayeredWindow(
+            self.hwnd,
+            None,
+            Some(&POINT { x: next.1, y: next.2 }),
+            Some(&SIZE {
                 cx: w as i32,
                 cy: h as i32,
-            };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&pt_dst),
-                Some(&sz),
-                Some(mem_dc),
-                Some(&pt_src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SelectObject(mem_dc, old);
+            }),
+            Some(dc),
+            Some(&POINT { x: 0, y: 0 }),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        if updated.is_ok() {
+            if self.shown.is_none() {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.shown = Some(next);
         }
-        let _ = DeleteObject(hbmp.into());
     }
-    let _ = DeleteDC(mem_dc);
 }
 
 unsafe extern "system" fn hud_wnd_proc(
@@ -649,17 +444,11 @@ unsafe extern "system" fn hud_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        WM_HUD_REFRESH => {
-            update_layered_hud(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return LRESULT(0);
     }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 pub struct OnScreenKeyboardWindow {
@@ -673,6 +462,7 @@ impl OnScreenKeyboardWindow {
             Arc::new(Mutex::new(SharedHudState {
                 cfg: initial_cfg.clone(),
                 is_game_active: false,
+                monitor: Rect::default(),
                 last_affinity: 0,
             }))
         });
@@ -703,10 +493,10 @@ impl OnScreenKeyboardWindow {
                     PCWSTR(class_name.as_ptr()),
                     PCWSTR(to_wide_null("Afterimage Keyboard HUD").as_ptr()),
                     WS_POPUP,
-                    40,
-                    800,
-                    422,
-                    156,
+                    0,
+                    0,
+                    1,
+                    1,
                     None,
                     None,
                     Some(hinst.into()),
@@ -727,8 +517,18 @@ impl OnScreenKeyboardWindow {
 
                 let _ = tx.send(hwnd.0 as isize);
 
+                let mut painter = HudPainter {
+                    hwnd,
+                    renderer: None,
+                    shown: None,
+                    polling: false,
+                };
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_HUD_REFRESH || msg.message == WM_TIMER {
+                        painter.refresh();
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -743,11 +543,12 @@ impl OnScreenKeyboardWindow {
         SHARED_HUD.get().map(|s| s.lock().last_affinity).unwrap_or(0)
     }
 
-    pub fn update(&self, cfg: &KeyboardOverlayConfig, is_game_active: bool) {
+    pub fn update(&self, cfg: &KeyboardOverlayConfig, is_game_active: bool, monitor: Rect) {
         if let Some(s) = SHARED_HUD.get() {
             let mut st = s.lock();
             st.cfg = cfg.clone();
             st.is_game_active = is_game_active;
+            st.monitor = monitor;
         }
         if self.hwnd_raw != 0 {
             unsafe {
@@ -810,8 +611,9 @@ pub struct GpuOverlayCompositor {
     composite_rtv: ID3D11RenderTargetView,
     out_width: u32,
     out_height: u32,
+    worker: OverlayWorker,
     overlay_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
-    last_render_key: Option<(KeyboardOverlayStyle, u64, u32)>,
+    uploaded_key: Option<OverlayFrameKey>,
 }
 
 impl GpuOverlayCompositor {
@@ -943,8 +745,9 @@ impl GpuOverlayCompositor {
             composite_rtv: composite_rtv.unwrap(),
             out_width,
             out_height,
+            worker: OverlayWorker::start()?,
             overlay_tex: None,
-            last_render_key: None,
+            uploaded_key: None,
         })
     }
 
@@ -952,24 +755,23 @@ impl GpuOverlayCompositor {
         &self.composite_tex
     }
 
-    pub fn draw_overlay_onto_composite(
-        &mut self,
-        gpu: &GpuContext,
-        cfg: &KeyboardOverlayConfig,
-        key_mask: u64,
-    ) -> Result<()> {
-        let opacity_q = (cfg.opacity.clamp(0.25, 1.0) * 100.0).round() as u32;
-        let render_key = (cfg.style, key_mask, opacity_q);
-        let (ov_w, ov_h) = overlay_canvas_dimensions(cfg.style);
+    pub fn request_overlay(&mut self, cfg: &KeyboardOverlayConfig, key_mask: u64) {
+        self.worker.request(OverlayFrameKey::new(cfg, key_mask));
+    }
 
-        let needs_alloc = match &self.overlay_tex {
-            Some((cw, ch, _, _)) => *cw != ov_w || *ch != ov_h,
-            None => true,
+    fn upload_overlay(&mut self, gpu: &GpuContext) -> Result<()> {
+        let Some(image) = self.worker.latest() else {
+            return Ok(());
         };
-        if needs_alloc {
+        if self.uploaded_key == Some(image.key) {
+            return Ok(());
+        }
+        let (w, h) = (image.width, image.height);
+        let fits = matches!(&self.overlay_tex, Some((cw, ch, _, _)) if *cw == w && *ch == h);
+        if !fits {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: ov_w,
-                Height: ov_h,
+                Width: w,
+                Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -993,44 +795,45 @@ impl GpuOverlayCompositor {
                     .CreateShaderResourceView(t, None, Some(&mut srv))
                     .context("CreateShaderResourceView(overlay) failed")?;
             }
-            self.overlay_tex = Some((ov_w, ov_h, tex.unwrap(), srv.unwrap()));
-            self.last_render_key = None;
+            self.overlay_tex = Some((w, h, tex.unwrap(), srv.unwrap()));
         }
-
-        if self.last_render_key != Some(render_key) {
-            let (_, _, bgra) = render_keyboard_overlay_bgra(cfg.style, key_mask, cfg.opacity);
-            if let Some((_, _, ref tex, _)) = self.overlay_tex {
-                unsafe {
-                    gpu.context.UpdateSubresource(
-                        tex,
-                        0,
-                        None,
-                        bgra.as_ptr() as *const _,
-                        ov_w * 4,
-                        0,
-                    );
-                }
+        if let Some((_, _, tex, _)) = &self.overlay_tex {
+            unsafe {
+                gpu.context.UpdateSubresource(
+                    tex,
+                    0,
+                    None,
+                    image.bgra.as_ptr() as *const _,
+                    w * 4,
+                    0,
+                );
             }
-            self.last_render_key = Some(render_key);
         }
+        self.uploaded_key = Some(image.key);
+        Ok(())
+    }
 
-        let Some((_, _, _, ref srv)) = self.overlay_tex else {
+    pub fn draw_overlay_onto_composite(
+        &mut self,
+        gpu: &GpuContext,
+        cfg: &KeyboardOverlayConfig,
+    ) -> Result<()> {
+        self.upload_overlay(gpu)?;
+        let Some((w, h, _, srv)) = &self.overlay_tex else {
             return Ok(());
         };
 
-        let scale = cfg.scale.clamp(0.5, 2.0);
-        let draw_w = (ov_w as f32 * scale).min(self.out_width as f32);
-        let draw_h = (ov_h as f32 * scale).min(self.out_height as f32);
-        let draw_x = ((self.out_width as f32) * cfg.position_x_pct.clamp(0.0, 0.92))
-            .min((self.out_width as f32 - draw_w).max(0.0));
-        let draw_y = ((self.out_height as f32) * cfg.position_y_pct.clamp(0.0, 0.92))
-            .min((self.out_height as f32 - draw_h).max(0.0));
-
+        // Whole-pixel origin at native size keeps the text exactly as rasterized.
+        let (x, y) = overlay_origin(
+            cfg,
+            (self.out_width as i32, self.out_height as i32),
+            (*w, *h),
+        );
         let vp = D3D11_VIEWPORT {
-            TopLeftX: draw_x,
-            TopLeftY: draw_y,
-            Width: draw_w,
-            Height: draw_h,
+            TopLeftX: x as f32,
+            TopLeftY: y as f32,
+            Width: *w as f32,
+            Height: *h as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
@@ -1068,23 +871,105 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_three_styles_and_highlights_pressed_keys() {
-        for style in [
-            KeyboardOverlayStyle::ObsidianCrimson,
-            KeyboardOverlayStyle::MinimalGlass,
-            KeyboardOverlayStyle::CompactKeys,
-        ] {
-            let (w, h, idle) = render_keyboard_overlay_bgra(style, 0, 0.92);
-            let (w2, h2, pressed) =
-                render_keyboard_overlay_bgra(style, KEY_BIT_W | KEY_BIT_D | KEY_BIT_LMB, 0.92);
-            assert_eq!((w, h), (w2, h2));
-            assert_eq!(idle.len(), (w * h * 4) as usize);
-            assert_ne!(
-                idle, pressed,
-                "Pressed key visual must differ from idle for {:?}",
-                style
-            );
+    fn polled_state_lights_only_keys_that_are_down_now() {
+        let down = i16::MIN;
+        for (vk, bit) in POLLED_KEYS {
+            let state = |v: i32| if v == vk.0 as i32 { down } else { 0 };
+            assert_eq!(poll_key_mask(state), bit);
         }
+        assert_eq!(poll_key_mask(|_| 0), 0);
+        assert_eq!(poll_key_mask(|_| 1), 0, "since-last-call flag must not light a key");
+        assert_eq!(poll_key_mask(|_| down | 1).count_ones(), 17);
+    }
+
+    #[test]
+    fn left_and_right_modifiers_share_a_key() {
+        assert_eq!(vk_to_key_bit(VK_LSHIFT.0), KEY_BIT_SHIFT);
+        assert_eq!(vk_to_key_bit(VK_RSHIFT.0), KEY_BIT_SHIFT);
+        assert_eq!(vk_to_key_bit(VK_RCONTROL.0), KEY_BIT_CTRL);
+        assert_eq!(vk_to_key_bit(0x5A), 0);
+    }
+
+    #[test]
+    fn taps_expire_without_a_release_event() {
+        let p = InputPulses::new();
+        assert_eq!(p.active_mask(0), 0);
+        p.press(KEY_BIT_LMB, 1_000);
+        assert_eq!(p.active_mask(1_000), KEY_BIT_LMB);
+        assert_eq!(p.active_mask(1_000 + TAP_HOLD_US - 1), KEY_BIT_LMB);
+        assert_eq!(p.active_mask(1_000 + TAP_HOLD_US), 0);
+        assert_eq!(p.active_mask(16 * 60 * 1_000_000), 0);
+    }
+
+    #[test]
+    fn scroll_follows_signed_delta_and_decays() {
+        let p = InputPulses::new();
+        p.scroll(120, 5_000);
+        assert_eq!(p.active_mask(5_000), KEY_BIT_SCROLL_UP);
+        p.scroll(0, 6_000);
+        assert_eq!(p.active_mask(6_000), KEY_BIT_SCROLL_UP);
+        p.scroll(-120, 7_000);
+        assert_eq!(p.active_mask(7_000), KEY_BIT_SCROLL_DOWN);
+        assert_eq!(p.active_mask(7_000 + SCROLL_HOLD_US), 0);
+    }
+
+    #[test]
+    fn hud_follows_the_target_monitor_and_scale_then_hides() {
+        use std::time::Duration;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+
+        let mut cfg = KeyboardOverlayConfig {
+            burn_into_recording: true,
+            show_on_screen: true,
+            position_x_pct: 0.0,
+            position_y_pct: 0.0,
+            ..Default::default()
+        };
+        let hud = OnScreenKeyboardWindow::start(cfg.clone());
+        let hwnd = HWND(hud.hwnd_raw as *mut _);
+        let wait_for = |want: Option<(i32, i32, i32, i32)>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut r = RECT::default();
+                let shown = unsafe {
+                    let _ = GetWindowRect(hwnd, &mut r);
+                    IsWindowVisible(hwnd).as_bool()
+                };
+                let got = shown.then(|| (r.left, r.top, r.right - r.left, r.bottom - r.top));
+                if got == want {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "HUD is at {:?}, wanted {:?}", got, want);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let monitor = Rect {
+            left: 40,
+            top: 60,
+            right: 1960,
+            bottom: 1140,
+        };
+        hud.update(&cfg, true, monitor);
+        wait_for(Some((40, 60, 430, 176)));
+        cfg.scale = 0.5;
+        hud.update(&cfg, true, monitor);
+        wait_for(Some((40, 60, 215, 88)));
+        hud.update(&cfg, false, monitor);
+        wait_for(None);
+    }
+
+    #[test]
+    fn overlay_stays_inside_the_target_area() {
+        let cfg = KeyboardOverlayConfig {
+            position_x_pct: 0.03,
+            position_y_pct: 0.78,
+            ..Default::default()
+        };
+        assert_eq!(overlay_origin(&cfg, (1920, 1080), (430, 176)), (58, 842));
+        assert_eq!(overlay_origin(&cfg, (1920, 1080), (860, 352)), (58, 728));
+        assert_eq!(overlay_origin(&cfg, (300, 100), (430, 176)), (0, 0));
     }
 
     #[test]

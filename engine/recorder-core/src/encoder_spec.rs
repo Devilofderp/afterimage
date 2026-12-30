@@ -101,9 +101,9 @@ pub enum RateControl {
 
 impl Default for RateControl {
     fn default() -> Self {
-        Self::Vbr {
-            target_kbps: 15_000,
-            max_kbps: 22_500,
+        Self::CqVbr {
+            cq: 19,
+            max_bitrate_kbps: Some(50_000),
         }
     }
 }
@@ -156,7 +156,7 @@ pub enum EncoderPreset {
 
 impl Default for EncoderPreset {
     fn default() -> Self {
-        Self::Balanced
+        Self::Quality
     }
 }
 
