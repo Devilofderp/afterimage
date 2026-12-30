@@ -13,9 +13,13 @@ public partial class MainWindow : Window
 {
     private readonly EngineClient _client = new();
     private readonly DispatcherTimer _statusTimer;
+    private readonly CancellationTokenSource _lifecycleCts = new();
     private EngineStatusDto? _lastStatus;
     private string? _lastSeenBannerMsg;
     private bool _engineConnected;
+    private bool _isShuttingDown;
+    private bool _showingOfflineAlert;
+    private int _consecutiveConnFailures;
     private int _pollTick;
 
     [DllImport("dwmapi.dll")]
@@ -49,36 +53,61 @@ public partial class MainWindow : Window
         _ = DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
     }
 
+    public void PrepareForAppExit()
+    {
+        _isShuttingDown = true;
+        _statusTimer.Stop();
+        try { _lifecycleCts.Cancel(); } catch { }
+        ViewerViewHost.StopPlayback();
+    }
+
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        EngineConnText.Text = "Starting...";
-        _engineConnected = await _client.EnsureEngineRunningAsync();
+        try
+        {
+            _engineConnected = await _client.EnsureEngineRunningAsync(_lifecycleCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (_isShuttingDown) return;
+
         if (_engineConnected)
         {
-            EngineConnText.Text = "Connected (Tray)";
+            _showingOfflineAlert = false;
+            _consecutiveConnFailures = 0;
             await RefreshStatusOnceAsync();
+            if (_isShuttingDown) return;
             await LibraryViewHost.RefreshAsync(true);
             await PlaytimeViewHost.RefreshAsync();
             await SettingsViewHost.LoadAsync();
         }
         else
         {
-            EngineConnText.Text = "Engine offline";
+            _showingOfflineAlert = true;
             ShowAlert("Could not reach afterimage-engine.exe. Make sure it is located next to Afterimage.exe.");
         }
-        _statusTimer.Start();
+        if (!_isShuttingDown)
+        {
+            _statusTimer.Start();
+        }
     }
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        _isShuttingDown = true;
         _statusTimer.Stop();
+        try { _lifecycleCts.Cancel(); } catch { }
         ViewerViewHost.StopPlayback();
         // Intentionally does NOT stop afterimage-engine.exe: background capture stays alive in system tray.
     }
 
     private async void StatusTimer_Tick(object? sender, EventArgs e)
     {
+        if (_isShuttingDown) return;
         await RefreshStatusOnceAsync();
+        if (_isShuttingDown) return;
         _pollTick++;
         // Periodically refresh thumbnails / newly saved recordings every ~5s when viewing Library.
         if (_pollTick % 15 == 0 && LibraryViewHost.Visibility == Visibility.Visible)
@@ -89,23 +118,37 @@ public partial class MainWindow : Window
 
     private async Task RefreshStatusOnceAsync()
     {
+        if (_isShuttingDown) return;
         try
         {
-            var st = await _client.GetStatusAsync();
+            var st = await _client.GetStatusAsync(_lifecycleCts.Token);
+            if (_isShuttingDown) return;
             _lastStatus = st;
+            _consecutiveConnFailures = 0;
             if (!_engineConnected)
             {
                 _engineConnected = true;
-                EngineConnText.Text = "Connected (Tray)";
+            }
+            if (_showingOfflineAlert)
+            {
+                _showingOfflineAlert = false;
+                AlertBanner.Visibility = Visibility.Collapsed;
             }
             ApplyStatusToChrome(st);
         }
+        catch (OperationCanceledException)
+        {
+            // Normal during app shutdown.
+        }
         catch
         {
-            if (_engineConnected)
+            if (_isShuttingDown) return;
+            _consecutiveConnFailures++;
+            if (_consecutiveConnFailures >= 3 && !_showingOfflineAlert)
             {
                 _engineConnected = false;
-                EngineConnText.Text = "Reconnecting...";
+                _showingOfflineAlert = true;
+                ShowAlert("Could not reach afterimage-engine.exe. Trying to reconnect...");
             }
         }
     }

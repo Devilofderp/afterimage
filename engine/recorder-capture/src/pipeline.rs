@@ -1,6 +1,10 @@
+use crate::async_muxer::{
+    AsyncMuxerWriter, SegmentFinishMeta, DEFAULT_MUXER_QUEUE_CAPACITY,
+};
+pub use crate::async_muxer::CompletedSegment;
 use crate::d3d11::{GpuContext, GpuScaler};
 use crate::keyboard_overlay::{current_pressed_key_mask, GpuOverlayCompositor};
-use crate::metrics::{MetricsTracker, SessionMetricsReport};
+use crate::metrics::{MetricsTracker, SessionMetricsReport, TickStageBreakdown};
 use crate::source::{ActiveSource, CaptureSourceSpec};
 use crate::wgc::WgcSessionDiagnostics;
 use anyhow::{anyhow, Context, Result};
@@ -13,7 +17,7 @@ use recorder_core::{
     AudioConfig, KeyboardOverlayConfig, VideoQualityConfig,
 };
 use recorder_ffmpeg::{
-    EncodedPacket, FfmpegAudioEncoder, FfmpegHwDevice, FfmpegHwEncoder, MkvMuxer, VideoEncoder,
+    EncodedPacket, FfmpegAudioEncoder, FfmpegHwDevice, FfmpegHwEncoder, MuxerTemplate, VideoEncoder,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -245,28 +249,14 @@ struct PendingSplit {
     source_label: String,
 }
 
-struct DrainingMuxer {
-    muxer: MkvMuxer,
+struct DrainingSegment {
+    seg_id: u64,
     source_label: String,
     video_start_pts: i64,
     video_end_pts: i64,
     audio_start_pts: i64,
     audio_end_pts: i64,
     first_packet_is_keyframe: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct CompletedSegment {
-    pub path: PathBuf,
-    pub source_label: String,
-    pub packets_written: u64,
-    pub audio_packets_written: u64,
-    pub audio_track_count: u32,
-    pub bytes_written: u64,
-    pub start_pts: i64,
-    pub end_pts: i64,
-    pub duration_secs: f64,
-    pub first_packet_is_keyframe: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -348,8 +338,9 @@ pub struct CapturePipeline {
     video_cfg: VideoQualityConfig,
     capture_cursor: bool,
     hide_capture_border: bool,
-    active_muxer: Option<MkvMuxer>,
-    draining_muxers: VecDeque<DrainingMuxer>,
+    mux_writer: AsyncMuxerWriter,
+    active_segment_id: Option<u64>,
+    draining_segments: VecDeque<DrainingSegment>,
     active_segment_label: String,
     active_segment_start_pts: i64,
     active_segment_last_pts: Option<i64>,
@@ -451,12 +442,12 @@ impl CapturePipeline {
             None
         };
 
-        let active_muxer = match initial_output_path {
-            Some(path) => Some(Self::open_segment_muxer(
-                &encoder,
-                audio_encoders.as_ref(),
-                path,
-            )?),
+        let muxer_template = Self::create_muxer_template(&encoder, audio_encoders.as_ref())?;
+        let mut mux_writer =
+            AsyncMuxerWriter::start(muxer_template, DEFAULT_MUXER_QUEUE_CAPACITY)?;
+
+        let active_segment_id = match initial_output_path {
+            Some(path) => Some(mux_writer.open_segment_sync(path.to_path_buf())?),
             None => None,
         };
 
@@ -482,8 +473,9 @@ impl CapturePipeline {
             capture_cursor: video_cfg.capture_cursor,
             hide_capture_border,
             active_segment_label: active_source_label,
-            active_muxer,
-            draining_muxers: VecDeque::new(),
+            mux_writer,
+            active_segment_id,
+            draining_segments: VecDeque::new(),
             active_segment_start_pts: 0,
             active_segment_last_pts: None,
             active_segment_audio_start_pts: 0,
@@ -514,17 +506,16 @@ impl CapturePipeline {
         self.active_source_is_game = is_game;
     }
 
-    fn open_segment_muxer(
+    fn create_muxer_template(
         encoder: &FfmpegHwEncoder,
         audio_encoders: Option<&MultiTrackAudioEncoders>,
-        path: &Path,
-    ) -> Result<MkvMuxer> {
+    ) -> Result<MuxerTemplate> {
         if let Some(aencs) = audio_encoders {
             let refs = aencs.encoder_refs();
             let titles = aencs.track_title_strs();
-            encoder.open_mkv_muxer_with_audio(path, &refs, &titles)
+            MuxerTemplate::from_encoders(encoder, &refs, &titles)
         } else {
-            encoder.open_mkv_muxer(path)
+            MuxerTemplate::from_encoders(encoder, &[], &[])
         }
     }
 
@@ -614,7 +605,9 @@ impl CapturePipeline {
     }
 
     pub fn take_completed_segments(&mut self) -> Vec<CompletedSegment> {
-        std::mem::take(&mut self.completed_segments)
+        let mut out = std::mem::take(&mut self.completed_segments);
+        out.extend(self.mux_writer.take_completed_segments());
+        out
     }
 
     /// Runs the capture/encode loop for the requested duration at the steady configured FPS.
@@ -707,11 +700,13 @@ impl CapturePipeline {
         })
     }
 
-    /// Executes a single QPC-anchored capture -> scale -> encode -> audio mix/encode -> mux tick.
+    /// Executes a single QPC-anchored capture -> scale -> encode -> audio mix/encode -> async mux tick.
     pub fn step_frame(&mut self, force_keyframe: bool) -> Result<()> {
+        self.mux_writer.check_error()?;
         let (pts, skipped_slots) = self.pacer.wait_next_tick();
         let work_start = Instant::now();
 
+        let t_sample = Instant::now();
         let sample = self
             .active_source
             .sample_frame(&self.gpu, &self.hw_device)
@@ -721,11 +716,13 @@ impl CapturePipeline {
                     self.active_source.label()
                 )
             })?;
+        let sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
 
         let is_repeat =
             sample.frame_seq == self.last_source_frame_seq && self.has_submitted_first_frame;
         self.last_source_frame_seq = sample.frame_seq;
 
+        let t_scale = Instant::now();
         let gpu_frame = self.encoder.acquire_gpu_frame()?;
         let should_burn_keys = self.keyboard_overlay_cfg.burn_into_recording
             && (!self.keyboard_overlay_cfg.disable_in_desktop_mode || self.active_source_is_game);
@@ -779,20 +776,49 @@ impl CapturePipeline {
                 gpu_frame.array_index(),
             )?;
         }
+        let scale_ms = t_scale.elapsed().as_secs_f64() * 1000.0;
 
         let is_first_frame = !self.has_submitted_first_frame;
         self.has_submitted_first_frame = true;
         self.next_pts = pts + 1;
 
+        let t_encode = Instant::now();
         let packets =
             self.encoder
                 .encode_frame(gpu_frame, pts, force_keyframe || is_first_frame)?;
-        self.route_video_packets(packets)?;
+        let encode_ms = t_encode.elapsed().as_secs_f64() * 1000.0;
 
+        let t_mux = Instant::now();
+        self.route_video_packets(packets)?;
+        let mux_ms = t_mux.elapsed().as_secs_f64() * 1000.0;
+
+        let t_audio = Instant::now();
         self.drain_and_route_audio()?;
+        let audio_ms = t_audio.elapsed().as_secs_f64() * 1000.0;
 
         let work_ms = work_start.elapsed().as_secs_f64() * 1000.0;
-        self.metrics.record_tick(work_ms, is_repeat, skipped_slots);
+        let stages = TickStageBreakdown {
+            sample_ms,
+            scale_ms,
+            encode_ms,
+            mux_ms,
+            audio_ms,
+        };
+        if work_ms > 12.0 || skipped_slots > 0 {
+            tracing::warn!(
+                "Capture tick spike pts={} skipped={} total={:.2}ms (sample={:.2}ms scale={:.2}ms encode={:.2}ms mux={:.2}ms audio={:.2}ms)",
+                pts,
+                skipped_slots,
+                work_ms,
+                sample_ms,
+                scale_ms,
+                encode_ms,
+                mux_ms,
+                audio_ms
+            );
+        }
+        self.metrics
+            .record_tick_with_stages(work_ms, stages, is_repeat, skipped_slots);
         Ok(())
     }
 
@@ -826,8 +852,8 @@ impl CapturePipeline {
                     let split = self.pending_splits.pop_front().unwrap();
                     let audio_split_pts = self.video_pts_to_audio_samples(pkt.pts);
 
-                    // Move old muxer into draining queue if audio still has ~60 ms in flight, else finish immediately.
-                    if let Some(old_muxer) = self.active_muxer.take() {
+                    // Move old segment into draining queue if audio still has ~60 ms in flight, else finish asynchronously.
+                    if let Some(old_seg_id) = self.active_segment_id.take() {
                         let old_end_pts = self
                             .active_segment_last_pts
                             .map(|p| p + 1)
@@ -836,8 +862,8 @@ impl CapturePipeline {
                         if self.audio_encoders.is_some()
                             && self.last_audio_pts_samples < audio_split_pts
                         {
-                            self.draining_muxers.push_back(DrainingMuxer {
-                                muxer: old_muxer,
+                            self.draining_segments.push_back(DrainingSegment {
+                                seg_id: old_seg_id,
                                 source_label: self.active_segment_label.clone(),
                                 video_start_pts: self.active_segment_start_pts,
                                 video_end_pts: old_end_pts,
@@ -848,8 +874,8 @@ impl CapturePipeline {
                                     .unwrap_or(false),
                             });
                         } else {
-                            self.finish_muxer(
-                                old_muxer,
+                            self.queue_finish_segment(
+                                old_seg_id,
                                 self.active_segment_label.clone(),
                                 self.active_segment_start_pts,
                                 old_end_pts,
@@ -858,12 +884,8 @@ impl CapturePipeline {
                         }
                     }
 
-                    self.active_muxer = match &split.output_path {
-                        Some(p) => Some(Self::open_segment_muxer(
-                            &self.encoder,
-                            self.audio_encoders.as_ref(),
-                            p,
-                        )?),
+                    self.active_segment_id = match &split.output_path {
+                        Some(p) => Some(self.mux_writer.open_segment_async(p.clone())?),
                         None => None,
                     };
                     self.active_segment_label = split.source_label;
@@ -891,11 +913,13 @@ impl CapturePipeline {
                 obs.on_video_packet(&pkt, &self.active_segment_label);
             }
 
-            if let Some(muxer) = self.active_muxer.as_mut() {
-                muxer.write_packet(&pkt, self.active_segment_start_pts)?;
+            if let Some(seg_id) = self.active_segment_id {
+                let pkt_pts = pkt.pts;
+                self.mux_writer
+                    .write_video_packet(seg_id, pkt, self.active_segment_start_pts)?;
                 self.active_segment_last_pts = Some(
                     self.active_segment_last_pts
-                        .map_or(pkt.pts, |prev| prev.max(pkt.pts)),
+                        .map_or(pkt_pts, |prev| prev.max(pkt_pts)),
                 );
             }
         }
@@ -914,36 +938,36 @@ impl CapturePipeline {
             // Route to the segment whose audio range contains `pkt.pts`.
             // Allow AAC encoder priming packets (e.g. -1024 samples) at segment start so Matroska
             // CodecDelay and MP4 edit lists align the first decoded audio sample to exact 0.000s.
-            let mut routed_to_draining = false;
-            for dm in self.draining_muxers.iter_mut() {
+            let mut target_seg: Option<(u64, i64)> = None;
+            let mut matched_draining = false;
+            for dm in self.draining_segments.iter() {
                 if pkt.pts < dm.audio_end_pts {
                     if pkt.pts >= dm.audio_start_pts - 2048 {
-                        dm.muxer
-                            .write_audio_packet(track_idx, &pkt, dm.audio_start_pts)?;
+                        target_seg = Some((dm.seg_id, dm.audio_start_pts));
                     }
-                    routed_to_draining = true;
+                    matched_draining = true;
                     break;
                 }
             }
-            if !routed_to_draining {
-                if let Some(muxer) = self.active_muxer.as_mut() {
+            if !matched_draining {
+                if let Some(seg_id) = self.active_segment_id {
                     if pkt.pts >= self.active_segment_audio_start_pts - 2048 {
-                        muxer.write_audio_packet(
-                            track_idx,
-                            &pkt,
-                            self.active_segment_audio_start_pts,
-                        )?;
+                        target_seg = Some((seg_id, self.active_segment_audio_start_pts));
                     }
                 }
             }
+            if let Some((seg_id, start_pts)) = target_seg {
+                self.mux_writer
+                    .write_audio_packet(seg_id, track_idx, pkt, start_pts)?;
+            }
         }
 
-        // Close any draining muxers whose audio horizon has been passed.
-        while let Some(front) = self.draining_muxers.front() {
+        // Queue finalization for any draining segments whose audio horizon has been passed.
+        while let Some(front) = self.draining_segments.front() {
             if self.last_audio_pts_samples >= front.audio_end_pts + 2048 {
-                let dm = self.draining_muxers.pop_front().unwrap();
-                self.finish_muxer(
-                    dm.muxer,
+                let dm = self.draining_segments.pop_front().unwrap();
+                self.queue_finish_segment(
+                    dm.seg_id,
                     dm.source_label,
                     dm.video_start_pts,
                     dm.video_end_pts,
@@ -956,39 +980,28 @@ impl CapturePipeline {
         Ok(())
     }
 
-    fn finish_muxer(
-        &mut self,
-        muxer: MkvMuxer,
+    fn queue_finish_segment(
+        &self,
+        seg_id: u64,
         source_label: String,
         start_pts: i64,
         end_pts: i64,
         first_packet_is_keyframe: bool,
     ) -> Result<()> {
-        let fps = self.video_cfg.fps.max(1) as f64;
-        let span_ticks = (end_pts - start_pts).max(0);
-        let duration_secs = if span_ticks > 0 {
-            span_ticks as f64 / fps
-        } else {
-            muxer.packets_written() as f64 / fps
-        };
-        let seg = CompletedSegment {
-            path: muxer.path().to_path_buf(),
-            source_label,
-            packets_written: muxer.packets_written(),
-            audio_packets_written: muxer.audio_packets_written(),
-            audio_track_count: muxer.audio_track_count(),
-            bytes_written: muxer.bytes_written(),
-            start_pts,
-            end_pts,
-            duration_secs,
-            first_packet_is_keyframe,
-        };
-        muxer.finish()?;
-        self.completed_segments.push(seg);
-        Ok(())
+        self.mux_writer.finish_segment_async(
+            seg_id,
+            SegmentFinishMeta {
+                source_label,
+                start_pts,
+                end_pts,
+                fps: self.video_cfg.fps,
+                first_packet_is_keyframe,
+            },
+        )
     }
 
-    /// Flushes remaining delayed video & audio packets and finalizes all open MKVs cleanly.
+    /// Flushes remaining delayed video & audio packets and waits for the async disk-writer
+    /// thread to finalize and close all open MKVs cleanly.
     pub fn finish(mut self) -> Result<PipelineSummary> {
         let flushed_video = self.encoder.flush()?;
         self.route_video_packets(flushed_video)?;
@@ -1019,16 +1032,16 @@ impl CapturePipeline {
             self.route_audio_packets(final_audio_pkts)?;
         }
 
-        while let Some(dm) = self.draining_muxers.pop_front() {
-            self.finish_muxer(
-                dm.muxer,
+        while let Some(dm) = self.draining_segments.pop_front() {
+            self.queue_finish_segment(
+                dm.seg_id,
                 dm.source_label,
                 dm.video_start_pts,
                 dm.video_end_pts,
                 dm.first_packet_is_keyframe,
             )?;
         }
-        if let Some(muxer) = self.active_muxer.take() {
+        if let Some(seg_id) = self.active_segment_id.take() {
             let label = self.active_segment_label.clone();
             let start_pts = self.active_segment_start_pts;
             let end_pts = self
@@ -1037,10 +1050,28 @@ impl CapturePipeline {
                 .unwrap_or(self.next_pts)
                 .max(start_pts);
             let kf = self.active_segment_first_keyframe.unwrap_or(false);
-            self.finish_muxer(muxer, label, start_pts, end_pts, kf)?;
+            self.queue_finish_segment(seg_id, label, start_pts, end_pts, kf)?;
         }
 
         let audio_tracks = self.audio_track_count();
+        let writer_segments = self.mux_writer.shutdown_and_join()?;
+        self.completed_segments.extend(writer_segments);
+
+        let metrics = self.metrics.finish();
+        tracing::info!(
+            "Capture session finished: dur={:.2}s ticks={} dropped={} avg={:.2}ms p99={:.2}ms max={:.2}ms | stages max(sample={:.2} scale={:.2} encode={:.2} mux={:.2} audio={:.2} ms)",
+            metrics.elapsed_secs,
+            metrics.total_ticks,
+            metrics.dropped_frames,
+            metrics.avg_frame_work_ms,
+            metrics.p99_frame_work_ms,
+            metrics.max_frame_work_ms,
+            metrics.max_stages.sample_ms,
+            metrics.max_stages.scale_ms,
+            metrics.max_stages.encode_ms,
+            metrics.max_stages.mux_ms,
+            metrics.max_stages.audio_ms,
+        );
         Ok(PipelineSummary {
             adapter_name: self.gpu.adapter_name.clone(),
             encoder_name: self.encoder.encoder_name().to_string(),
@@ -1049,7 +1080,7 @@ impl CapturePipeline {
             fps: self.video_cfg.fps,
             audio_tracks,
             segments: self.completed_segments,
-            metrics: self.metrics.finish(),
+            metrics,
         })
     }
 }

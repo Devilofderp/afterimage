@@ -1,3 +1,4 @@
+pub mod async_muxer;
 pub mod d3d11;
 pub mod dxgi_dupl;
 pub mod keyboard_overlay;
@@ -15,10 +16,15 @@ pub use keyboard_overlay::{
     KEY_BIT_MMB, KEY_BIT_Q, KEY_BIT_R, KEY_BIT_RMB, KEY_BIT_S, KEY_BIT_SHIFT, KEY_BIT_SPACE,
     KEY_BIT_TAB, KEY_BIT_W,
 };
-pub use metrics::{GpuSample, MetricsTracker, ProcessMetricsSnapshot, SessionMetricsReport};
+pub use async_muxer::{
+    AsyncMuxerWriter, CompletedSegment, SegmentFinishMeta, SegmentSink, SegmentSinkFactory,
+    DEFAULT_MUXER_QUEUE_CAPACITY,
+};
+pub use metrics::{
+    GpuSample, MetricsTracker, ProcessMetricsSnapshot, SessionMetricsReport, TickStageBreakdown,
+};
 pub use pipeline::{
-    CapturePipeline, CompletedSegment, PacketObserver, PipelineSummary, QpcFrameClock,
-    SwitchResult, TickDecision,
+    CapturePipeline, PacketObserver, PipelineSummary, QpcFrameClock, SwitchResult, TickDecision,
 };
 pub use source::{ActiveSource, CaptureSourceSpec};
 pub use wgc::{ensure_winrt_initialized, WgcCaptureOptions, WgcCaptureSession, WgcSessionDiagnostics};

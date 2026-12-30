@@ -31,6 +31,11 @@ pub struct FfMuxer {
 }
 
 #[repr(C)]
+pub struct FfMuxerTemplate {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub enum FfRateControlMode {
     Cqp = 0,
@@ -173,6 +178,24 @@ extern "C" {
 
     pub fn ff_packet_clone(pkt: *const FfPacket) -> *mut FfPacket;
     pub fn ff_packet_free(pkt: *mut FfPacket);
+
+    pub fn ff_muxer_template_create(
+        enc: *const FfEncoder,
+        audio_encs: *const *const FfAudioEncoder,
+        audio_track_titles: *const *const c_char,
+        num_audio_tracks: u32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut FfMuxerTemplate;
+    pub fn ff_muxer_template_destroy(tmpl: *mut FfMuxerTemplate);
+
+    pub fn ff_muxer_open_from_template(
+        output_path_utf8: *const c_char,
+        format_name: *const c_char,
+        tmpl: *const FfMuxerTemplate,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut FfMuxer;
 
     pub fn ff_muxer_open_multi(
         output_path_utf8: *const c_char,

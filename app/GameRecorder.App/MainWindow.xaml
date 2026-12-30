@@ -64,10 +64,7 @@
                                          Fill="#F43F5E" />
                             </Canvas>
                         </Viewbox>
-                        <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="AFTERIMAGE" FontSize="13" FontWeight="Bold" />
-                            <TextBlock x:Name="EngineConnText" Text="Connecting..." FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
-                        </StackPanel>
+                        <TextBlock Text="AFTERIMAGE" FontSize="13" FontWeight="Bold" VerticalAlignment="Center" />
                     </StackPanel>
                 </StackPanel>
 

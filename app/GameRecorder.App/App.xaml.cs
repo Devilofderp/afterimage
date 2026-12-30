@@ -10,6 +10,7 @@ public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Local\Afterimage_DesktopApp_SingleInstance_v1";
     private const string ActivateEventName = @"Local\Afterimage_DesktopApp_ActivateEvent_v1";
+    private const string ShutdownEventName = @"Local\Afterimage_DesktopApp_ShutdownEvent_v1";
 
     private const uint ASFW_ANY = 0xFFFFFFFF;
     private const int SW_SHOW = 5;
@@ -18,6 +19,7 @@ public partial class App : Application
     private Mutex? _instanceMutex;
     private bool _ownsMutex;
     private EventWaitHandle? _activateEvent;
+    private EventWaitHandle? _shutdownEvent;
     private ManualResetEvent? _exitEvent;
     private Thread? _activationThread;
 
@@ -68,6 +70,7 @@ public partial class App : Application
 
         _ownsMutex = true;
         _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ActivateEventName);
+        _shutdownEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ShutdownEventName);
         _exitEvent = new ManualResetEvent(initialState: false);
 
         _activationThread = new Thread(ActivationListenerLoop)
@@ -99,6 +102,9 @@ public partial class App : Application
         {
             _activateEvent?.Dispose();
             _activateEvent = null;
+
+            _shutdownEvent?.Dispose();
+            _shutdownEvent = null;
 
             _exitEvent?.Dispose();
             _exitEvent = null;
@@ -144,12 +150,13 @@ public partial class App : Application
     {
         var activateEvent = _activateEvent;
         var exitEvent = _exitEvent;
-        if (activateEvent is null || exitEvent is null)
+        var shutdownEvent = _shutdownEvent;
+        if (activateEvent is null || exitEvent is null || shutdownEvent is null)
         {
             return;
         }
 
-        var handles = new WaitHandle[] { activateEvent, exitEvent };
+        var handles = new WaitHandle[] { activateEvent, exitEvent, shutdownEvent };
         while (true)
         {
             int signaled;
@@ -171,7 +178,33 @@ public partial class App : Application
             {
                 Dispatcher.BeginInvoke(DispatcherPriority.Normal, RestoreAndFocusMainWindow);
             }
+            else if (signaled == 2)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Normal, ShutdownFromTraySignal);
+                break;
+            }
         }
+    }
+
+    private void ShutdownFromTraySignal()
+    {
+        try
+        {
+            if (MainWindow is MainWindow mw)
+            {
+                mw.PrepareForAppExit();
+                mw.Close();
+            }
+            else
+            {
+                MainWindow?.Close();
+            }
+        }
+        catch
+        {
+            // Best-effort clean window close before process shutdown.
+        }
+        Shutdown(0);
     }
 
     private void RestoreAndFocusMainWindow()

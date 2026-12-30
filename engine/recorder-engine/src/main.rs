@@ -31,7 +31,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+};
 use windows_core::HSTRING;
 
 fn init_tracing() {
@@ -171,6 +173,16 @@ fn sync_disk_folder_into_db(db: &RecorderDb, output_base: &Path) {
                 audio_tracks: info.audio_tracks,
                 thumbnail_path: None,
             });
+        }
+    }
+}
+
+fn signal_desktop_app_shutdown() {
+    let event_name = HSTRING::from("Local\\Afterimage_DesktopApp_ShutdownEvent_v1");
+    unsafe {
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, &event_name) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
         }
     }
 }
@@ -894,7 +906,8 @@ fn main() -> Result<()> {
                     let _ = c.save_default();
                     auto.update_config(c);
                 }
-                TrayCommand::ExitEngine => {
+                TrayCommand::ExitApp => {
+                    signal_desktop_app_shutdown();
                     should_exit = true;
                 }
             }

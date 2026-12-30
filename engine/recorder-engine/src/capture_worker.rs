@@ -319,7 +319,7 @@ impl CaptureWorker {
         let (tx, rx) = mpsc::channel();
         let sent = self.cmd_tx.send(WorkerCmd::Stop(tx)).is_ok();
         let res = if sent {
-            rx.recv_timeout(Duration::from_secs(5))
+            rx.recv_timeout(Duration::from_secs(15))
                 .map_err(|_| anyhow!("Timed out stopping capture worker"))?
         } else {
             Err(anyhow!("Capture worker had already exited"))

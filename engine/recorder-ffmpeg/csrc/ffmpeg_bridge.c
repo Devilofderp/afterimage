@@ -61,6 +61,16 @@ struct FfMuxer {
     int header_written;
 };
 
+struct FfMuxerTemplate {
+    AVCodecParameters *video_par;
+    AVRational video_enc_tb;
+    AVRational video_framerate;
+    uint32_t num_audio_streams;
+    AVCodecParameters *audio_pars[FF_MAX_AUDIO_TRACKS];
+    AVRational audio_enc_tb[FF_MAX_AUDIO_TRACKS];
+    char audio_titles[FF_MAX_AUDIO_TRACKS][128];
+};
+
 static void write_err(char *buf, size_t len, const char *prefix, int averr) {
     if (!buf || len == 0) {
         return;
@@ -808,9 +818,22 @@ void ff_packet_free(FfPacket *pkt) {
 
 /* ==================== MULTI-TRACK MUXER ==================== */
 
-FfMuxer *ff_muxer_open_multi(
-    const char *output_path_utf8,
-    const char *format_name,
+void ff_muxer_template_destroy(FfMuxerTemplate *tmpl) {
+    if (!tmpl) {
+        return;
+    }
+    if (tmpl->video_par) {
+        avcodec_parameters_free(&tmpl->video_par);
+    }
+    for (uint32_t i = 0; i < FF_MAX_AUDIO_TRACKS; ++i) {
+        if (tmpl->audio_pars[i]) {
+            avcodec_parameters_free(&tmpl->audio_pars[i]);
+        }
+    }
+    free(tmpl);
+}
+
+FfMuxerTemplate *ff_muxer_template_create(
     const FfEncoder *enc,
     const FfAudioEncoder *const *audio_encs,
     const char *const *audio_track_titles,
@@ -818,12 +841,74 @@ FfMuxer *ff_muxer_open_multi(
     char *err_buf,
     size_t err_buf_len
 ) {
-    if (!output_path_utf8 || !format_name || !enc || !enc->codec_ctx) {
-        write_err(err_buf, err_buf_len, "Invalid arguments to ff_muxer_open_multi", 0);
+    if (!enc || !enc->codec_ctx) {
+        write_err(err_buf, err_buf_len, "Invalid video encoder in ff_muxer_template_create", 0);
         return NULL;
     }
     if (num_audio_tracks > FF_MAX_AUDIO_TRACKS) {
         write_err(err_buf, err_buf_len, "Too many audio tracks requested", 0);
+        return NULL;
+    }
+
+    FfMuxerTemplate *tmpl = (FfMuxerTemplate *)calloc(1, sizeof(FfMuxerTemplate));
+    if (!tmpl) {
+        write_err(err_buf, err_buf_len, "out of memory allocating FfMuxerTemplate", 0);
+        return NULL;
+    }
+
+    tmpl->video_par = avcodec_parameters_alloc();
+    if (!tmpl->video_par) {
+        write_err(err_buf, err_buf_len, "avcodec_parameters_alloc(video) failed", 0);
+        ff_muxer_template_destroy(tmpl);
+        return NULL;
+    }
+    int ret = avcodec_parameters_from_context(tmpl->video_par, enc->codec_ctx);
+    if (ret < 0) {
+        write_err(err_buf, err_buf_len, "avcodec_parameters_from_context(video) failed", ret);
+        ff_muxer_template_destroy(tmpl);
+        return NULL;
+    }
+    tmpl->video_enc_tb = enc->codec_ctx->time_base;
+    tmpl->video_framerate = enc->codec_ctx->framerate;
+    tmpl->num_audio_streams = num_audio_tracks;
+
+    for (uint32_t i = 0; i < num_audio_tracks; ++i) {
+        const FfAudioEncoder *aenc = audio_encs ? audio_encs[i] : NULL;
+        if (!aenc || !aenc->codec_ctx) {
+            write_err(err_buf, err_buf_len, "Null audio encoder passed to ff_muxer_template_create", 0);
+            ff_muxer_template_destroy(tmpl);
+            return NULL;
+        }
+        tmpl->audio_pars[i] = avcodec_parameters_alloc();
+        if (!tmpl->audio_pars[i]) {
+            write_err(err_buf, err_buf_len, "avcodec_parameters_alloc(audio) failed", 0);
+            ff_muxer_template_destroy(tmpl);
+            return NULL;
+        }
+        ret = avcodec_parameters_from_context(tmpl->audio_pars[i], aenc->codec_ctx);
+        if (ret < 0) {
+            write_err(err_buf, err_buf_len, "avcodec_parameters_from_context(audio) failed", ret);
+            ff_muxer_template_destroy(tmpl);
+            return NULL;
+        }
+        tmpl->audio_enc_tb[i] = aenc->codec_ctx->time_base;
+        if (audio_track_titles && audio_track_titles[i] && audio_track_titles[i][0] != '\0') {
+            snprintf(tmpl->audio_titles[i], sizeof(tmpl->audio_titles[i]), "%s", audio_track_titles[i]);
+        }
+    }
+
+    return tmpl;
+}
+
+FfMuxer *ff_muxer_open_from_template(
+    const char *output_path_utf8,
+    const char *format_name,
+    const FfMuxerTemplate *tmpl,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!output_path_utf8 || !format_name || !tmpl || !tmpl->video_par) {
+        write_err(err_buf, err_buf_len, "Invalid arguments to ff_muxer_open_from_template", 0);
         return NULL;
     }
 
@@ -841,9 +926,9 @@ FfMuxer *ff_muxer_open_multi(
         return NULL;
     }
 
-    ret = avcodec_parameters_from_context(video_stream->codecpar, enc->codec_ctx);
+    ret = avcodec_parameters_copy(video_stream->codecpar, tmpl->video_par);
     if (ret < 0) {
-        write_err(err_buf, err_buf_len, "avcodec_parameters_from_context(video) failed", ret);
+        write_err(err_buf, err_buf_len, "avcodec_parameters_copy(video) failed", ret);
         avformat_free_context(fmt_ctx);
         return NULL;
     }
@@ -852,9 +937,9 @@ FfMuxer *ff_muxer_open_multi(
     } else {
         video_stream->codecpar->codec_tag = 0;
     }
-    video_stream->time_base = enc->codec_ctx->time_base;
-    video_stream->avg_frame_rate = enc->codec_ctx->framerate;
-    video_stream->r_frame_rate = enc->codec_ctx->framerate;
+    video_stream->time_base = tmpl->video_enc_tb;
+    video_stream->avg_frame_rate = tmpl->video_framerate;
+    video_stream->r_frame_rate = tmpl->video_framerate;
 
     FfMuxer *muxer = (FfMuxer *)calloc(1, sizeof(FfMuxer));
     if (!muxer) {
@@ -864,13 +949,12 @@ FfMuxer *ff_muxer_open_multi(
     }
     muxer->fmt_ctx = fmt_ctx;
     muxer->video_stream = video_stream;
-    muxer->video_enc_tb = enc->codec_ctx->time_base;
-    muxer->num_audio_streams = num_audio_tracks;
+    muxer->video_enc_tb = tmpl->video_enc_tb;
+    muxer->num_audio_streams = tmpl->num_audio_streams;
 
-    for (uint32_t i = 0; i < num_audio_tracks; ++i) {
-        const FfAudioEncoder *aenc = audio_encs ? audio_encs[i] : NULL;
-        if (!aenc || !aenc->codec_ctx) {
-            write_err(err_buf, err_buf_len, "Null audio encoder passed to ff_muxer_open_multi", 0);
+    for (uint32_t i = 0; i < tmpl->num_audio_streams; ++i) {
+        if (!tmpl->audio_pars[i]) {
+            write_err(err_buf, err_buf_len, "Null audio params in FfMuxerTemplate", 0);
             avformat_free_context(fmt_ctx);
             free(muxer);
             return NULL;
@@ -882,26 +966,26 @@ FfMuxer *ff_muxer_open_multi(
             free(muxer);
             return NULL;
         }
-        ret = avcodec_parameters_from_context(astream->codecpar, aenc->codec_ctx);
+        ret = avcodec_parameters_copy(astream->codecpar, tmpl->audio_pars[i]);
         if (ret < 0) {
-            write_err(err_buf, err_buf_len, "avcodec_parameters_from_context(audio) failed", ret);
+            write_err(err_buf, err_buf_len, "avcodec_parameters_copy(audio) failed", ret);
             avformat_free_context(fmt_ctx);
             free(muxer);
             return NULL;
         }
         astream->codecpar->codec_tag = 0;
-        astream->time_base = aenc->codec_ctx->time_base;
+        astream->time_base = tmpl->audio_enc_tb[i];
         if (i == 0) {
             astream->disposition |= AV_DISPOSITION_DEFAULT;
         } else {
             astream->disposition = 0;
         }
-        if (audio_track_titles && audio_track_titles[i] && audio_track_titles[i][0] != '\0') {
-            av_dict_set(&astream->metadata, "title", audio_track_titles[i], 0);
-            av_dict_set(&astream->metadata, "handler_name", audio_track_titles[i], 0);
+        if (tmpl->audio_titles[i][0] != '\0') {
+            av_dict_set(&astream->metadata, "title", tmpl->audio_titles[i], 0);
+            av_dict_set(&astream->metadata, "handler_name", tmpl->audio_titles[i], 0);
         }
         muxer->audio_streams[i] = astream;
-        muxer->audio_enc_tb[i] = aenc->codec_ctx->time_base;
+        muxer->audio_enc_tb[i] = tmpl->audio_enc_tb[i];
     }
 
     if (!(fmt_ctx->oformat->flags & AVFMT_NOFILE)) {
@@ -947,6 +1031,42 @@ FfMuxer *ff_muxer_open_multi(
 
     muxer->scratch_pkt = scratch;
     muxer->header_written = 1;
+    return muxer;
+}
+
+FfMuxer *ff_muxer_open_multi(
+    const char *output_path_utf8,
+    const char *format_name,
+    const FfEncoder *enc,
+    const FfAudioEncoder *const *audio_encs,
+    const char *const *audio_track_titles,
+    uint32_t num_audio_tracks,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!output_path_utf8 || !format_name || !enc || !enc->codec_ctx) {
+        write_err(err_buf, err_buf_len, "Invalid arguments to ff_muxer_open_multi", 0);
+        return NULL;
+    }
+    FfMuxerTemplate *tmpl = ff_muxer_template_create(
+        enc,
+        audio_encs,
+        audio_track_titles,
+        num_audio_tracks,
+        err_buf,
+        err_buf_len
+    );
+    if (!tmpl) {
+        return NULL;
+    }
+    FfMuxer *muxer = ff_muxer_open_from_template(
+        output_path_utf8,
+        format_name,
+        tmpl,
+        err_buf,
+        err_buf_len
+    );
+    ff_muxer_template_destroy(tmpl);
     return muxer;
 }
 

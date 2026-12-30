@@ -16,6 +16,7 @@ typedef struct FfAudioEncoder FfAudioEncoder;
 typedef struct FfHwFrame FfHwFrame;
 typedef struct FfPacket FfPacket;
 typedef struct FfMuxer FfMuxer;
+typedef struct FfMuxerTemplate FfMuxerTemplate;
 
 typedef enum FfRateControlMode {
     FF_RC_CQP = 0,
@@ -156,6 +157,27 @@ int32_t ff_audio_encoder_flush(
 /* Frees or ref-count clones an owned packet received from FfPacketCallback. */
 FfPacket *ff_packet_clone(const FfPacket *pkt);
 void ff_packet_free(FfPacket *pkt);
+
+/* Creates an immutable, thread-safe snapshot of video+audio codec parameters so a background
+ * disk-writer thread can open new MKV/MP4 segments without touching active encoder contexts. */
+FfMuxerTemplate *ff_muxer_template_create(
+    const FfEncoder *enc,
+    const FfAudioEncoder *const *audio_encs,
+    const char *const *audio_track_titles,
+    uint32_t num_audio_tracks,
+    char *err_buf,
+    size_t err_buf_len
+);
+void ff_muxer_template_destroy(FfMuxerTemplate *tmpl);
+
+/* Opens a Matroska (.mkv) or MP4 (.mp4) muxer from an immutable FfMuxerTemplate (safe on any thread). */
+FfMuxer *ff_muxer_open_from_template(
+    const char *output_path_utf8,
+    const char *format_name, /* "matroska" or "mp4" */
+    const FfMuxerTemplate *tmpl,
+    char *err_buf,
+    size_t err_buf_len
+);
 
 /* Opens a Matroska (.mkv) or MP4 (.mp4) muxer with 1 video stream and 0..FF_MAX_AUDIO_TRACKS audio streams. */
 FfMuxer *ff_muxer_open_multi(

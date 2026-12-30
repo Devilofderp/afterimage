@@ -30,6 +30,15 @@ pub struct GpuSample {
     pub vram_used_mb: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TickStageBreakdown {
+    pub sample_ms: f64,
+    pub scale_ms: f64,
+    pub encode_ms: f64,
+    pub mux_ms: f64,
+    pub audio_ms: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionMetricsReport {
     pub elapsed_secs: f64,
@@ -40,6 +49,8 @@ pub struct SessionMetricsReport {
     pub avg_frame_work_ms: f64,
     pub p99_frame_work_ms: f64,
     pub max_frame_work_ms: f64,
+    pub avg_stages: TickStageBreakdown,
+    pub max_stages: TickStageBreakdown,
     pub avg_process_cpu_percent: f64,
     pub peak_working_set_mb: f64,
     pub peak_private_commit_mb: f64,
@@ -52,6 +63,8 @@ pub struct MetricsTracker {
     start_cpu_100ns: u64,
     logical_cores: f64,
     frame_work_ms: Vec<f64>,
+    stage_sum: TickStageBreakdown,
+    stage_max: TickStageBreakdown,
     peak_ws_mb: f64,
     peak_private_mb: f64,
     total_ticks: u64,
@@ -81,6 +94,8 @@ impl MetricsTracker {
             start_cpu_100ns,
             logical_cores,
             frame_work_ms: Vec::with_capacity(1024),
+            stage_sum: TickStageBreakdown::default(),
+            stage_max: TickStageBreakdown::default(),
             peak_ws_mb: 0.0,
             peak_private_mb: 0.0,
             total_ticks: 0,
@@ -93,12 +108,32 @@ impl MetricsTracker {
     }
 
     pub fn record_tick(&mut self, work_ms: f64, is_repeat: bool, dropped_slots: u64) {
+        self.record_tick_with_stages(work_ms, TickStageBreakdown::default(), is_repeat, dropped_slots);
+    }
+
+    pub fn record_tick_with_stages(
+        &mut self,
+        work_ms: f64,
+        stages: TickStageBreakdown,
+        is_repeat: bool,
+        dropped_slots: u64,
+    ) {
         self.total_ticks += 1;
         self.encoded_frames += 1;
         if is_repeat {
             self.repeated_frames += 1;
         }
         self.dropped_frames = self.dropped_frames.saturating_add(dropped_slots);
+        self.stage_sum.sample_ms += stages.sample_ms;
+        self.stage_sum.scale_ms += stages.scale_ms;
+        self.stage_sum.encode_ms += stages.encode_ms;
+        self.stage_sum.mux_ms += stages.mux_ms;
+        self.stage_sum.audio_ms += stages.audio_ms;
+        self.stage_max.sample_ms = self.stage_max.sample_ms.max(stages.sample_ms);
+        self.stage_max.scale_ms = self.stage_max.scale_ms.max(stages.scale_ms);
+        self.stage_max.encode_ms = self.stage_max.encode_ms.max(stages.encode_ms);
+        self.stage_max.mux_ms = self.stage_max.mux_ms.max(stages.mux_ms);
+        self.stage_max.audio_ms = self.stage_max.audio_ms.max(stages.audio_ms);
         // Keep a bounded sliding sample window so multi-hour sessions never grow unboundedly.
         if self.frame_work_ms.len() < 3600 {
             self.frame_work_ms.push(work_ms);
@@ -164,6 +199,15 @@ impl MetricsTracker {
         };
         let max = sorted.last().copied().unwrap_or(0.0);
 
+        let denom = self.total_ticks.max(1) as f64;
+        let avg_stages = TickStageBreakdown {
+            sample_ms: self.stage_sum.sample_ms / denom,
+            scale_ms: self.stage_sum.scale_ms / denom,
+            encode_ms: self.stage_sum.encode_ms / denom,
+            mux_ms: self.stage_sum.mux_ms / denom,
+            audio_ms: self.stage_sum.audio_ms / denom,
+        };
+
         SessionMetricsReport {
             elapsed_secs: snap.elapsed_secs,
             total_ticks: self.total_ticks,
@@ -173,6 +217,8 @@ impl MetricsTracker {
             avg_frame_work_ms: avg,
             p99_frame_work_ms: p99,
             max_frame_work_ms: max,
+            avg_stages,
+            max_stages: self.stage_max,
             avg_process_cpu_percent: snap.process_cpu_percent,
             peak_working_set_mb: self.peak_ws_mb.max(snap.working_set_mb),
             peak_private_commit_mb: self.peak_private_mb.max(snap.private_commit_mb),

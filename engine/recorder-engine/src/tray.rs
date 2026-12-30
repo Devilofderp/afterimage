@@ -33,7 +33,7 @@ const CMD_CLIP_120: usize = 1013;
 const CMD_CLIP_300: usize = 1014;
 const CMD_TOGGLE_DESKTOP: usize = 1020;
 const CMD_TOGGLE_OVERLAYS: usize = 1021;
-const CMD_EXIT_ENGINE: usize = 1099;
+const CMD_EXIT_APP: usize = 1099;
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
@@ -42,7 +42,7 @@ pub enum TrayCommand {
     SaveClip(u32),
     ToggleDesktopMode,
     ToggleOverlays,
-    ExitEngine,
+    ExitApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -216,7 +216,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         Some(vis.include_overlays),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add_item(CMD_EXIT_ENGINE, "Exit Afterimage Engine", None);
+    add_item(CMD_EXIT_APP, "Exit Afterimage", None);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -287,7 +287,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 CMD_CLIP_300 => Some(TrayCommand::SaveClip(300)),
                 CMD_TOGGLE_DESKTOP => Some(TrayCommand::ToggleDesktopMode),
                 CMD_TOGGLE_OVERLAYS => Some(TrayCommand::ToggleOverlays),
-                CMD_EXIT_ENGINE => Some(TrayCommand::ExitEngine),
+                CMD_EXIT_APP => Some(TrayCommand::ExitApp),
                 _ => None,
             };
             if let Some(c) = cmd {

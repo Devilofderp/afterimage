@@ -606,6 +606,87 @@ impl Drop for FfmpegAudioEncoder {
     }
 }
 
+/// Thread-safe immutable snapshot of video & audio codec parameters so a background disk-writer
+/// thread can open new MKV/MP4 segment muxers without touching active encoder contexts.
+pub struct MuxerTemplate {
+    raw: *mut ffi::FfMuxerTemplate,
+    audio_track_count: u32,
+}
+
+unsafe impl Send for MuxerTemplate {}
+unsafe impl Sync for MuxerTemplate {}
+
+impl MuxerTemplate {
+    pub fn from_encoders(
+        enc: &FfmpegHwEncoder,
+        audio_encoders: &[&FfmpegAudioEncoder],
+        track_titles: &[&str],
+    ) -> Result<Self> {
+        let aenc_ptrs: Vec<*const ffi::FfAudioEncoder> =
+            audio_encoders.iter().map(|e| e.raw as *const _).collect();
+        let c_titles: Vec<CString> = (0..audio_encoders.len())
+            .map(|i| {
+                let title = track_titles.get(i).copied().unwrap_or("");
+                CString::new(title).unwrap_or_else(|_| CString::new("").unwrap())
+            })
+            .collect();
+        let title_ptrs: Vec<*const c_char> = c_titles.iter().map(|s| s.as_ptr()).collect();
+
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_muxer_template_create(
+                enc.raw,
+                if aenc_ptrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    aenc_ptrs.as_ptr()
+                },
+                if title_ptrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    title_ptrs.as_ptr()
+                },
+                audio_encoders.len() as u32,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(anyhow!(
+                "Failed to create muxer template: {}",
+                read_err_buf(&err_buf)
+            ));
+        }
+        Ok(Self {
+            raw,
+            audio_track_count: audio_encoders.len() as u32,
+        })
+    }
+
+    pub fn audio_track_count(&self) -> u32 {
+        self.audio_track_count
+    }
+
+    pub fn open_mkv_muxer(&self, output_path: &Path) -> Result<MkvMuxer> {
+        MkvMuxer::open_from_template(output_path, "matroska", self)
+    }
+
+    pub fn open_mp4_muxer(&self, output_path: &Path) -> Result<MkvMuxer> {
+        MkvMuxer::open_from_template(output_path, "mp4", self)
+    }
+}
+
+impl Drop for MuxerTemplate {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::ff_muxer_template_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
 pub struct MkvMuxer {
     raw: *mut ffi::FfMuxer,
     path: std::path::PathBuf,
@@ -618,6 +699,51 @@ pub struct MkvMuxer {
 unsafe impl Send for MkvMuxer {}
 
 impl MkvMuxer {
+    pub fn open_from_template(
+        output_path: &Path,
+        format_name: &str,
+        tmpl: &MuxerTemplate,
+    ) -> Result<Self> {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create output directory {}", parent.display())
+                })?;
+            }
+        }
+        let path_str = output_path
+            .to_str()
+            .ok_or_else(|| anyhow!("Output path is not valid UTF-8: {}", output_path.display()))?;
+        let c_path = CString::new(path_str)?;
+        let c_fmt = CString::new(format_name)?;
+
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_muxer_open_from_template(
+                c_path.as_ptr(),
+                c_fmt.as_ptr(),
+                tmpl.raw,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(anyhow!(
+                "Failed to open muxer for {}: {}",
+                output_path.display(),
+                read_err_buf(&err_buf)
+            ));
+        }
+        Ok(Self {
+            raw,
+            path: output_path.to_path_buf(),
+            video_packets_written: 0,
+            audio_packets_written: 0,
+            bytes_written: 0,
+            audio_track_count: tmpl.audio_track_count,
+        })
+    }
+
     pub fn open_multi(
         output_path: &Path,
         format_name: &str,
