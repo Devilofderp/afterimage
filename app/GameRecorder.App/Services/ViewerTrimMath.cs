@@ -3,10 +3,6 @@ using System.Text;
 
 namespace GameRecorder.App.Services;
 
-/// <summary>
-/// Pure helper math for Viewer video click detection, draggable In/Out trim handles,
-/// clip duration formatting, and standalone MP4 export filename generation.
-/// </summary>
 public static class ViewerTrimMath
 {
     public const double MinTrimSpanSecs = 0.1;

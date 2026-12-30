@@ -33,7 +33,6 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows_core::Interface;
 
-/// Enumerates all hardware DXGI GPU adapters on the machine (excluding WARP/software adapters).
 pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterInfo> {
     let mut out = Vec::new();
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
@@ -99,7 +98,6 @@ fn find_adapter_by_name(name: &str) -> Option<IDXGIAdapter> {
     }
 }
 
-/// Shared GPU context holding the single D3D11 device used across WGC, VideoProcessor scaling, and NVENC.
 pub struct GpuContext {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -121,8 +119,7 @@ impl GpuContext {
         Self::new_on_dxgi_adapter(chosen_adapter.as_ref())
     }
 
-    /// Creates a separate independent `ID3D11Device` on the exact same GPU adapter as `self`
-    /// so dedicated capture/encoder stages never contend on `ID3D11Multithread` locks.
+    // Independent ID3D11Device on the same adapter avoids ID3D11Multithread contention between stages.
     pub fn new_sibling_on_same_adapter(&self) -> Result<Self> {
         let dxgi_device: IDXGIDevice = self
             .device
@@ -165,7 +162,7 @@ impl GpuContext {
         let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
         let context = context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
 
-        // Enable D3D11 multithread protection because WGC callbacks, scaling, and FFmpeg NVENC share the device.
+        // Required because WGC callbacks, scaling, and FFmpeg share this device.
         if let Ok(mt) = context.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
@@ -183,8 +180,7 @@ impl GpuContext {
         let dxgi_device: IDXGIDevice = device
             .cast()
             .context("Failed to cast ID3D11Device to IDXGIDevice")?;
-        // Elevate WDDM GPU scheduling priority so lightweight capture/scaling work is not
-        // queued behind a 99%-saturated 3D game frame queue.
+        // Raise WDDM GPU priority so capture/scaling is not queued behind a saturated 3D game.
         unsafe {
             let mut granted: Option<i32> = None;
             let mut last_err = None;
@@ -244,8 +240,7 @@ impl GpuContext {
     }
 }
 
-/// Computes an aspect-preserving letterbox/pillarbox rect inside `dst_w x dst_h`,
-/// even-aligned for clean NV12 4:2:0 chroma boundaries. Never stretches the image.
+// Even-aligned aspect-preserving rect for NV12 4:2:0 chroma boundaries.
 pub fn compute_letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return Rect {
@@ -268,7 +263,6 @@ pub fn compute_letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
     }
 
     if lhs > rhs {
-        // Source is wider than destination -> letterbox (top/bottom black bars)
         let mut h = ((dst_w as u64 * src_h as u64 + (src_w as u64 / 2)) / src_w as u64) as u32;
         h = (h & !1).clamp(2, dst_h);
         let top = ((dst_h - h) / 2) & !1;
@@ -279,7 +273,6 @@ pub fn compute_letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
             bottom: (top + h).min(dst_h) as i32,
         }
     } else {
-        // Source is taller than destination -> pillarbox (left/right black bars)
         let mut w = ((dst_h as u64 * src_w as u64 + (src_h as u64 / 2)) / src_h as u64) as u32;
         w = (w & !1).clamp(2, dst_w);
         let left = ((dst_w - w) / 2) & !1;
@@ -292,7 +285,6 @@ pub fn compute_letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
     }
 }
 
-/// Hardware GPU scaler + BT.709 BGRA->NV12 converter built on D3D11 VideoProcessor.
 pub struct GpuScaler {
     out_width: u32,
     out_height: u32,
@@ -326,7 +318,6 @@ impl GpuScaler {
         }
     }
 
-    /// Releases cached input views (called when hot-swapping capture sources so old ring textures drop promptly).
     pub fn clear_input_view_cache(&mut self) {
         self.input_view_cache.clear();
     }
@@ -365,7 +356,6 @@ impl GpuScaler {
         };
 
         unsafe {
-            // Configure BT.709 RGB full-range input -> BT.709 YCbCr studio-range NV12 output.
             if let Some(vc1) = &gpu.video_context1 {
                 vc1.VideoProcessorSetStreamColorSpace1(
                     &processor,
@@ -388,7 +378,6 @@ impl GpuScaler {
                     .VideoProcessorSetOutputColorSpace(&processor, &out_cs);
             }
 
-            // Fill letterbox / pillarbox margins with pure black.
             let black = D3D11_VIDEO_COLOR {
                 Anonymous: D3D11_VIDEO_COLOR_0 {
                     RGBA: D3D11_VIDEO_COLOR_RGBA {
@@ -401,7 +390,7 @@ impl GpuScaler {
             };
             gpu.video_context
                 .VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
-            // Disable automatic stream filtering/processing enhancements that distort desktop/UI text.
+            // Disable driver auto-processing that distorts desktop/UI text.
             gpu.video_context
                 .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
         }
@@ -477,8 +466,6 @@ impl GpuScaler {
         Ok(())
     }
 
-    /// Zero-copy GPU scale + crop + aspect-preserving letterbox into a full-range BGRA render target
-    /// (used right before alpha-blending the keyboard overlay quad).
     pub fn scale_to_bgra(
         &mut self,
         gpu: &GpuContext,
@@ -641,7 +628,6 @@ impl GpuScaler {
         Ok(tex)
     }
 
-    /// Zero-copy GPU scale, crop, aspect-preserving letterbox/pillarbox, and BGRA->NV12 conversion.
     pub fn scale_to_nv12(
         &mut self,
         gpu: &GpuContext,
@@ -735,7 +721,7 @@ impl GpuScaler {
                         .insert(src_key, (src_tex.clone(), view.clone()));
                     view
                 } else {
-                    // GPU-only copy fallback if a driver rejects binding a shared surface directly.
+                    // Copy to a local texture if the driver rejects binding a shared surface directly.
                     let copy_tex = self.get_or_create_fallback_copy(gpu, tex_w, tex_h)?;
                     unsafe {
                         gpu.context.CopyResource(&copy_tex, src_tex);
@@ -858,7 +844,6 @@ impl GpuScaler {
                 0,
                 &[stream],
             );
-            // Drop the ManuallyDrop reference cleanly.
             drop(in_view);
             blt_res.context("VideoProcessorBlt failed")?;
         }
@@ -866,8 +851,6 @@ impl GpuScaler {
         Ok(())
     }
 
-    /// Zero-shader GPU `CopyResource` fast path into a BGRA encoder surface when source matches
-    /// output dimensions with no crop; falls back to `scale_to_bgra` when scaling/letterboxing is needed.
     pub fn copy_or_scale_to_bgra(
         &mut self,
         gpu: &GpuContext,
@@ -919,7 +902,6 @@ impl GpuScaler {
         self.scale_to_bgra(gpu, src_tex, src_crop, dst_bgra_tex)
     }
 
-    /// Populates a pooled D3D11 encoder surface (BGRA direct copy/scale or NV12 VideoProcessorBlt).
     pub fn prepare_encoder_frame(
         &mut self,
         gpu: &GpuContext,
@@ -938,7 +920,6 @@ impl GpuScaler {
     }
 }
 
-/// GPU-only composite canvas for `DesktopTarget::AllMonitors` (e.g., triple-monitor 5760x1080).
 pub struct MultiMonitorCanvas {
     pub bounds: Rect,
     pub texture: ID3D11Texture2D,

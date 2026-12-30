@@ -96,7 +96,6 @@ public partial class App : Application
         }
         catch
         {
-            // Ignore shutdown synchronization errors on exit.
         }
         finally
         {
@@ -202,7 +201,6 @@ public partial class App : Application
         }
         catch
         {
-            // Best-effort clean window close before process shutdown.
         }
         Shutdown(0);
     }

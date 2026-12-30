@@ -4,9 +4,6 @@ using GameRecorder.App.Models;
 
 namespace GameRecorder.App.Services;
 
-/// <summary>
-/// Deterministic newest-first filtering and ordering for Library recordings and clips.
-/// </summary>
 public static class RecordingOrdering
 {
     public static DateTimeOffset ParseSortTimestampUtc(RecordingEntryDto entry)
@@ -64,7 +61,6 @@ public static class RecordingOrdering
         string? selectedGame = null,
         string? searchQuery = null)
     {
-        // Live recordings are active sessions, never clips.
         if (clipsOnly) return false;
 
         var normalizedGame = NormalizeGameName(activeGameName);

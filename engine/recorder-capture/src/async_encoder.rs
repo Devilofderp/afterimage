@@ -21,9 +21,7 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::Interface;
 
-/// Bounded GPU handoff ring depth between `afterimage-capture` and `afterimage-video-encoder`.
-/// 16 frames = 267 ms of cushion at 60 FPS (~126 MB VRAM at 1080p BGRA) on top of NVENC's
-/// internal async pipeline (`delay=6`, +100 ms) so even 200+ ms game 3D bursts drop 0 frames.
+// 16-frame (~267 ms at 60 FPS) GPU handoff ring absorbs heavy 3D bursts without dropping frames.
 pub const ASYNC_ENCODER_QUEUE_CAPACITY: usize = 16;
 
 pub struct EncodedVideoBatch {
@@ -32,8 +30,6 @@ pub struct EncodedVideoBatch {
     pub submitted_pts: i64,
 }
 
-/// Claimed capture-side GPU handoff surface whose keyed mutex (`key == 0`) is currently owned
-/// by `afterimage-capture`. Call `submit_handoff_slot` (or drop to release cleanly).
 pub struct CaptureHandoffSlot {
     pub slot_idx: usize,
     pub texture: ID3D11Texture2D,
@@ -79,11 +75,7 @@ impl SendEncGpu {
     }
 }
 
-/// Dedicated background video encoder thread (`afterimage-video-encoder`) running on its own
-/// sibling `ID3D11Device` and fed by a 16-slot `IDXGIKeyedMutex` GPU texture ring.
-///
-/// Isolating NVENC onto a separate `ID3D11Device` guarantees that `afterimage-capture` NEVER
-/// blocks on `ID3D11Multithread` locks or `NvEncLockBitstream` during heavy 99% game 3D spikes.
+// Runs NVENC on a sibling ID3D11Device so capture never contends on ID3D11Multithread or NvEncLockBitstream.
 pub struct AsyncVideoEncoder {
     encoder_name: String,
     uses_bgra_input: bool,
@@ -97,8 +89,6 @@ pub struct AsyncVideoEncoder {
 }
 
 impl AsyncVideoEncoder {
-    /// Starts the dedicated encoder thread using a pre-opened sibling `enc_gpu` + `enc_hw` + `encoder`
-    /// (allowing the caller to build `MuxerTemplate`s before moving `encoder` onto the worker thread).
     pub fn start(
         capture_gpu: &GpuContext,
         enc_gpu: GpuContext,
@@ -255,8 +245,7 @@ impl AsyncVideoEncoder {
                                 Ok(gpu_frame)
                             });
                             let _ = keyed_mutex_release(enc_km, 0);
-                            // Return the handoff slot to `afterimage-capture` BEFORE entering NVENC
-                            // encode/LockBitstream so capture keeps full 16-frame burst headroom.
+                            // Return slot before entering NVENC encode so capture retains full ring headroom.
                             let _ = free_slot_tx.send(slot_idx);
 
                             let gpu_frame = match prep_res {
@@ -350,8 +339,6 @@ impl AsyncVideoEncoder {
         Err(anyhow!("{}", msg))
     }
 
-    /// Acquires the next available capture-side handoff slot and locks its `IDXGIKeyedMutex(0)`.
-    /// Returns in `<0.01 ms` unless all 16 slots (~267 ms) are simultaneously backed up.
     pub fn acquire_handoff_slot(&self) -> Result<CaptureHandoffSlot> {
         self.check_error()?;
         let slot_idx = self.free_slot_rx.recv().map_err(|_| {
@@ -364,7 +351,7 @@ impl AsyncVideoEncoder {
         self.check_error()?;
 
         let entry = &self.capture_slots[slot_idx];
-        // Encoder called ReleaseSync(0) before returning `slot_idx`, so AcquireSync(0) succeeds immediately.
+        // Encoder calls ReleaseSync(0) before returning slot_idx.
         let mut acquired = false;
         for _ in 0..200 {
             if keyed_mutex_acquire_strict(&entry.km, 0, 25) {
@@ -388,8 +375,6 @@ impl AsyncVideoEncoder {
         })
     }
 
-    /// Releases the handoff slot's keyed mutex with key `1` (WDDM GPU fence) and enqueues it
-    /// to `afterimage-video-encoder`.
     pub fn submit_handoff_slot(
         &self,
         slot: CaptureHandoffSlot,
@@ -422,7 +407,6 @@ impl AsyncVideoEncoder {
         })
     }
 
-    /// Non-blocking drain of all encoded video packet batches ready from `afterimage-video-encoder`.
     pub fn drain_ready_batches(&self) -> Vec<EncodedVideoBatch> {
         let mut out = Vec::new();
         while let Ok(batch) = self.out_rx.try_recv() {
@@ -431,8 +415,6 @@ impl AsyncVideoEncoder {
         out
     }
 
-    /// Flushes all queued frames + NVENC delayed frames, joins `afterimage-video-encoder`,
-    /// and returns all remaining encoded video batches in exact PTS order.
     pub fn flush_and_join(&mut self) -> Result<Vec<EncodedVideoBatch>> {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(VideoEncodeCmd::Flush);

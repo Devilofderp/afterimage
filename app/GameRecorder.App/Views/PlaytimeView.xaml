@@ -4,7 +4,6 @@
              Background="Transparent">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel>
-            <!-- Compact Summary Strip -->
             <Border Background="{StaticResource BgSurfaceBrush}"
                     BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                     CornerRadius="6" Padding="14,9" Margin="0,0,0,10">
@@ -40,7 +39,6 @@
                 </DockPanel>
             </Border>
 
-            <!-- Compact Ranked Games List (~38px rows) -->
             <Border Background="{StaticResource BgSurfaceBrush}"
                     BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                     CornerRadius="6" Padding="14,10" Margin="0,0,0,10">
@@ -118,7 +116,6 @@
                 </StackPanel>
             </Border>
 
-            <!-- Compact Recent Sessions -->
             <Border x:Name="RecentSessionsCard" Background="{StaticResource BgSurfaceBrush}"
                     BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                     CornerRadius="6" Padding="14,10">

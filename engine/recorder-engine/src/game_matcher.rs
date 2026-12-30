@@ -12,9 +12,7 @@ use windows::Win32::System::Registry::{
 };
 use windows_core::HSTRING;
 
-/// Built-in non-game executables (launchers, desktop utilities, browsers, wallpaper apps).
 const BUILTIN_EXCLUDED_EXES: &[&str] = &[
-    // Wallpaper & desktop pets living inside Steam folders
     "wallpaper32.exe",
     "wallpaper64.exe",
     "webwallpaper32.exe",
@@ -22,13 +20,11 @@ const BUILTIN_EXCLUDED_EXES: &[&str] = &[
     "bongocat.exe",
     "bongo cat.exe",
     "bongocat_v2.exe",
-    // Steam / Valve launchers & overlays
     "steam.exe",
     "steamwebhelper.exe",
     "gameoverlayui.exe",
     "steamservice.exe",
     "steamerrorreporter.exe",
-    // Riot / League launchers & anti-cheat tray
     "riotclientservices.exe",
     "riotclientux.exe",
     "riotclientuxrender.exe",
@@ -38,7 +34,6 @@ const BUILTIN_EXCLUDED_EXES: &[&str] = &[
     "leagueclientuxrender.exe",
     "vgc.exe",
     "vgtray.exe",
-    // Epic / Battle.net / EA / Ubisoft / GOG launchers
     "epicgameslauncher.exe",
     "epicwebhelper.exe",
     "battlenet.exe",
@@ -48,7 +43,6 @@ const BUILTIN_EXCLUDED_EXES: &[&str] = &[
     "upc.exe",
     "ubisoftconnect.exe",
     "galaxyclient.exe",
-    // Common desktop apps, browsers, recorders, shells
     "explorer.exe",
     "discord.exe",
     "medal.exe",
@@ -78,7 +72,6 @@ const BUILTIN_EXCLUDED_EXES: &[&str] = &[
     "lockapp.exe",
 ];
 
-/// Built-in non-game Steam/game folder names.
 const BUILTIN_EXCLUDED_FOLDERS: &[&str] = &[
     "wallpaper_engine",
     "wallpaper engine",
@@ -91,8 +84,7 @@ const BUILTIN_EXCLUDED_FOLDERS: &[&str] = &[
     "borderless gaming",
 ];
 
-/// Runtime host executables that are ONLY considered games when executing from inside a known game folder
-/// (e.g., tModLoader running `dotnet.exe` inside `steamapps\common\tModLoader\dotnet\dotnet.exe`).
+// Runtime hosts only count as games when launched from inside a known game folder (e.g. tModLoader).
 const RUNTIME_HOST_EXES: &[&str] = &[
     "dotnet.exe",
     "java.exe",
@@ -101,7 +93,6 @@ const RUNTIME_HOST_EXES: &[&str] = &[
     "pythonw.exe",
 ];
 
-/// Well-known Riot / competitive game executables recognized directly by exe name.
 const KNOWN_GAME_EXES: &[(&str, &str)] = &[
     ("league of legends.exe", "League of Legends"),
     ("valorant-win64-shipping.exe", "VALORANT"),
@@ -153,12 +144,10 @@ impl GameMatcher {
         &self.libs
     }
 
-    /// Evaluates whether a live Win32 window represents a recordable game.
     pub fn match_window(&self, win: &WindowInfo) -> Option<DetectedGame> {
         if win.is_minimized {
             return None;
         }
-        // Reject tiny utility/splash windows.
         if win.bounds.width() < 320 || win.bounds.height() < 240 {
             return None;
         }
@@ -166,7 +155,6 @@ impl GameMatcher {
         self.classify_candidate(win.hwnd_raw, win.pid, &win.title, &exe_path)
     }
 
-    /// Pure classification function separated from Win32 queries so every rule is unit-testable.
     pub fn classify_candidate(
         &self,
         hwnd_raw: isize,
@@ -185,12 +173,10 @@ impl GameMatcher {
             .map(Path::to_path_buf)
             .unwrap_or_default();
 
-        // 1. User Never-Record list overrides everything.
         if matches_user_list(&self.cfg.never_record, &exe_lower, &exe_path_lower, window_title) {
             return None;
         }
 
-        // 2. User Always-Record list overrides built-in exclusions & folder checks.
         if matches_user_list(&self.cfg.always_record, &exe_lower, &exe_path_lower, window_title) {
             let game_name = self
                 .derive_friendly_name(exe_path, &exe_name, window_title)
@@ -207,17 +193,14 @@ impl GameMatcher {
             });
         }
 
-        // 3. Built-in non-game / launcher exclusions.
         if BUILTIN_EXCLUDED_EXES.iter().any(|&ex| ex == exe_lower) {
             return None;
         }
 
-        // Check excluded game folder names (Wallpaper Engine, Bongo Cat, etc.).
         if path_contains_excluded_folder(&exe_path_lower) {
             return None;
         }
 
-        // 4. Known direct game executables (e.g., League of Legends.exe, VALORANT-Win64-Shipping.exe).
         for &(known_exe, friendly) in KNOWN_GAME_EXES {
             if exe_lower == known_exe {
                 return Some(DetectedGame {
@@ -233,7 +216,6 @@ impl GameMatcher {
             }
         }
 
-        // 5. Steam library folder match (also covers tModLoader running `dotnet.exe` inside steamapps\common\tModLoader!).
         if self.cfg.scan_steam_libraries {
             for common_dir in &self.libs.steam_common_dirs {
                 if let Some(game_folder_name) = first_subfolder_under(exe_path, common_dir) {
@@ -255,7 +237,6 @@ impl GameMatcher {
             }
         }
 
-        // 6. Epic Games manifest match.
         if self.cfg.scan_epic_games {
             for (install_loc, display_name) in &self.libs.epic_manifests {
                 if path_starts_with_ci(exe_path, install_loc) {
@@ -273,7 +254,6 @@ impl GameMatcher {
             }
         }
 
-        // 7. Riot Games folder match.
         if self.cfg.scan_riot_games {
             for riot_dir in &self.libs.riot_dirs {
                 if let Some(sub) = first_subfolder_under(exe_path, riot_dir) {
@@ -296,7 +276,6 @@ impl GameMatcher {
             }
         }
 
-        // 8. Custom user-configured game folders.
         for custom_dir in &self.cfg.custom_game_folders {
             if let Some(sub) = first_subfolder_under(exe_path, custom_dir) {
                 if is_excluded_folder_name(&sub) {
@@ -322,7 +301,6 @@ impl GameMatcher {
             }
         }
 
-        // Reject standalone runtime hosts (dotnet.exe, javaw.exe, etc.) outside recognized game folders.
         if RUNTIME_HOST_EXES.iter().any(|&r| r == exe_lower) {
             return None;
         }
@@ -361,7 +339,6 @@ impl GameMatcher {
         Some(clean_exe_stem(exe_name))
     }
 
-    /// Scans all current visible windows and returns the first recognized game (preferring the foreground window).
     pub fn find_running_game(&self, foreground_hwnd: Option<isize>) -> Option<DetectedGame> {
         if let Some(fg) = foreground_hwnd {
             if let Some(info) = get_window_info(windows::Win32::Foundation::HWND(fg as *mut _)) {
@@ -421,12 +398,10 @@ fn first_subfolder_under(exe_path: &Path, root: &Path) -> Option<String> {
     if !p.starts_with(&prefix) {
         return None;
     }
-    // Extract the original-case folder name from `exe_path`.
     let orig = exe_path.to_string_lossy().replace('/', "\\");
     let rest = &orig[prefix.len()..];
     let first = rest.split('\\').next()?.trim();
     if first.is_empty() || first.to_ascii_lowercase().ends_with(".exe") {
-        // Exe placed directly in the custom folder root -> use cleaned stem.
         Some(clean_exe_stem(first))
     } else {
         Some(first.to_string())
@@ -502,12 +477,10 @@ fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     }
 }
 
-/// Parses Steam's `libraryfolders.vdf` to extract all Steam library root paths portably.
 pub fn parse_steam_library_folders_vdf(vdf_content: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for line in vdf_content.lines() {
         let trimmed = line.trim();
-        // Match lines like: "path"  "H:\\SteamLibrary"
         let parts: Vec<&str> = trimmed.split('"').collect();
         if parts.len() >= 4 && parts[1].eq_ignore_ascii_case("path") {
             let unescaped = parts[3].replace("\\\\", "\\");
@@ -567,7 +540,6 @@ fn discover_game_libraries(cfg: &DetectionConfig) -> DiscoveredLibraries {
     }
 
     if cfg.scan_riot_games {
-        // Check RiotClientInstalls.json in %ProgramData%\Riot Games
         if let Ok(prog_data) = std::env::var("ProgramData") {
             let riot_json = PathBuf::from(&prog_data)
                 .join("Riot Games")
@@ -577,7 +549,6 @@ fn discover_game_libraries(cfg: &DetectionConfig) -> DiscoveredLibraries {
                     if let Some(obj) = val.as_object() {
                         for v in obj.values() {
                             if let Some(s) = v.as_str() {
-                                // e.g. "C:/Riot Games/Riot Client/RiotClientServices.exe" -> parent of Riot Client
                                 let p = PathBuf::from(s.replace('/', "\\"));
                                 if let Some(riot_root) = p.parent().and_then(Path::parent) {
                                     if riot_root.is_dir()
@@ -595,7 +566,6 @@ fn discover_game_libraries(cfg: &DetectionConfig) -> DiscoveredLibraries {
                 }
             }
         }
-        // Also scan `<Drive>:\Riot Games` on existing logical drives portably.
         let drive_mask = unsafe { GetLogicalDrives() };
         for i in 0..26u32 {
             if (drive_mask & (1 << i)) != 0 {
@@ -671,7 +641,6 @@ mod tests {
     fn recognizes_steam_tmodloader_dotnet_and_excludes_wallpaper_and_bongocat() {
         let m = test_matcher();
 
-        // tModLoader runs dotnet.exe inside its Steam folder -> recognized as "tModLoader"
         let tmod = m.classify_candidate(
             1,
             100,
@@ -680,12 +649,10 @@ mod tests {
         );
         assert_eq!(tmod.as_ref().map(|g| g.game_name.as_str()), Some("tModLoader"));
 
-        // Plain dotnet.exe outside a game folder -> NOT a game
         assert!(m
             .classify_candidate(2, 101, "MyTool", Path::new(r"C:\Program Files\dotnet\dotnet.exe"))
             .is_none());
 
-        // Wallpaper Engine & Bongo Cat inside Steam folder -> EXCLUDED
         assert!(m
             .classify_candidate(
                 3,
@@ -707,7 +674,6 @@ mod tests {
     #[test]
     fn recognizes_riot_game_and_excludes_launchers() {
         let m = test_matcher();
-        // League match -> YES
         let lol = m.classify_candidate(
             10,
             200,
@@ -719,7 +685,6 @@ mod tests {
             Some("League of Legends")
         );
 
-        // League client & Riot Client -> NO
         assert!(m
             .classify_candidate(
                 11,
@@ -749,7 +714,6 @@ mod tests {
         );
         assert!(always.is_some());
 
-        // Even inside Steam folder, never_record blocks it.
         let never = m.classify_candidate(
             21,
             301,

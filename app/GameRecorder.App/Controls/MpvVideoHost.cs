@@ -6,10 +6,6 @@ using GameRecorder.App.Services;
 
 namespace GameRecorder.App.Controls;
 
-/// <summary>
-/// Embedded native Win32 child window hosting libmpv hardware-accelerated video playback
-/// with real-time multi-track audio mixing via lavfi-complex.
-/// </summary>
 public sealed class MpvVideoHost : HwndHost
 {
     private const int WsChild = 0x40000000;
@@ -300,15 +296,11 @@ public sealed class MpvVideoHost : HwndHost
         MpvNative.Command(_mpv, "frame-back-step");
     }
 
-    /// <summary>
-    /// Applies live per-track mute and volume gains in libmpv so preview playback matches the exported MP4 mix.
-    /// When `track0IsFullMix` is true and every isolated stem is at default 100% unity gain, plays Track 1 (Full Mix)
-    /// directly with zero lavfi-complex filtergraph overhead.
-    /// </summary>
     public void ApplyTrackMix(IReadOnlyList<float> gains, bool track0IsFullMix = false)
     {
         if (!IsReady || gains.Count == 0) return;
 
+        // Play Track 1 (Full Mix) directly when all isolated stems are at unity to avoid lavfi-complex overhead.
         if (track0IsFullMix && gains.Count >= 2)
         {
             bool allStemsUnity = true;
@@ -357,8 +349,7 @@ public sealed class MpvVideoHost : HwndHost
             return;
         }
 
-        // Build live multi-track lavfi-complex filtergraph mixing all enabled tracks at their chosen volumes.
-        // Master volume and mute remain applied smoothly at the libmpv output stage after [ao].
+        // Master volume/mute stays on libmpv's output stage after [ao].
         _singleTrackGain = 1.0;
         var parts = new List<string>();
         var mixInputs = new List<string>();

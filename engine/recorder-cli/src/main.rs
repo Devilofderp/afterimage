@@ -456,7 +456,6 @@ fn cmd_verify_border(args: &[String]) -> Result<()> {
         bounds.height()
     );
 
-    // Baseline BEFORE WGC starts
     let baseline_img = CapturedRegion::capture_screen_rect(cap_x, cap_y, cap_w, cap_h)?;
     let (base_y, base_tot) = baseline_img.count_yellow_border_pixels(pad as u32, 6);
     baseline_img.save_bmp(&out_dir.join("00_baseline_no_capture.bmp"))?;
@@ -465,7 +464,6 @@ fn cmd_verify_border(args: &[String]) -> Result<()> {
         base_y, base_tot
     );
 
-    // Pass A: IsBorderRequired = true
     {
         let sess_on = WgcCaptureSession::for_window(
             &gpu,
@@ -499,7 +497,6 @@ fn cmd_verify_border(args: &[String]) -> Result<()> {
 
     std::thread::sleep(Duration::from_millis(250));
 
-    // Pass B: IsBorderRequired = false
     {
         let sess_off = WgcCaptureSession::for_window(
             &gpu,
@@ -542,8 +539,6 @@ fn cmd_verify_overlays(args: &[String]) -> Result<()> {
     );
     std::fs::create_dir_all(&out_dir)?;
 
-    // Base target window: vivid cyan (RGB 0, 210, 230) at (360, 200), size 960x540,
-    // with Overlay 1 (LEFT quadrant): same-thread owned popup tool window, vivid MAGENTA (255, 0, 255).
     let base = TestWindowHandle::spawn_main_with_owned_popup(
         "Recorder Overlay Base Window",
         360,
@@ -559,8 +554,6 @@ fn cmd_verify_overlays(args: &[String]) -> Result<()> {
     )?;
     let base_bounds = get_window_extended_bounds(HWND(base.hwnd_raw() as *mut _))?;
 
-    // Overlay 2 (RIGHT quadrant): unowned top-most layered click-through window (Discord/Game Bar style),
-    // vivid YELLOW (255, 220, 0)
     let _unowned_overlay = TestWindowHandle::spawn_unowned_topmost_overlay(
         "Recorder Unowned Topmost Overlay",
         base_bounds.left + 560,
@@ -659,7 +652,6 @@ fn cmd_verify_switch(args: &[String]) -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow!("No monitor detected"))?;
 
-    // 4:3 animated window (1024x768) so we also verify aspect-preserving GPU pillarboxing without stretch!
     let anim_win = TestWindowHandle::spawn_main(
         "Recorder Animated Switch Window",
         400,
@@ -735,7 +727,6 @@ fn cmd_verify_all_monitors(args: &[String]) -> Result<()> {
     let width = (vbounds.width().max(2) as u32) & !1;
     let height = (vbounds.height().max(2) as u32) & !1;
 
-    // Request H.264 deliberately to verify >4096 px auto-enforces HEVC!
     let video_cfg = VideoQualityConfig {
         width,
         height,
@@ -898,11 +889,6 @@ fn cmd_verify_audio(args: &[String]) -> Result<()> {
     let voice_buf = pipeline.audio_test_track_buffer(AudioTrackId::Voice).unwrap();
     let desk_buf = pipeline.audio_test_track_buffer(AudioTrackId::Desktop).unwrap();
 
-    // Inject distinct tones per track:
-    // Track 2 (Mic):     330 Hz continuous
-    // Track 3 (Game):    523 Hz with a 1.0s deliberate silence gap in [1.0s .. 2.0s)
-    // Track 4 (Voice):   784 Hz continuous
-    // Track 5 (Desktop): 1046 Hz continuous
     mic_buf.push_at_exact_sample(0, &synth_sine_stereo(330.0, 0.25, total_samples, 0));
     let sr = AUDIO_SAMPLE_RATE as usize;
     game_buf.push_at_exact_sample(0, &synth_sine_stereo(523.0, 0.25, sr, 0));
@@ -919,7 +905,6 @@ fn cmd_verify_audio(args: &[String]) -> Result<()> {
     let summary = pipeline.finish()?;
     print_summary(&summary);
 
-    // Pass 2: Real live WASAPI Mic + Process Loopback capture + mid-recording MKV split!
     let live_seg1 = out_dir.join("live_wasapi_01_desktop.mkv");
     let live_seg2 = out_dir.join("live_wasapi_02_window.mkv");
     let anim_win = TestWindowHandle::spawn_main(
@@ -992,7 +977,6 @@ fn cmd_verify_auto(args: &[String]) -> Result<()> {
     let db = RecorderDb::open(&db_path)?;
     let mut auto = AutoRecorder::new(cfg, db);
 
-    // 1. Start in Desktop fallback mode for ~2 seconds
     let t0 = std::time::Instant::now();
     while t0.elapsed() < Duration::from_secs(2) {
         auto.tick(None)?;
@@ -1003,7 +987,6 @@ fn cmd_verify_auto(args: &[String]) -> Result<()> {
         st_desk.state, st_desk.active_source_label
     );
 
-    // 2. Spawn simulated game window (triggers SetWinEventHook foreground -> automatic swap to Game MKV + playtime session)
     {
         let _game_win = TestWindowHandle::spawn_main(
             "Recorder Simulated Game Window",
@@ -1024,7 +1007,6 @@ fn cmd_verify_auto(args: &[String]) -> Result<()> {
         );
     }
 
-    // 3. Game window closed -> automatically falls back to Desktop MKV and ends playtime session
     let t2 = std::time::Instant::now();
     while t2.elapsed() < Duration::from_secs(2) {
         auto.tick(None)?;
@@ -1082,7 +1064,6 @@ fn cmd_verify_clips(args: &[String]) -> Result<()> {
 
     println!("=== PHASE 4 REPLAY BUFFER & HOTKEY CLIPS VERIFICATION ===");
 
-    // 1. Verify all 5 global hotkey presets register cleanly via RegisterHotKey (zero hooks).
     let cfg = RecorderConfig::default();
     let hk_mgr = GlobalHotkeyManager::start(cfg.hotkeys.bindings.clone());
     std::thread::sleep(Duration::from_millis(120));
@@ -1095,8 +1076,6 @@ fn cmd_verify_clips(args: &[String]) -> Result<()> {
         );
     }
 
-    // 2. Run a continuous 5-track multi-track recording across a Desktop -> Window switch
-    //    with the replay buffer persisting across the switch!
     let monitors = enumerate_monitors()?;
     let primary = monitors
         .iter()
@@ -1140,7 +1119,6 @@ fn cmd_verify_clips(args: &[String]) -> Result<()> {
     )?;
     pipeline.set_packet_observer(Some(replay.make_observer()));
 
-    // 3s Desktop -> hot-swap to Game -> 3s Game (replay buffer persists uninterrupted!)
     pipeline.record_for(Duration::from_secs(3))?;
     let sw = pipeline.switch_source(&window_spec, &seg2, Duration::from_secs(3))?;
     println!(
@@ -1160,11 +1138,9 @@ fn cmd_verify_clips(args: &[String]) -> Result<()> {
         rb_stats.keyframe_count
     );
 
-    // 3. Snapshot a 5-second clip spanning the Desktop -> Game switch and write on background thread!
     let (muxer, snap, snap_ms) = prepare_clip_write(&pipeline, &replay, 5, &clip_path)?;
     let bg_writer = std::thread::spawn(move || write_clip_snapshot(muxer, snap, snap_ms));
 
-    // Keep recording 1s while clip writes on background thread to verify zero hitch!
     pipeline.record_for(Duration::from_secs(1))?;
     let clip_info = bg_writer
         .join()
@@ -1219,8 +1195,6 @@ fn cmd_verify_export(args: &[String]) -> Result<()> {
         .unwrap_or("2.75")
         .parse()?;
 
-    // Track 1 (Full Mix)=0.0, Track 2 (Mic 330Hz)=0.0 muted, Track 3 (Game 523Hz)=1.0,
-    // Track 4 (Voice 784Hz)=0.5, Track 5 (Desktop 1046Hz)=0.0 muted
     let gains = [0.0f32, 0.0, 1.0, 0.5, 0.0];
     let t0 = std::time::Instant::now();
     let mut last_pct = -1i32;
@@ -1261,7 +1235,6 @@ fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
 
     println!("=== PHASE 7 KEYBOARD OVERLAY VERIFICATION ===");
 
-    // 1. Verify OnScreenKeyboardWindow sets WDA_EXCLUDEFROMCAPTURE (0x11) so it NEVER doubles!
     let mut kb_cfg = KeyboardOverlayConfig {
         show_on_screen: true,
         burn_into_recording: true,
@@ -1277,8 +1250,6 @@ fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
     println!("OnScreenKeyboardWindow display affinity readback: 0x{:X} (expected 0x11 = WDA_EXCLUDEFROMCAPTURE)", aff);
     anyhow::ensure!(aff == 0x11, "Expected WDA_EXCLUDEFROMCAPTURE (0x11), got 0x{:X}", aff);
 
-    // 2. Record a solid cyan game window with BOTH Show-on-screen=true and Burn-into-recording=true
-    //    while synthetic W+D+LMB keys are pressed -> verifies crisp GPU burn-in + zero doubling!
     let test_win = TestWindowHandle::spawn_main(
         "Recorder Keyboard Overlay Test Game",
         100,
@@ -1310,7 +1281,6 @@ fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
     pipe.record_for(Duration::from_secs(1))?;
     let _ = pipe.finish()?;
 
-    // 3. Verify desktop privacy guard: disable_in_desktop_mode=true MUST suppress overlay in desktop mode!
     let monitors = enumerate_monitors()?;
     let primary = monitors
         .iter()
@@ -1336,7 +1306,6 @@ fn cmd_verify_keyboard(args: &[String]) -> Result<()> {
     pipe2.record_for(Duration::from_secs(1))?;
     let _ = pipe2.finish()?;
 
-    // 4. Test switching styles live (Minimal Glass & Compact Keys)
     for (style, name) in [
         (KeyboardOverlayStyle::MinimalGlass, "03_minimal_glass.mkv"),
         (KeyboardOverlayStyle::CompactKeys, "04_compact_keys.mkv"),

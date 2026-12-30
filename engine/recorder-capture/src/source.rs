@@ -125,8 +125,6 @@ enum SourceKind {
         hwnd: HWND,
         session: WgcCaptureSession,
     },
-    /// Monitor capture (DXGI Desktop Duplication or WGC) cropped to the target window,
-    /// with optional WGC window fallback when covered in strict foreground gate mode.
     CroppedMonitorWindow {
         hwnd: HWND,
         monitor: MonitorInfo,
@@ -170,8 +168,6 @@ impl ActiveSource {
                     return Err(anyhow!("Target window '{}' is minimized", label));
                 }
 
-                // Explicit DXGI Desktop Duplication mode captures the monitor directly (cropped to window)
-                // for lowest latency and zero DWM window throttling.
                 if capture_method == CaptureMethod::DxgiDesktopDuplication {
                     let monitor = find_monitor_for_window(hwnd)
                         .context("Failed to locate monitor for DXGI window capture")?;
@@ -267,7 +263,6 @@ impl ActiveSource {
                     });
                 }
 
-                // Exclude overlays (default) or SecondaryWindowsOnly mode: zero-starvation WGC window capture.
                 let opts = WgcCaptureOptions {
                     capture_cursor,
                     hide_capture_border,

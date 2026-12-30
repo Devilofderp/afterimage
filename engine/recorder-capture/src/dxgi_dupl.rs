@@ -23,8 +23,6 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::Interface;
 
-/// Published GPU frame synchronized into a plain consumer-device D3D11 texture via
-/// an 8-slot `IDXGIKeyedMutex` cross-device ring.
 pub type DxgiGpuFrame = SampledGpuFrame;
 
 struct SharedState {
@@ -124,10 +122,7 @@ fn find_dxgi_output1_for_monitor(device: &ID3D11Device, hmonitor: HMONITOR) -> R
     })
 }
 
-/// Zero-copy GPU Desktop Duplication capture (`IDXGIOutput1::DuplicateOutput`) running on its own
-/// dedicated `ID3D11Device` and publishing frames into an 8-slot `IDXGIKeyedMutex`-synchronized
-/// VRAM texture ring so `AcquireNextFrame` never contends with `VideoProcessorBlt` or NVENC and
-/// consumer GPU reads are strictly WDDM hardware-ordered after producer copies.
+// Runs DuplicateOutput on its own ID3D11Device so AcquireNextFrame never contends with scaling/NVENC.
 pub struct DxgiDuplSession {
     state: Arc<SharedState>,
     stop: Arc<AtomicBool>,
@@ -276,7 +271,6 @@ impl DxgiDuplSession {
         self.state.closed.load(Ordering::Acquire)
     }
 
-    /// Samples the latest synchronized Desktop Duplication frame into a plain consumer-device D3D11 texture.
     pub fn sample_frame(
         &self,
         gpu: &GpuContext,

@@ -4,11 +4,6 @@ using System.Text;
 
 namespace GameRecorder.App.Interop;
 
-/// <summary>
-/// Portable native P/Invoke binding for libmpv-2.dll.
-/// Resolves libmpv-2.dll from: (1) app directory (portable release dist\), (2) LIBMPV_DIR env var,
-/// (3) untracked libmpv.local.path at repo root (dev runs), (4) system PATH.
-/// </summary>
 public static unsafe class MpvNative
 {
     public const int MpvFormatString = 1;
@@ -121,7 +116,6 @@ public static unsafe class MpvNative
         if (!string.IsNullOrWhiteSpace(envDir))
             yield return Path.Combine(envDir.Trim(), "libmpv-2.dll");
 
-        // Walk up from executable directory to locate dev-only untracked libmpv.local.path
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         for (int i = 0; i < 8 && dir != null; i++)
         {

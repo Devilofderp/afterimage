@@ -23,7 +23,7 @@ pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_TRACK_COUNT: usize = 5;
 pub const MAX_AUDIO_TRACKS: usize = 8;
 pub const AAC_FRAME_SAMPLES: usize = 1024;
-/// 40 ms read-behind safety window so all 20 ms WASAPI threads have delivered packets for `[t .. t + 1024)`.
+// 40 ms read-behind window so 20 ms WASAPI threads deliver packets before mixing.
 const MIX_SAFETY_LATENCY_SAMPLES: i64 = 1920;
 
 pub const TRACK_TITLES: [&str; AUDIO_TRACK_COUNT] = [
@@ -46,15 +46,12 @@ pub enum AudioTrackId {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct AudioTrackLevels {
-    /// Peak amplitude (0.0..=1.0) for [FullMix, Mic, Game, App1/Voice, Other/Desktop].
     pub peak: [f32; AUDIO_TRACK_COUNT],
-    /// RMS amplitude (0.0..=1.0) for [FullMix, Mic, Game, App1/Voice, Other/Desktop].
     pub rms: [f32; AUDIO_TRACK_COUNT],
 }
 
 pub struct MixedAudioBlock {
     pub pts_samples: i64,
-    /// Interleaved stereo 48 kHz f32 buffers for every configured output track (`AAC_FRAME_SAMPLES * 2` floats each).
     pub tracks: Vec<Vec<f32>>,
 }
 
@@ -66,7 +63,6 @@ struct DynamicCaptures {
     last_split_assignment: SplitAppPidAssignment,
 }
 
-/// Soft-limiting clip guard so Track 1 Full Mix never harsh-clips when multiple loud sources sum.
 #[inline]
 fn soft_limit(x: f32) -> f32 {
     if x.abs() <= 0.88 {
@@ -95,7 +91,6 @@ fn compute_peak_rms(interleaved: &[f32]) -> (f32, f32) {
     (peak.min(1.0), rms.min(1.0))
 }
 
-/// Computes the deterministic output track titles for an `AudioConfig`.
 pub fn resolve_audio_track_titles(cfg: &AudioConfig) -> Vec<String> {
     if !cfg.enabled {
         return Vec::new();
@@ -134,8 +129,6 @@ pub fn resolve_audio_track_titles(cfg: &AudioConfig) -> Vec<String> {
     }
 }
 
-/// Live multi-track WASAPI audio capture & QPC-synchronized mixer supporting both
-/// Split-by-Process (Game + customizable per-app tracks) and All PC Audio modes.
 pub struct AudioEngine {
     cfg: AudioConfig,
     enabled_apps: Vec<AudioAppSource>,
@@ -148,7 +141,6 @@ pub struct AudioEngine {
     levels: Arc<Mutex<AudioTrackLevels>>,
     stop_watcher: Arc<AtomicBool>,
     watcher_thread: Option<JoinHandle<()>>,
-    /// Optional extra injected buffers (indices 0..4) for deterministic test harnesses.
     test_buffers: [Arc<TimedPcmBuffer>; AUDIO_TRACK_COUNT],
 }
 
@@ -216,8 +208,7 @@ impl AudioEngine {
                 thread::Builder::new()
                     .name("audio-session-watcher".to_string())
                     .spawn(move || {
-                        // Run initial discovery immediately on the background thread so
-                        // CapturePipeline::start_with_audio doesn't stall past `origin_qpc`.
+                        // Run initial discovery off the caller thread so start_with_audio does not stall past origin_qpc.
                         refresh_dynamic_captures(
                             &cap_bg,
                             &cfg_bg,
@@ -293,7 +284,6 @@ impl AudioEngine {
         *self.levels.lock()
     }
 
-    /// Retargets Track 3 (Game) seamlessly when switching between games or desktop mode.
     pub fn set_game_pid(&self, game_pid: Option<u32>) {
         {
             let mut st = self.captures.lock();
@@ -310,7 +300,6 @@ impl AudioEngine {
         }
     }
 
-    /// Returns a test buffer for injecting deterministic PCM on tracks 1..4 in automated tests.
     pub fn test_track_buffer(&self, track: AudioTrackId) -> Arc<TimedPcmBuffer> {
         Arc::clone(&self.test_buffers[track as usize])
     }
@@ -320,18 +309,16 @@ impl AudioEngine {
         (clamped_ms * AUDIO_SAMPLE_RATE as i64) / 1000
     }
 
-    /// Mixes all complete 1024-sample AAC frames ready up to `now_qpc - safety_latency`.
     pub fn drain_ready_blocks(&mut self) -> Vec<MixedAudioBlock> {
         let now = qpc_now();
         let wall_sample = qpc_delta_samples(self.origin_qpc, now, AUDIO_SAMPLE_RATE);
         let offset = self.sync_offset_samples();
-        // If user requests negative offset (advancing audio), wait slightly longer so future samples exist.
+        // Negative offset advances audio, so wait longer until future samples arrive.
         let extra_advance = (-offset).max(0);
         let ready_limit = wall_sample - MIX_SAFETY_LATENCY_SAMPLES - extra_advance;
         self.drain_up_to_sample(ready_limit)
     }
 
-    /// Drains remaining blocks up to `target_sample` (used during clean session flush).
     pub fn drain_up_to_sample(&mut self, target_sample: i64) -> Vec<MixedAudioBlock> {
         let mut blocks = Vec::new();
         while self.next_mix_sample + AAC_FRAME_SAMPLES as i64 <= target_sample {
@@ -346,7 +333,6 @@ impl AudioEngine {
         let len = AAC_FRAME_SAMPLES * AUDIO_CHANNELS as usize;
         let read_sample = start_sample - self.sync_offset_samples();
 
-        // Always collect Microphone stem first.
         let mut mic_buf = vec![0.0f32; len];
         if self.cfg.record_mic {
             if let Some(mic) = &self.mic_capture {
@@ -419,7 +405,6 @@ impl AudioEngine {
                     }
                 }
 
-                // Inject deterministic test buffers when present.
                 self.test_buffers[AudioTrackId::Game as usize].sum_into(read_sample, &mut game_buf);
                 if let Some(first_app) = app_bufs.first_mut() {
                     self.test_buffers[AudioTrackId::Voice as usize]
@@ -442,7 +427,6 @@ impl AudioEngine {
                     full_mix[i] = soft_limit(sum);
                 }
 
-                // Compute 5-slot dashboard levels cleanly.
                 let (p0, r0) = compute_peak_rms(&full_mix);
                 let (p1, r1) = compute_peak_rms(&mic_buf);
                 let (p2, r2) = compute_peak_rms(&game_buf);
@@ -540,8 +524,7 @@ fn refresh_dynamic_captures(
         self_pid,
     );
 
-    // Spawn any newly needed WASAPI loopback threads OUTSIDE `captures.lock()` so the 60 FPS
-    // video/audio mixer thread is never blocked on OS thread creation.
+    // Spawn WASAPI threads outside captures.lock() so the capture/mixer thread never stalls.
     let new_game_handle = if cfg.record_game && existing_game_pid != assignment.game_pid {
         assignment
             .game_pid
@@ -569,7 +552,7 @@ fn refresh_dynamic_captures(
         }
     }
 
-    // Swap handles inside a microsecond lock and collect removed handles to drop/join AFTER unlocking!
+    // Swap handles under lock, then drop/join removed capture threads after unlocking.
     let mut dropped_handles: Vec<ProcessLoopbackHandle> = Vec::new();
     {
         let mut st = captures.lock();
@@ -646,11 +629,9 @@ fn refresh_dynamic_captures(
         st.last_split_assignment = assignment;
     }
 
-    // Drop and join stopped WASAPI capture threads completely outside `captures.lock()`.
     drop(dropped_handles);
 }
 
-/// Manages 1..=8 independent AAC encoders matching the configured track titles.
 pub struct MultiTrackAudioEncoders {
     encoders: Vec<FfmpegAudioEncoder>,
     titles: Vec<String>,

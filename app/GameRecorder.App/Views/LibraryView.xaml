@@ -10,7 +10,6 @@
                     BorderBrush="#1C212E"
                     BorderThickness="1" CornerRadius="6" ClipToBounds="True">
                 <StackPanel>
-                    <!-- 16:9 Thumbnail -->
                     <Grid Height="136" Background="#07080B" Cursor="Hand" ClipToBounds="True"
                           MouseLeftButtonUp="Card_OpenViewer">
                         <Image Source="{Binding ThumbnailImage}" Stretch="UniformToFill"
@@ -30,13 +29,11 @@
                             </TextBlock.Style>
                         </TextBlock>
 
-                        <!-- Kind Badge -->
                         <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6"
                                 CornerRadius="3" Padding="5,1.5" Background="{Binding KindBadgeBrush}">
                             <TextBlock Text="{Binding Entry.KindLabel}" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
                         </Border>
 
-                        <!-- Pinned Indicator -->
                         <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="6"
                                 CornerRadius="3" Padding="5,1.5" Background="#CC1B202C"
                                 BorderBrush="{StaticResource AmberBrush}" BorderThickness="1"
@@ -44,14 +41,12 @@
                             <TextBlock Text="PIN" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AmberBrush}" />
                         </Border>
 
-                        <!-- Duration Badge -->
                         <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="6"
                                 CornerRadius="3" Padding="5,1.5" Background="#DD090A0E">
                             <TextBlock Text="{Binding Entry.FormattedDuration}" FontSize="10.5" FontWeight="SemiBold" Foreground="#FFFFFF" />
                         </Border>
                     </Grid>
 
-                    <!-- Compact Metadata & Unobtrusive Actions -->
                     <StackPanel Margin="9,7,9,8">
                         <DockPanel LastChildFill="True">
                             <TextBlock DockPanel.Dock="Right" Text="{Binding Entry.FormattedDate}"
@@ -103,9 +98,7 @@
                     AutomationProperties.Name="{Binding LiveAutomationName}"
                     AutomationProperties.ItemStatus="{Binding LiveAutomationStatus}">
                 <StackPanel>
-                    <!-- 16:9 Live Recording Thumbnail -->
                     <Grid Height="136" Background="#07080B" ClipToBounds="True">
-                        <!-- Subtle Crimson Ambient Glow -->
                         <Border x:Name="LiveBackdropGlow" Opacity="0.45" IsHitTestVisible="False">
                             <Border.Background>
                                 <RadialGradientBrush Center="0.5,0.48" GradientOrigin="0.5,0.48" RadiusX="0.62" RadiusY="0.72">
@@ -116,11 +109,9 @@
                             </Border.Background>
                         </Border>
 
-                        <!-- Centered Afterimage Echo Frames Icon & Status Label -->
                         <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
                             <Viewbox Width="54" Height="54" Stretch="Uniform">
                                 <Canvas Width="512" Height="512">
-                                    <!-- Sleek Beveled Dark Tile (Echo Frames) -->
                                     <Rectangle Width="464" Height="464" Canvas.Left="24" Canvas.Top="24"
                                                RadiusX="108" RadiusY="108" StrokeThickness="12">
                                         <Rectangle.Fill>
@@ -137,21 +128,18 @@
                                             </LinearGradientBrush>
                                         </Rectangle.Stroke>
                                     </Rectangle>
-                                    <!-- Ghost Frame 1 (Farthest Trail) -->
                                     <Rectangle x:Name="EchoGhost1" Width="256" Height="196" Canvas.Left="82" Canvas.Top="88"
                                                RadiusX="34" RadiusY="34" Fill="#1494A3B8" Stroke="#7094A3B8" StrokeThickness="12">
                                         <Rectangle.RenderTransform>
                                             <TranslateTransform X="0" Y="0" />
                                         </Rectangle.RenderTransform>
                                     </Rectangle>
-                                    <!-- Ghost Frame 2 (Mid Trail) -->
                                     <Rectangle x:Name="EchoGhost2" Width="256" Height="196" Canvas.Left="130" Canvas.Top="140"
                                                RadiusX="34" RadiusY="34" Fill="#1FCBD5E1" Stroke="#B8CBD5E1" StrokeThickness="13">
                                         <Rectangle.RenderTransform>
                                             <TranslateTransform X="0" Y="0" />
                                         </Rectangle.RenderTransform>
                                     </Rectangle>
-                                    <!-- Lead Capture Frame -->
                                     <Rectangle x:Name="EchoLeadFrame" Width="256" Height="196" Canvas.Left="180" Canvas.Top="196"
                                                RadiusX="34" RadiusY="34" Fill="#0E121E" StrokeThickness="16">
                                         <Rectangle.Stroke>
@@ -164,10 +152,8 @@
                                             <TranslateTransform X="0" Y="0" />
                                         </Rectangle.RenderTransform>
                                     </Rectangle>
-                                    <!-- Viewfinder Corner Brackets -->
                                     <Path Data="M 208 242 L 208 224 L 226 224 M 408 242 L 408 224 L 390 224 M 208 346 L 208 364 L 226 364 M 408 346 L 408 364 L 390 364"
                                           Stroke="#6894A3B8" StrokeThickness="6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                                    <!-- Glowing Crimson Record Dot -->
                                     <Ellipse x:Name="EchoRecordDot" Width="96" Height="96" Canvas.Left="260" Canvas.Top="246"
                                              Fill="#EF4444" RenderTransformOrigin="0.5,0.5">
                                         <Ellipse.RenderTransform>
@@ -180,7 +166,6 @@
                                        Foreground="#E5E7EB" HorizontalAlignment="Center" Margin="0,6,0,0" />
                         </StackPanel>
 
-                        <!-- Top-Left Crimson RECORDING Badge -->
                         <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6"
                                 CornerRadius="3" Padding="5,1.5" Background="{StaticResource CrimsonBrush}">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -190,14 +175,12 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- Bottom-Right Live Elapsed Timer -->
                         <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="6"
                                 CornerRadius="3" Padding="5,1.5" Background="#DD090A0E">
                             <TextBlock Text="{Binding LiveElapsedText}" FontSize="10.5" FontWeight="SemiBold" Foreground="#FFFFFF" />
                         </Border>
                     </Grid>
 
-                    <!-- Compact Metadata & Non-Interactive Recording Footer -->
                     <StackPanel Margin="9,7,9,8">
                         <DockPanel LastChildFill="True">
                             <TextBlock DockPanel.Dock="Right" Text="{Binding LiveStatusText}"
@@ -230,7 +213,6 @@
                     <DataTrigger.EnterActions>
                         <BeginStoryboard x:Name="EchoFramesPulseStoryboard">
                             <Storyboard RepeatBehavior="Forever">
-                                <!-- Ambient Crimson Glow Breathing -->
                                 <DoubleAnimationUsingKeyFrames Storyboard.TargetName="LiveBackdropGlow"
                                                                Storyboard.TargetProperty="Opacity"
                                                                Duration="0:0:1.8">
@@ -247,7 +229,6 @@
                                     </EasingDoubleKeyFrame>
                                 </DoubleAnimationUsingKeyFrames>
 
-                                <!-- Top-Left Badge Dot Pulse -->
                                 <DoubleAnimationUsingKeyFrames Storyboard.TargetName="LiveBadgeDot"
                                                                Storyboard.TargetProperty="Opacity"
                                                                Duration="0:0:1.2">
@@ -264,7 +245,6 @@
                                     </EasingDoubleKeyFrame>
                                 </DoubleAnimationUsingKeyFrames>
 
-                                <!-- Ghost Frame 1 Echo Pulse & Subtle Drift -->
                                 <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost1"
                                                                Storyboard.TargetProperty="Opacity"
                                                                Duration="0:0:1.8">
@@ -312,7 +292,6 @@
                                     </EasingDoubleKeyFrame>
                                 </DoubleAnimationUsingKeyFrames>
 
-                                <!-- Ghost Frame 2 Echo Pulse & Subtle Drift (Phase-Shifted) -->
                                 <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost2"
                                                                Storyboard.TargetProperty="Opacity"
                                                                Duration="0:0:1.8">
@@ -361,7 +340,6 @@
                                     </EasingDoubleKeyFrame>
                                 </DoubleAnimationUsingKeyFrames>
 
-                                <!-- Lead Capture Frame Subtle Forward Emphasis -->
                                 <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoLeadFrame"
                                                                Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
                                                                Duration="0:0:1.8">
@@ -393,7 +371,6 @@
                                     </EasingDoubleKeyFrame>
                                 </DoubleAnimationUsingKeyFrames>
 
-                                <!-- Crimson Record Dot Breathing Scale & Opacity -->
                                 <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoRecordDot"
                                                                Storyboard.TargetProperty="Opacity"
                                                                Duration="0:0:1.8">
@@ -460,7 +437,6 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Compact Filter & Action Bar -->
         <Border Grid.Row="0" Background="{StaticResource BgSurfaceBrush}"
                 BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                 CornerRadius="6" Padding="10,7" Margin="0,0,0,10">
@@ -519,7 +495,6 @@
             </DockPanel>
         </Border>
 
-        <!-- Chronological Most-Recent-First Compact Library -->
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel>
                 <Border x:Name="EmptyStateCard" Background="{StaticResource BgSurfaceBrush}"

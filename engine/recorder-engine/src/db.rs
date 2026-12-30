@@ -18,10 +18,6 @@ fn recording_sort_timestamp_nanos(entry: &RecordingEntry) -> i128 {
         .unwrap_or(i128::MIN)
 }
 
-/// Deterministic newest-first comparator for recordings and clips:
-/// 1. Parsed UTC timestamp descending (handles mixed offsets and variable fractional precision)
-/// 2. Database row ID descending
-/// 3. File path descending (case-insensitive)
 pub fn compare_recordings_newest_first(a: &RecordingEntry, b: &RecordingEntry) -> Ordering {
     let ts_a = recording_sort_timestamp_nanos(a);
     let ts_b = recording_sort_timestamp_nanos(b);
@@ -34,9 +30,6 @@ pub fn compare_recordings_newest_first(a: &RecordingEntry, b: &RecordingEntry) -
         })
 }
 
-/// Extracts an embedded `YYYY-MM-DD_HH-MM-SS` recording timestamp from a filename stem
-/// (e.g. `Overwatch_2026-12-27_19-24-44_02` or `Desktop_clip_30s_2026-12-26_00-38-42`)
-/// and converts it to a local RFC3339 timestamp string.
 pub fn parse_timestamp_from_filename_stem(stem: &str) -> Option<String> {
     let bytes = stem.as_bytes();
     if bytes.len() < 19 {
@@ -149,7 +142,6 @@ pub struct NewRecordingEntry {
     pub thumbnail_path: Option<PathBuf>,
 }
 
-/// Local SQLite database storing per-game playtime (total + focused) and recordings/clips catalog.
 pub struct RecorderDb {
     conn: Connection,
 }
@@ -231,7 +223,6 @@ impl RecorderDb {
         Ok(())
     }
 
-    /// Starts a new playtime session for `game_name`, returning `(game_id, session_id)`.
     pub fn start_play_session(
         &self,
         game_name: &str,
@@ -289,7 +280,6 @@ impl RecorderDb {
         Ok((game_id, session_id))
     }
 
-    /// Adds incremental playtime seconds (both total and focused) atomically so crashes lose minimal data.
     pub fn add_playtime_delta(
         &self,
         game_id: i64,
@@ -470,8 +460,6 @@ impl RecorderDb {
         Ok(out)
     }
 
-    /// Lists unpinned full session recordings oldest-first (used by storage cleanup).
-    /// Clips are explicitly excluded at the SQL level as an additional safety guarantee.
     pub fn list_prunable_sessions_oldest_first(&self) -> Result<Vec<RecordingEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_path, kind, game_name, started_at, ended_at, duration_secs,
@@ -507,7 +495,6 @@ impl RecorderDb {
         Ok(out)
     }
 
-    /// Lists unpinned saved clips oldest-first (used only when `include_clips_in_storage_limit` is enabled).
     pub fn list_prunable_clips_oldest_first(&self) -> Result<Vec<RecordingEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_path, kind, game_name, started_at, ended_at, duration_secs,
@@ -543,7 +530,6 @@ impl RecorderDb {
         Ok(out)
     }
 
-    /// Returns lowercase file paths of all pinned recordings (sessions and clips) so cleanup never deletes them.
     pub fn list_pinned_paths_lower(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self
             .conn
@@ -618,7 +604,6 @@ impl RecorderDb {
         Ok(())
     }
 
-    /// Removes database rows whose underlying files no longer exist on disk.
     pub fn prune_missing_files(&self) -> Result<usize> {
         let all = self.list_recordings(None)?;
         let mut removed = 0usize;
@@ -745,21 +730,17 @@ mod tests {
             .unwrap()
         };
 
-        // Insert intentionally out of chronological order, including:
-        // - DST/timezone offset difference (01:15-07:00 is 45m AFTER 01:30-06:00)
-        // - Variable fractional-second precision (.1 vs .123456789 vs whole second)
-        // - Exact timestamp tie broken deterministically by higher id first
         let s_old = insert(
             r"R:\Sessions\GameA_old.mkv",
             RecordingKind::Session,
             "GameA",
-            "2026-11-01T01:30:00-06:00", // 07:30:00 UTC
+            "2026-11-01T01:30:00-06:00",
         );
         let c_mid = insert(
             r"R:\Clips\GameB_clip_mid.mp4",
             RecordingKind::Clip,
             "GameB",
-            "2026-11-01T01:15:00-07:00", // 08:15:00 UTC (newer despite earlier local clock!)
+            "2026-11-01T01:15:00-07:00",
         );
         let s_tie_first = insert(
             r"R:\Sessions\GameA_tie1.mkv",

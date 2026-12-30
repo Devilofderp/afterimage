@@ -38,7 +38,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{PCSTR, PCWSTR};
 
-// Bitmask indices for the live pressed-key state (held strictly in volatile RAM, never logged or saved).
 pub const KEY_BIT_TAB: u64 = 1 << 0;
 pub const KEY_BIT_Q: u64 = 1 << 1;
 pub const KEY_BIT_W: u64 = 1 << 2;
@@ -77,7 +76,6 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Shared volatile bitmask updated via Windows Raw Input (`RIDEV_INPUTSINK` — zero hooks, zero logging).
 static LIVE_KEY_MASK: AtomicU64 = AtomicU64::new(0);
 static SYNTHETIC_TEST_MASK: AtomicU64 = AtomicU64::new(0);
 
@@ -85,7 +83,6 @@ pub fn current_pressed_key_mask() -> u64 {
     LIVE_KEY_MASK.load(Ordering::Acquire) | SYNTHETIC_TEST_MASK.load(Ordering::Acquire)
 }
 
-/// Sets a temporary synthetic key mask for automated Phase 7 rendering verification.
 pub fn set_synthetic_key_mask_for_test(mask: u64) {
     SYNTHETIC_TEST_MASK.store(mask, Ordering::Release);
 }
@@ -160,7 +157,6 @@ unsafe extern "system" fn raw_input_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Anti-cheat-safe Windows Raw Input listener (no SetWindowsHookEx, no game hooks, zero key logging).
 pub struct RawInputKeyTracker {
     hwnd_raw: isize,
     thread: Option<JoinHandle<()>>,
@@ -252,8 +248,6 @@ impl Drop for RawInputKeyTracker {
     }
 }
 
-/* ==================== SHARED CRISP KEYCAP RASTERIZER (3 PRESETS) ==================== */
-
 struct KeycapDef {
     label: &'static str,
     bit: u64,
@@ -301,7 +295,6 @@ pub fn overlay_canvas_dimensions(style: KeyboardOverlayStyle) -> (u32, u32) {
     }
 }
 
-/// Premultiplied BGRA pixel helper.
 #[inline]
 fn blend_px(buf: &mut [u8], width: i32, height: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
     if x < 0 || y < 0 || x >= width || y >= height || a == 0 {
@@ -342,7 +335,6 @@ fn draw_rounded_rect(
         for px in x..(x + w) {
             let lx = px - x;
             let ly = py - y;
-            // Corner distance check for crisp rounded corners
             let mut inside = true;
             let mut on_border = lx <= 1 || lx >= w - 2 || ly <= 1 || ly >= h - 2;
             if r > 0 {
@@ -378,7 +370,6 @@ fn draw_rounded_rect(
     }
 }
 
-/// Compact crisp 5x7 uppercase glyph bitmap table (A-Z, space) for sharp zero-dependency keycap legends.
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
@@ -450,7 +441,6 @@ fn draw_centered_text(
     }
 }
 
-/// Renders premultiplied BGRA pixels for the chosen keyboard overlay style and pressed key bitmask.
 pub fn render_keyboard_overlay_bgra(
     style: KeyboardOverlayStyle,
     key_mask: u64,
@@ -479,7 +469,6 @@ pub fn render_keyboard_overlay_bgra(
         ),
     };
 
-    // Draw sleek outer backdrop shell
     draw_rounded_rect(
         &mut buf,
         w as i32,
@@ -558,8 +547,6 @@ pub fn render_keyboard_overlay_bgra(
     (w, h, buf)
 }
 
-/* ==================== OUTPUT 1: ON-SCREEN TRANSPARENT WINDOW (WDA_EXCLUDEFROMCAPTURE) ==================== */
-
 const WM_HUD_REFRESH: u32 = WM_USER + 210;
 
 struct SharedHudState {
@@ -570,17 +557,11 @@ struct SharedHudState {
 
 static SHARED_HUD: OnceLock<Arc<Mutex<SharedHudState>>> = OnceLock::new();
 
-/// Returns true when the Keyboard & Mouse overlay should be burned into recorded frames.
-/// Master switch (`burn_into_recording`) gates all overlay output; `disable_in_desktop_mode`
-/// hides it automatically during desktop capture to protect typed passwords.
 #[inline]
 pub fn should_burn_in_overlay(cfg: &KeyboardOverlayConfig, is_game_active: bool) -> bool {
     cfg.burn_into_recording && (!cfg.disable_in_desktop_mode || is_game_active)
 }
 
-/// Returns true when the click-through on-screen overlay (`WDA_EXCLUDEFROMCAPTURE`) should be shown.
-/// Master switch (`burn_into_recording`) OFF always hides the on-screen overlay while preserving
-/// the user's `show_on_screen` and `disable_in_desktop_mode` sub-toggle choices.
 #[inline]
 pub fn should_show_on_screen_overlay(cfg: &KeyboardOverlayConfig, is_game_active: bool) -> bool {
     cfg.burn_into_recording && cfg.show_on_screen && (!cfg.disable_in_desktop_mode || is_game_active)
@@ -681,8 +662,6 @@ unsafe extern "system" fn hud_wnd_proc(
     }
 }
 
-/// Transparent click-through on-screen keyboard overlay protected by `WDA_EXCLUDEFROMCAPTURE`
-/// so it NEVER appears twice when "Burn into recording" is also enabled.
 pub struct OnScreenKeyboardWindow {
     hwnd_raw: isize,
     thread: Option<JoinHandle<()>>,
@@ -737,7 +716,7 @@ impl OnScreenKeyboardWindow {
                     return;
                 };
 
-                // Critical: exclude this on-screen overlay from ALL Windows captures so it never doubles!
+                // Exclude on-screen HUD from Windows capture so burn-in never doubles it.
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
                 let mut aff: u32 = 0;
                 if GetWindowDisplayAffinity(hwnd, &mut aff).is_ok() {
@@ -802,8 +781,6 @@ impl Drop for OnScreenKeyboardWindow {
     }
 }
 
-/* ==================== OUTPUT 2: GPU D3D11 BURN-IN COMPOSITOR ==================== */
-
 const OVERLAY_HLSL: &str = r#"
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -824,8 +801,6 @@ float4 ps_main(VSOut i) : SV_TARGET {
 }
 "#;
 
-/// Zero-readback D3D11 GPU compositor that alpha-blends the keyboard overlay quad directly onto
-/// an output-sized BGRA intermediate texture right before NV12 conversion & NVENC encoding.
 pub struct GpuOverlayCompositor {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -896,7 +871,7 @@ impl GpuOverlayCompositor {
                 .context("CreatePixelShader failed")?;
         }
 
-        // Premultiplied alpha blend: Dst = Src*1 + Dst*(1 - SrcA)
+        // Premultiplied alpha: Dst = Src + Dst*(1 - SrcA)
         let mut blend_desc = D3D11_BLEND_DESC::default();
         blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
@@ -977,8 +952,6 @@ impl GpuOverlayCompositor {
         &self.composite_tex
     }
 
-    /// Uploads updated overlay texture only when key state/style changes, then alpha-blends it
-    /// onto `composite_tex` at `(position_x_pct, position_y_pct, scale)`.
     pub fn draw_overlay_onto_composite(
         &mut self,
         gpu: &GpuContext,
@@ -1079,7 +1052,7 @@ impl GpuOverlayCompositor {
             gpu.context.PSSetSamplers(0, Some(&samps));
             gpu.context.Draw(4, 0);
 
-            // Unbind SRV & RTV cleanly so VideoProcessorBlt can read composite_tex immediately.
+            // Unbind SRV/RTV so VideoProcessorBlt can read composite_tex immediately.
             let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
             let null_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
             gpu.context.PSSetShaderResources(0, Some(&null_srvs));
@@ -1117,19 +1090,17 @@ mod tests {
     #[test]
     fn master_switch_gates_both_burn_in_and_on_screen_visibility() {
         let mut cfg = KeyboardOverlayConfig {
-            burn_into_recording: false, // Master OFF
-            show_on_screen: true,       // Sub-toggle preserved ON
+            burn_into_recording: false,
+            show_on_screen: true,
             disable_in_desktop_mode: false,
             ..Default::default()
         };
 
-        // Master OFF suppresses BOTH burn-in and on-screen visibility regardless of sub-toggles or source.
         assert!(!should_burn_in_overlay(&cfg, true));
         assert!(!should_burn_in_overlay(&cfg, false));
         assert!(!should_show_on_screen_overlay(&cfg, true));
         assert!(!should_show_on_screen_overlay(&cfg, false));
 
-        // Master ON enables burn-in and honors show_on_screen + disable_in_desktop_mode.
         cfg.burn_into_recording = true;
         cfg.disable_in_desktop_mode = true;
         assert!(should_burn_in_overlay(&cfg, true));
@@ -1137,12 +1108,10 @@ mod tests {
         assert!(should_show_on_screen_overlay(&cfg, true));
         assert!(!should_show_on_screen_overlay(&cfg, false));
 
-        // With show_on_screen OFF and Master ON: burns into recording, does not show on screen.
         cfg.show_on_screen = false;
         assert!(should_burn_in_overlay(&cfg, true));
         assert!(!should_show_on_screen_overlay(&cfg, true));
 
-        // With disable_in_desktop_mode OFF and Master ON: active on both game and desktop.
         cfg.disable_in_desktop_mode = false;
         cfg.show_on_screen = true;
         assert!(should_burn_in_overlay(&cfg, false));

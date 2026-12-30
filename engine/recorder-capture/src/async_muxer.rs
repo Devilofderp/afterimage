@@ -8,9 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-/// Default bounded queue capacity between `afterimage-capture` and `afterimage-disk-writer`.
-/// At 60-120 FPS + 5 audio tracks (~300-355 packets/sec), 4096 slots absorbs >10 seconds of
-/// extreme storage stalls without blocking capture while bounding memory under permanent disk failure.
+// 4096 packets absorbs >10 s of storage stalls at 60-120 FPS + 5 audio tracks without blocking capture.
 pub const DEFAULT_MUXER_QUEUE_CAPACITY: usize = 4096;
 
 #[derive(Debug, Clone)]
@@ -36,7 +34,6 @@ pub struct SegmentFinishMeta {
     pub first_packet_is_keyframe: bool,
 }
 
-/// Abstract segment muxer sink owned exclusively by the background disk-writer thread.
 pub trait SegmentSink: Send {
     fn path(&self) -> &Path;
     fn audio_track_count(&self) -> u32;
@@ -53,7 +50,6 @@ pub trait SegmentSink: Send {
     fn finish(self: Box<Self>) -> Result<()>;
 }
 
-/// Factory running on the background disk-writer thread to open new segment files off the capture thread.
 pub trait SegmentSinkFactory: Send + 'static {
     fn open_segment(&mut self, path: &Path) -> Result<Box<dyn SegmentSink>>;
 }
@@ -132,8 +128,6 @@ enum MuxerCmd {
     Shutdown,
 }
 
-/// Asynchronous background disk-writer thread that owns all `MkvMuxer` file I/O (open, write,
-/// Matroska cluster flush, trailer write, close) so `afterimage-capture` never stalls on disk.
 pub struct AsyncMuxerWriter {
     tx: Option<SyncSender<MuxerCmd>>,
     completed_segments: Arc<Mutex<Vec<CompletedSegment>>>,
@@ -271,7 +265,6 @@ impl AsyncMuxerWriter {
                     }
                 }
 
-                // Best-effort finalize any unclosed sinks if dropped without explicit FinishSegment.
                 for (_, sink) in open_sinks.drain() {
                     let _ = sink.finish();
                 }
@@ -321,8 +314,7 @@ impl AsyncMuxerWriter {
         })
     }
 
-    /// Opens the initial segment synchronously (before `origin_qpc` is anchored) so startup
-    /// path or permission errors fail fast.
+    // Open synchronously before anchoring origin_qpc so path/permission errors fail fast.
     pub fn open_segment_sync(&mut self, path: PathBuf) -> Result<u64> {
         let seg_id = self.alloc_seg_id();
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -337,7 +329,6 @@ impl AsyncMuxerWriter {
         Ok(seg_id)
     }
 
-    /// Queues a segment open asynchronously on the disk-writer thread (zero disk blocking on capture).
     pub fn open_segment_async(&mut self, path: PathBuf) -> Result<u64> {
         let seg_id = self.alloc_seg_id();
         self.send_cmd(MuxerCmd::OpenAsync { seg_id, path })?;
@@ -380,8 +371,6 @@ impl AsyncMuxerWriter {
         std::mem::take(&mut *self.completed_segments.lock())
     }
 
-    /// Drains all queued packets, finalizes all pending segments, joins the disk-writer thread,
-    /// and returns all remaining completed segments.
     pub fn shutdown_and_join(mut self) -> Result<Vec<CompletedSegment>> {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(MuxerCmd::Shutdown);
@@ -466,7 +455,6 @@ mod tests {
         ) -> Result<()> {
             self.audio_packets += 1;
             self.bytes += pkt.size_bytes as u64;
-            // Simulate a 100 ms Matroska 2-second cluster flush on audio track 0 crossing every 2.0s!
             if audio_track_index == 0
                 && self.video_packets > 0
                 && self.stall_every_video_frames > 0
@@ -483,7 +471,6 @@ mod tests {
         }
 
         fn finish(self: Box<Self>) -> Result<()> {
-            // Simulate trailer flush + file close latency on HDD.
             std::thread::sleep(Duration::from_millis(35));
             Ok(())
         }
@@ -532,7 +519,7 @@ mod tests {
         let sample_pkt = make_sample_packet();
         let stalls_injected = Arc::new(AtomicU64::new(0));
         let factory = SlowDiskMockFactory {
-            stall_every_video_frames: 120, // every 2.000s at 60 FPS
+            stall_every_video_frames: 120,
             stall_duration: Duration::from_millis(100),
             stalls_injected: Arc::clone(&stalls_injected),
             fail_after_video: None,
@@ -542,8 +529,7 @@ mod tests {
         let seg1_path = PathBuf::from("test_seg1.mkv");
         let seg1_id = writer.open_segment_sync(seg1_path.clone()).unwrap();
 
-        // Raise Windows timer resolution to 1 ms and test thread priority (matching production
-        // `afterimage-capture`) BEFORE anchoring `origin_qpc` so parallel test load doesn't skew OS sleep.
+        // Match production 1 ms timer resolution + thread priority before anchoring origin_qpc.
         unsafe {
             windows::Win32::Media::timeBeginPeriod(1);
             let _ = windows::Win32::System::Threading::SetThreadPriority(
@@ -570,7 +556,7 @@ mod tests {
         let origin_qpc = qpc_now();
         let mut clock = QpcFrameClock::new(fps, qpc_freq, origin_qpc);
 
-        let total_frames = 310u64; // ~5.17s -> crosses 2.0s boundary on seg1 (124) AND seg2 (124)
+        let total_frames = 310u64;
         let mut max_enqueue_ms = 0.0f64;
         let mut total_skipped = 0u64;
         let mut audio_packets_sent = 0u64;
@@ -599,7 +585,6 @@ mod tests {
 
             let work_start = Instant::now();
 
-            // Simulate a mid-session hot-swap at frame 180 (async open + async finish, zero disk wait!)
             if frame_idx == 180 {
                 writer
                     .finish_segment_async(
@@ -630,7 +615,6 @@ mod tests {
                 video_packets_sent_seg2 += 1;
             }
 
-            // Push 5 audio track packets each tick.
             for track in 0..5u32 {
                 let mut apkt = sample_pkt.clone();
                 apkt.pts = pts * 800;

@@ -10,13 +10,6 @@ using Microsoft.Win32;
 
 namespace GameRecorder.App.Services;
 
-/// <summary>
-/// Resolves and caches 16:9 game cover artwork for Session cards without requiring any API keys.
-/// Tier 1: Local Steam librarycache (offline, instant)
-/// Tier 2: Curated public 16:9 key art for major non-Steam titles (e.g. League of Legends, VALORANT)
-/// Tier 3: Public Steam Store Search + appdetails header image (strict normalized title matching)
-/// Tier 4: Fallback to existing video-frame thumbnail
-/// </summary>
 public sealed class GameArtworkService
 {
     public static GameArtworkService Shared { get; } = new();
@@ -52,9 +45,6 @@ public sealed class GameArtworkService
         " ptr",
     };
 
-    /// <summary>
-    /// Exact franchise title equivalences where local exe/process naming differs slightly from Store naming.
-    /// </summary>
     private static readonly Dictionary<string, string[]> FranchiseAliases = new(StringComparer.OrdinalIgnoreCase)
     {
         ["overwatch"] = new[] { "overwatch 2" },
@@ -63,9 +53,6 @@ public sealed class GameArtworkService
         ["counter strike 2"] = new[] { "cs2" },
     };
 
-    /// <summary>
-    /// Verified public 16:9 key-art URLs for popular non-Steam PC games (zero API keys).
-    /// </summary>
     private static readonly Dictionary<string, string[]> CuratedNonSteamArtwork = new(StringComparer.OrdinalIgnoreCase)
     {
         ["league of legends"] = new[]
@@ -134,10 +121,6 @@ public sealed class GameArtworkService
 
     public string CacheDirectory => _cacheDir;
 
-    /// <summary>
-    /// Sessions resolve 16:9 game cover artwork; Clips ALWAYS keep their midpoint video-frame thumbnail.
-    /// Desktop/monitor captures and unrecognized generic labels also keep their video-frame thumbnail.
-    /// </summary>
     public static bool ShouldUseGameCoverArtwork(RecordingEntryDto entry)
     {
         if (entry == null || entry.IsClip)
@@ -236,11 +219,6 @@ public sealed class GameArtworkService
         return list;
     }
 
-    /// <summary>
-    /// Strict title match scoring (0 = reject, 90..100 = accept).
-    /// Prevents false positives such as DLC packs, soundtracks, bundles, or wrong sequels
-    /// (e.g. "ZERO Sievert" never matches "ZERO Sievert 2"; "RimWorld" never matches "RimWorld - Biotech").
-    /// </summary>
     public static int ScoreTitleMatch(string recordedGameName, string candidateTitle)
     {
         var recNorm = NormalizeTitle(recordedGameName);
@@ -248,23 +226,19 @@ public sealed class GameArtworkService
         if (string.IsNullOrEmpty(recNorm) || string.IsNullOrEmpty(candNorm))
             return 0;
 
-        // 1. Exact normalized match (e.g. "Overwatch" == "Overwatch®", "Piece and Quiet A Stained Glass Restoration" == "Piece and Quiet: A Stained Glass Restoration").
         if (string.Equals(recNorm, candNorm, StringComparison.OrdinalIgnoreCase))
             return 100;
 
-        // 2. Demo/beta/playtest suffix stripped from recorded game matches main title (e.g. "Moonlighter 2 The Endless Vault Demo" -> "Moonlighter 2: The Endless Vault").
         var recBase = StripEditionSuffix(recNorm);
         if (!string.Equals(recBase, recNorm, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(recBase, candNorm, StringComparison.OrdinalIgnoreCase))
             return 95;
 
-        // 3. Recorded base matches demo/playtest store entry only if recorded itself also had an edition suffix.
         var candBase = StripEditionSuffix(candNorm);
         if (!string.Equals(recBase, recNorm, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(recBase, candBase, StringComparison.OrdinalIgnoreCase))
             return 92;
 
-        // 4. Explicit franchise alias (e.g. "Overwatch" <-> "Overwatch 2").
         if (FranchiseAliases.TryGetValue(recNorm, out var aliases) &&
             aliases.Any(a => string.Equals(a, candNorm, StringComparison.OrdinalIgnoreCase)))
             return 90;
@@ -338,10 +312,6 @@ public sealed class GameArtworkService
         return new SteamManifestEntry(appId, name ?? string.Empty, installDir ?? string.Empty);
     }
 
-    /// <summary>
-    /// Locates a local 16:9 Steam header or hero image inside Steam's `appcache\librarycache`,
-    /// supporting both the modern `<appid>\header.jpg` subdir layout and legacy `<appid>_header.jpg` flat layout.
-    /// </summary>
     public static string? FindLocalSteamArtworkFile(string? libraryCacheDir, string appId)
     {
         if (string.IsNullOrWhiteSpace(libraryCacheDir) || string.IsNullOrWhiteSpace(appId) || !Directory.Exists(libraryCacheDir))
@@ -365,8 +335,7 @@ public sealed class GameArtworkService
                 return candidate;
         }
 
-        // Steam 2024+ stores hashed subdirs inside <librarycache>\<appid>\<hash>\library_header.jpg (and header*.jpg).
-        // Always prefer true cover headers (with title logo) over wide 1920x620 library_hero banners.
+        // Steam 2024+ uses hashed subdirs under <appid>\; prefer cover headers over wide library_hero banners.
         if (Directory.Exists(appDir))
         {
             try
@@ -382,7 +351,6 @@ public sealed class GameArtworkService
             }
             catch
             {
-                // Ignore directory enumeration errors on restricted paths.
             }
         }
 
@@ -429,9 +397,6 @@ public sealed class GameArtworkService
         return $"{slug}_{shortHash}";
     }
 
-    /// <summary>
-    /// Fast, non-blocking check for already-cached local artwork (memory or disk).
-    /// </summary>
     public string? TryGetCachedArtworkPath(string? rawGameName)
     {
         if (IsNonGameTitle(rawGameName))
@@ -455,9 +420,6 @@ public sealed class GameArtworkService
         return null;
     }
 
-    /// <summary>
-    /// Resolves 16:9 artwork asynchronously off the UI thread with deduplication and persistent disk caching.
-    /// </summary>
     public Task<string?> ResolveArtworkAsync(string? rawGameName, CancellationToken ct = default)
     {
         if (IsNonGameTitle(rawGameName))
@@ -487,7 +449,6 @@ public sealed class GameArtworkService
         {
             Directory.CreateDirectory(_cacheDir);
 
-            // Re-check disk in case another run populated it.
             var existing = FindCachedFileOnDisk(rawGameName);
             if (existing != null)
             {
@@ -495,7 +456,6 @@ public sealed class GameArtworkService
                 return existing;
             }
 
-            // Tier 1: Local Steam librarycache (offline, instant)
             var localSteamArt = TryResolveFromLocalSteamCache(rawGameName);
             if (localSteamArt != null)
             {
@@ -510,7 +470,6 @@ public sealed class GameArtworkService
 
             if (_allowNetwork)
             {
-                // Tier 3 (fast path for known non-Steam games like League of Legends, VALORANT)
                 var curatedUrls = GetCuratedNonSteamArtworkUrls(rawGameName);
                 foreach (var url in curatedUrls)
                 {
@@ -523,7 +482,6 @@ public sealed class GameArtworkService
                     }
                 }
 
-                // Tier 2: Public Steam Store Search + appdetails (strict title match, zero API key)
                 var steamWebArt = await TryResolveFromSteamStoreAsync(rawGameName).ConfigureAwait(false);
                 if (steamWebArt != null)
                 {
@@ -589,7 +547,6 @@ public sealed class GameArtworkService
         if (index.LibraryCacheDir == null)
             return null;
 
-        // Fast exact normalized lookup first
         foreach (var candidate in BuildSearchCandidates(rawGameName))
         {
             if (index.NormalizedTitleToAppId.TryGetValue(candidate, out var directAppId))
@@ -600,7 +557,6 @@ public sealed class GameArtworkService
             }
         }
 
-        // Strict scored scan across all installed Steam manifests
         var best = index.Manifests
             .Select(m => new
             {
@@ -653,7 +609,6 @@ public sealed class GameArtworkService
                     }
                     catch
                     {
-                        // Ignore unreadable VDF.
                     }
                 }
 
@@ -692,7 +647,6 @@ public sealed class GameArtworkService
                         }
                         catch
                         {
-                            // Ignore individual malformed manifests.
                         }
                     }
                 }
@@ -780,7 +734,6 @@ public sealed class GameArtworkService
             }
             catch
             {
-                // Transient network error — try next candidate or fall back cleanly.
             }
         }
 
@@ -830,7 +783,6 @@ public sealed class GameArtworkService
         }
         catch
         {
-            // Ignore and fall back to canonical Steam CDN URLs.
         }
         return null;
     }
@@ -869,15 +821,12 @@ public sealed class GameArtworkService
         if (bytes == null || bytes.Length < 12)
             return null;
 
-        // JPEG: FF D8 FF
         if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
             return ".jpg";
 
-        // PNG: 89 50 4E 47 0D 0A 1A 0A
         if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
             return ".png";
 
-        // WebP: RIFF....WEBP
         if (bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
             bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
             return ".webp";
@@ -943,7 +892,6 @@ public sealed class GameArtworkService
         }
         catch
         {
-            // Ignore corrupted miss cache.
         }
         return _missesUtc;
     }
@@ -958,7 +906,6 @@ public sealed class GameArtworkService
         }
         catch
         {
-            // Non-fatal cache write error.
         }
     }
 }

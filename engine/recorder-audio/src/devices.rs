@@ -15,9 +15,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_core::Interface;
 
-/// Launchers & OS shells that must NEVER be targeted as the Game process or captured with
-/// child-process trees on the Desktop track (capturing Steam/Riot clients with children would
-/// pull game audio onto Track 5).
+// Launchers/shells excluded from Track 3 and Track 5 so process-tree loopback never pulls game audio into Desktop.
 pub const LAUNCHER_EXECUTABLES: &[&str] = &[
     "steam.exe",
     "steamwebhelper.exe",
@@ -37,10 +35,9 @@ pub const LAUNCHER_EXECUTABLES: &[&str] = &[
     "explorer.exe",
 ];
 
-/// SteelSeries Sonar process excluded from Track 5 so its processed mic loopback never echoes.
+// Excluded from Track 5 so Sonar's processed mic loopback never echoes.
 pub const SONAR_EXECUTABLES: &[&str] = &["steelseriessonar.exe"];
 
-/// Recorder's own executables excluded from Track 5 to avoid feedback loops.
 pub const SELF_EXECUTABLES: &[&str] = &[
     "afterimage-engine.exe",
     "recorder-cli.exe",
@@ -76,7 +73,7 @@ pub struct ComInitGuard {
 impl ComInitGuard {
     pub fn init_mta() -> Self {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        // S_OK (0) or S_FALSE (1) mean we must pair with CoUninitialize; RPC_E_CHANGED_MODE means already initialized as STA.
+        // S_OK/S_FALSE require CoUninitialize; RPC_E_CHANGED_MODE means STA is already initialized.
         Self {
             should_uninit: hr.is_ok(),
         }
@@ -152,7 +149,6 @@ pub fn enumerate_audio_devices(is_capture: bool) -> Result<Vec<AudioDeviceInfo>>
                 }
             }
         }
-        // Put default device first for clean UX.
         out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
         Ok(out)
     }
@@ -192,8 +188,6 @@ pub fn default_render_device_id() -> Option<String> {
     }
 }
 
-/// Discovers every process ID that currently has an open audio session on any active render endpoint
-/// (covers speakers, headsets, and virtual endpoints such as Sonar Gaming/Chat/Media).
 pub fn active_audio_session_pids() -> Vec<u32> {
     let _com = ComInitGuard::init_mta();
     let mut pids = HashSet::new();
@@ -225,7 +219,7 @@ pub fn active_audio_session_pids() -> Vec<u32> {
                 let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                     continue;
                 };
-                // Skip system sounds pseudo-session (PID 0).
+                // PID 0 is the system sounds pseudo-session.
                 if let Ok(pid) = ctrl2.GetProcessId() {
                     if pid != 0 {
                         pids.insert(pid);
@@ -311,8 +305,7 @@ fn is_descendant_of(pid: u32, possible_ancestor: u32, tree: &HashMap<u32, Proces
     collect_ancestors(pid, tree).contains(&possible_ancestor)
 }
 
-/// Removes any PID whose ancestor is already present in `candidates`, since Windows
-/// `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` automatically captures child processes.
+// PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE captures children automatically, so keep only root PIDs.
 fn deduplicate_process_trees(
     candidates: &HashSet<u32>,
     tree: &HashMap<u32, ProcessNode>,
@@ -330,8 +323,6 @@ fn deduplicate_process_trees(
     out
 }
 
-/// Assigns active audio-producing processes into strictly separated Track 3 (Game),
-/// Track 4 (Voice), and Track 5 (Desktop/Music) buckets with zero overlap and zero launcher/Sonar leakage.
 pub fn classify_audio_pids(
     active_session_pids: &[u32],
     tree: &HashMap<u32, ProcessNode>,
@@ -346,7 +337,6 @@ pub fn classify_audio_pids(
         .filter(|s| !s.is_empty())
         .collect();
 
-    // Never allow a launcher process to be assigned as Track 3 Game.
     let game_pid = requested_game_pid.filter(|&pid| {
         if pid == 0 || pid == current_pid {
             return false;
@@ -356,8 +346,7 @@ pub fn classify_audio_pids(
             .unwrap_or(true)
     });
 
-    // Ancestors of the active game (e.g., Steam, Riot Client, League Client) MUST be excluded
-    // from Track 5 because INCLUDE_TARGET_PROCESS_TREE on a launcher would capture the game too!
+    // Exclude game ancestors so INCLUDE_TARGET_PROCESS_TREE on a launcher never captures game audio on Track 5.
     let game_ancestors: HashSet<u32> = game_pid
         .map(|gp| collect_ancestors(gp, tree).into_iter().collect())
         .unwrap_or_default();
@@ -386,7 +375,6 @@ pub fn classify_audio_pids(
             }
         }
 
-        // Check if this process or a non-launcher ancestor is a configured Voice app (e.g. Discord.exe).
         let is_voice = voice_set.contains(exe)
             || collect_ancestors(pid, tree).into_iter().any(|anc| {
                 tree.get(&anc).is_some_and(|an| {
@@ -399,7 +387,6 @@ pub fn classify_audio_pids(
             continue;
         }
 
-        // Never capture launchers/explorer on Track 5 (they spawn games and unrelated apps).
         if is_launcher_exe(exe) {
             continue;
         }
@@ -407,7 +394,6 @@ pub fn classify_audio_pids(
         desktop_candidates.insert(pid);
     }
 
-    // Remove from desktop any PID that is a descendant of a voice candidate (so Voice never leaks into Desktop).
     let voice_roots = deduplicate_process_trees(&voice_candidates, tree);
     desktop_candidates.retain(|&pid| {
         !voice_roots
@@ -426,14 +412,10 @@ pub fn classify_audio_pids(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SplitAppPidAssignment {
     pub game_pid: Option<u32>,
-    /// One deduplicated process-tree root PID list per configured app source index.
     pub app_pids: Vec<Vec<u32>>,
-    /// Any remaining non-launcher, non-self, non-Sonar audio processes.
     pub desktop_pids: Vec<u32>,
 }
 
-/// Assigns active audio-producing processes into strictly separated Game, per-application
-/// source buckets (e.g., Discord.exe, Spotify.exe), and remaining Desktop audio with zero overlap.
 pub fn classify_split_app_pids(
     active_session_pids: &[u32],
     tree: &HashMap<u32, ProcessNode>,
@@ -581,9 +563,7 @@ mod tests {
         );
 
         assert_eq!(res.game_pid, Some(300));
-        // Only root Discord (400), not duplicate child (401).
         assert_eq!(res.voice_pids, vec![400]);
-        // Only root Spotify (500); Steam, Explorer, Sonar, LeagueClientUx, Game, Discord, and Self all excluded!
         assert_eq!(res.desktop_pids, vec![500]);
     }
 

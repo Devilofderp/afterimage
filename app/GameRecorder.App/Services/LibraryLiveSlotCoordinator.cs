@@ -4,10 +4,6 @@ using GameRecorder.App.Models;
 
 namespace GameRecorder.App.Services;
 
-/// <summary>
-/// Manages the Library grid's ObservableCollection, live recording slot at index 0,
-/// focused-only animation gating, artwork pre-warming, and seamless finalization swap.
-/// </summary>
 public sealed class LibraryLiveSlotCoordinator
 {
     private static readonly Brush DefaultClipBrush = CreateFrozenBrush(Color.FromRgb(220, 38, 38));
@@ -207,7 +203,7 @@ public sealed class LibraryLiveSlotCoordinator
             bool identityChanged = !string.Equals(prevGame, newGame, StringComparison.OrdinalIgnoreCase)
                 || !RecordingOrdering.PathsEqual(prevPath, newPath);
 
-            // Update in-place via INotifyPropertyChanged — zero collection churn on 350 ms ticks.
+            // Update in-place to avoid ObservableCollection churn on 350 ms ticks.
             _liveCard.UpdateFromLiveStatus(status);
             _liveCard.IsAnimationActive = ComputeAnimationActive();
 
@@ -225,7 +221,6 @@ public sealed class LibraryLiveSlotCoordinator
             return;
         }
 
-        // status.IsRecording == false
         _lastPrewarmedGameNorm = null;
 
         if (_liveCard == null)
@@ -237,7 +232,6 @@ public sealed class LibraryLiveSlotCoordinator
             return;
         }
 
-        // Recording transitioned true -> false.
         string? finishedPath = _liveCard.ActiveFilePath;
         if (string.IsNullOrWhiteSpace(finishedPath))
         {
@@ -286,7 +280,6 @@ public sealed class LibraryLiveSlotCoordinator
         }
         catch
         {
-            // Artwork lookup is best-effort.
         }
     }
 
@@ -341,11 +334,9 @@ public sealed class LibraryLiveSlotCoordinator
                 }
                 catch
                 {
-                    // Engine may still be flushing file metadata to SQLite.
                 }
             }
 
-            // One scanDisk: true fallback at the end if still not found.
             if (found == null && !ct.IsCancellationRequested && Volatile.Read(ref _finalizationGeneration) == expectedGen)
             {
                 try
@@ -519,7 +510,7 @@ public sealed class LibraryLiveSlotCoordinator
         int gen = Interlocked.Increment(ref _renderGeneration);
         var gamesToResolve = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Index existing regular cards by normalized file path so unchanged cards are reused without flicker.
+        // Reuse existing cards by path so unchanged items do not flicker.
         var existingByPath = new Dictionary<string, RecordingCardVm>(StringComparer.OrdinalIgnoreCase);
         foreach (var card in VisibleCards)
         {
@@ -572,14 +563,12 @@ public sealed class LibraryLiveSlotCoordinator
             }
         }
 
-        // Build final target sequence.
         var desiredAll = new List<RecordingCardVm>(desiredRegular.Count + (showLive ? 1 : 0));
         if (showLive)
             desiredAll.Add(_liveCard!);
         desiredAll.AddRange(desiredRegular);
 
-        // Reconcile ObservableCollection minimally so index 0 never flickers while recording
-        // and swaps cleanly in-place when finalizing finishes.
+        // Reconcile minimally so index 0 stays stable while recording and swaps cleanly on finalize.
         int startIdx = 0;
         if (showLive)
         {
@@ -599,7 +588,6 @@ public sealed class LibraryLiveSlotCoordinator
             if (desiredRegular.Count > 0 &&
                 (VisibleCards.Count < 2 || !ReferenceEquals(VisibleCards[1], desiredRegular[0])))
             {
-                // Seamless direct swap of live slot -> newly finalized recording at index 0.
                 VisibleCards[0] = desiredRegular[0];
                 startIdx = 1;
             }

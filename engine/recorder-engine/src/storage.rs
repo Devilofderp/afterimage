@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_core::HSTRING;
 
-/// Minimum free disk space required on the target drive before opening a new recording segment (512 MB).
 pub const MIN_REQUIRED_FREE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,9 +33,7 @@ pub struct CleanupReport {
     pub freed_bytes: u64,
 }
 
-/// Checks if the drive/volume hosting `dir` is mounted and queries its free/total bytes.
 pub fn query_drive_space(dir: &Path) -> Option<(u64, u64)> {
-    // Walk up to the first existing ancestor (or drive root like `A:\`).
     let mut probe = dir.to_path_buf();
     while !probe.exists() {
         if let Some(parent) = probe.parent() {
@@ -71,7 +68,6 @@ pub fn query_drive_space(dir: &Path) -> Option<(u64, u64)> {
     }
 }
 
-/// Verifies the target storage root exists (or can be created) and has at least `min_free_bytes`.
 pub fn ensure_storage_writable(base_dir: &Path, min_free_bytes: u64) -> Result<(u64, u64)> {
     let Some((free, total)) = query_drive_space(base_dir) else {
         return Err(anyhow!(
@@ -129,7 +125,6 @@ pub fn inspect_storage_status(cfg: &StorageConfig) -> StorageStatus {
 
     let (sess_bytes, sess_count) = dir_media_usage(&sessions_dir(&base));
     let (clip_bytes, clip_count) = dir_media_usage(&clips_dir(&base));
-    // Also count legacy top-level session MKVs if present.
     let (root_bytes, root_count) = dir_media_usage(&base);
     let sessions_bytes = sess_bytes.saturating_add(root_bytes);
     let session_count = sess_count + root_count;
@@ -187,11 +182,6 @@ fn is_protected_clip_path(path: &Path, clips_root: &Path) -> bool {
     false
 }
 
-/// Enforces `max_storage_gb` and optional `retention_days` when `auto_delete_oldest_sessions` is enabled.
-/// - When `include_clips_in_storage_limit == false`: only sessions count toward `max_storage_gb` and clips are untouched.
-/// - When `include_clips_in_storage_limit == true`: sessions + clips both count toward `max_storage_gb`; oldest unpinned
-///   sessions are pruned first, then oldest unpinned clips if still over cap.
-/// Active recording files and pinned recordings (sessions or clips) are always preserved.
 pub fn enforce_storage_cleanup(
     cfg: &StorageConfig,
     db: &RecorderDb,
@@ -205,7 +195,6 @@ pub fn enforce_storage_cleanup(
     )
 }
 
-/// Core cleanup implementation parameterized by `cap_bytes` so unit tests can verify exact byte thresholds cleanly.
 pub fn enforce_storage_cleanup_with_cap_bytes(
     cfg: &StorageConfig,
     db: &RecorderDb,
@@ -226,7 +215,6 @@ pub fn enforce_storage_cleanup_with_cap_bytes(
         .map(|p| p.to_string_lossy().to_ascii_lowercase());
     let pinned_paths = db.list_pinned_paths_lower()?;
 
-    // Build candidate list of deletable full sessions (oldest first) from DB AND Sessions directory.
     let mut candidates: Vec<(Option<i64>, PathBuf, i64, u64, Option<String>)> = Vec::new();
     for rec in db.list_prunable_sessions_oldest_first()? {
         if rec.kind != RecordingKind::Session || rec.pinned {
@@ -249,7 +237,6 @@ pub fn enforce_storage_cleanup_with_cap_bytes(
         candidates.push((Some(rec.id), path, ts, size, rec.thumbnail_path));
     }
 
-    // Also pick up any untracked unpinned full session MKV files inside `Sessions\`.
     if let Ok(entries) = fs::read_dir(sessions_dir(&base)) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -322,8 +309,6 @@ pub fn enforce_storage_cleanup_with_cap_bytes(
         report.deleted_files.push(path);
     }
 
-    // If clips count toward the storage limit and we are still over cap after pruning sessions,
-    // prune oldest unpinned clips while preserving pinned clips and any active file.
     if cfg.include_clips_in_storage_limit && cap_bytes > 0 && current_counted > cap_bytes {
         let mut clip_candidates: Vec<(Option<i64>, PathBuf, i64, u64, Option<String>)> = Vec::new();
         for rec in db.list_prunable_clips_oldest_first()? {
@@ -476,15 +461,12 @@ mod tests {
             include_clips_in_storage_limit: false,
         };
 
-        // Status tracks sessions (16000), clips (10000), total (26000), cap_counted (16000).
         let st = inspect_storage_status(&cfg);
         assert_eq!(st.sessions_bytes, 16000);
         assert_eq!(st.clips_bytes, 10000);
         assert_eq!(st.total_used_bytes, 26000);
         assert_eq!(st.cap_counted_bytes, 16000);
 
-        // Cap at 13000 bytes with s3 active: only sessions count (16000 > 13000).
-        // s_pinned is skipped, s1 (4000) is deleted -> sessions drop to 12000 <= 13000; s2, s3, c1 survive.
         let report =
             enforce_storage_cleanup_with_cap_bytes(&cfg, &db, Some(&s3), 13000).unwrap();
         assert_eq!(report.deleted_files, vec![s1.clone()]);
@@ -494,16 +476,14 @@ mod tests {
         assert!(s3.exists(), "active session must never be deleted");
         assert!(c1.exists(), "clips must not be auto-deleted when toggle is false");
 
-        // Even with cap at 1000 bytes, clips and pinned sessions still survive.
         let report2 =
             enforce_storage_cleanup_with_cap_bytes(&cfg, &db, None, 1000).unwrap();
-        assert_eq!(report2.deleted_files.len(), 2); // deletes s2 and s3
+        assert_eq!(report2.deleted_files.len(), 2);
         assert!(s_pinned.exists(), "pinned session must survive even below cap");
         assert!(!s2.exists());
         assert!(!s3.exists());
         assert!(c1.exists(), "clips must STILL survive when toggle is false");
 
-        // Verify auto_delete_oldest_sessions = false deletes nothing.
         fs::write(&s1, vec![1u8; 4000]).unwrap();
         let cfg_off = StorageConfig {
             auto_delete_oldest_sessions: false,
@@ -556,7 +536,6 @@ mod tests {
             include_clips_in_storage_limit: true,
         };
 
-        // Status counts both sessions (7000) and clips (13000) -> 20000 total & cap_counted.
         let st = inspect_storage_status(&cfg);
         assert_eq!(st.sessions_bytes, 7000);
         assert_eq!(st.clips_bytes, 13000);
@@ -564,10 +543,6 @@ mod tests {
         assert_eq!(st.cap_counted_bytes, 20000);
         assert!(st.include_clips_in_storage_limit);
 
-        // Cap at 11500 bytes:
-        // Step 1: delete unpinned session s1 (4000) -> remaining 16000 (still > 11500).
-        // Step 2: skip pinned clip c_pinned, delete oldest unpinned clip c1 (5000) -> remaining 11000 <= 11500.
-        // c2, c_pinned, and s_pinned all survive!
         let report =
             enforce_storage_cleanup_with_cap_bytes(&cfg, &db, None, 11500).unwrap();
         assert_eq!(report.deleted_files, vec![s1.clone(), c1.clone()]);
@@ -578,7 +553,6 @@ mod tests {
         assert!(c_pinned.exists(), "pinned clip must never be auto-deleted");
         assert!(c2.exists(), "newer unpinned clip survives once under cap");
 
-        // Even with a tiny cap (1000 bytes), pinned session and pinned clip must NEVER be deleted.
         let report2 =
             enforce_storage_cleanup_with_cap_bytes(&cfg, &db, None, 1000).unwrap();
         assert_eq!(report2.deleted_files, vec![c2.clone()]);

@@ -201,7 +201,6 @@ int32_t ff_export_trimmed_mp4(
         return in_vidx;
     }
 
-    /* Identify all audio streams and open decoders + resamplers for any track with gain > 0. */
     int audio_stream_indices[FF_MAX_AUDIO_TRACKS];
     AVCodecContext *audio_dec_ctxs[FF_MAX_AUDIO_TRACKS];
     SwrContext *audio_swrs[FF_MAX_AUDIO_TRACKS];
@@ -262,7 +261,6 @@ int32_t ff_export_trimmed_mp4(
         }
     }
 
-    /* Open video decoder */
     AVStream *in_vstream = in_fmt->streams[in_vidx];
     const AVCodec *vdec = avcodec_find_decoder(in_vstream->codecpar->codec_id);
     AVCodecContext *vdec_ctx = vdec ? avcodec_alloc_context3(vdec) : NULL;
@@ -301,7 +299,6 @@ int32_t ff_export_trimmed_mp4(
         return -1;
     }
 
-    /* Open AAC encoder for the mixed output audio track */
     AVCodecContext *aenc_ctx = NULL;
     if (any_active_audio) {
         const AVCodec *aenc = avcodec_find_encoder_by_name("aac");
@@ -322,7 +319,6 @@ int32_t ff_export_trimmed_mp4(
         }
     }
 
-    /* Open output MP4 muxer with +faststart (Discord-compatible) */
     AVFormatContext *out_fmt = NULL;
     ret = avformat_alloc_output_context2(&out_fmt, NULL, "mp4", output_path_utf8);
     if (ret < 0 || !out_fmt) {
@@ -371,12 +367,11 @@ int32_t ff_export_trimmed_mp4(
         goto cleanup_fail;
     }
 
-    /* Pre-allocate sample-accurate stereo f32 mix buffer for [start_secs .. end_secs] */
     double clip_dur = end_secs - start_secs;
     size_t total_mix_frames = (size_t)ceil(clip_dur * (double)out_sr) + 2048;
     float *mix_buf = NULL;
     if (aenc_ctx) {
-        /* Cap mix buffer at 30 minutes (~690 MB) as safety guard */
+        /* Cap mix buffer at 30 minutes (~690 MB) to bound memory. */
         if (total_mix_frames > (size_t)out_sr * 1800) {
             total_mix_frames = (size_t)out_sr * 1800;
         }
@@ -387,7 +382,6 @@ int32_t ff_export_trimmed_mp4(
         }
     }
 
-    /* Seek slightly before start_secs so keyframe decoding starts cleanly */
     if (start_secs > 0.25) {
         double seek_target = start_secs - 2.0;
         if (seek_target < 0.0) seek_target = 0.0;
@@ -415,7 +409,6 @@ int32_t ff_export_trimmed_mp4(
     int video_done = 0;
     int last_reported_pct = -1;
 
-    /* Scratch resample buffer for audio frames */
     size_t resample_cap = 16384;
     float *resample_tmp = (float *)malloc(resample_cap * 2 * sizeof(float));
 
@@ -491,7 +484,6 @@ int32_t ff_export_trimmed_mp4(
                 }
             }
         } else if (mix_buf) {
-            /* Check if this packet belongs to any enabled audio track */
             for (uint32_t k = 0; k < audio_stream_count; ++k) {
                 if (audio_dec_ctxs[k] && in_pkt->stream_index == audio_stream_indices[k]) {
                     AVStream *ast = in_fmt->streams[in_pkt->stream_index];
@@ -527,7 +519,7 @@ int32_t ff_export_trimmed_mp4(
                                     start_idx = expected_idx;
                                     audio_has_pos[k] = 1;
                                 } else {
-                                    /* Smooth over 1ms Matroska timestamp quantization so adjacent AAC frames join sample-accurately */
+                                    /* Smooth over 1 ms Matroska timestamp quantization so adjacent AAC frames join seamlessly. */
                                     start_idx = audio_next_pos[k];
                                 }
                                 audio_next_pos[k] = start_idx + got;
@@ -549,7 +541,6 @@ int32_t ff_export_trimmed_mp4(
         av_packet_unref(in_pkt);
     }
 
-    /* Flush video decoder for any final frames inside [start_secs .. end_secs] */
     if (!video_done) {
         avcodec_send_packet(vdec_ctx, NULL);
         while (avcodec_receive_frame(vdec_ctx, dec_frame) == 0) {
@@ -585,12 +576,10 @@ int32_t ff_export_trimmed_mp4(
         }
     }
 
-    /* Flush video encoder */
     avcodec_send_frame(venc_ctx, NULL);
     ret = drain_encoder_to_muxer(venc_ctx, out_fmt, out_vstream, out_pkt, &last_vdts, &has_vdts, err_buf, err_buf_len);
     if (ret < 0) goto cleanup_loop_fail;
 
-    /* Encode & write the mixed audio track matched to exact video duration */
     if (aenc_ctx && out_astream && mix_buf) {
         double exact_dur = last_written_vpts >= 0 ? ((double)(last_written_vpts + 1) / fps_d) : clip_dur;
         size_t target_samples = (size_t)llround(exact_dur * (double)out_sr);

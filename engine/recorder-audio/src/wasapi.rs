@@ -39,7 +39,7 @@ use windows_core::{implement, Interface, HRESULT, HSTRING};
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
 const WAVE_FORMAT_PCM_TAG: u16 = 1;
-/// Low-latency 20 ms shared WASAPI buffer (in 100-ns units) matching 2x Windows 10 ms period.
+// 20 ms shared WASAPI buffer in 100-ns units (2x Windows 10 ms period).
 const WASAPI_BUFFER_100NS: i64 = 200_000;
 
 fn make_target_float_waveformat() -> WAVEFORMATEX {
@@ -98,7 +98,6 @@ fn parse_waveformat(wfx: &WAVEFORMATEX) -> CaptureFormat {
     }
 }
 
-/// Converts raw WASAPI capture bytes in `fmt` to 48 kHz interleaved stereo `f32`.
 fn convert_to_48k_stereo_f32(
     data: *const u8,
     num_frames: usize,
@@ -236,7 +235,7 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient> {
         )
     };
 
-    // Prevent PROPVARIANT Drop from trying to CoTaskMemFree our stack-allocated params struct.
+    // Prevent PROPVARIANT Drop from calling CoTaskMemFree on stack-allocated params.
     std::mem::forget(prop);
 
     let op = match op {
@@ -293,8 +292,6 @@ enum DefaultDeviceWatch {
     Render,
 }
 
-/// Computes the exact master-clock sample index of the FIRST frame in a WASAPI packet using
-/// `pu64QPCPosition` (100-ns QPC units) whenever valid, eliminating wakeup and queue latency.
 #[inline]
 fn compute_packet_start_sample(
     origin_qpc: i64,
@@ -306,13 +303,13 @@ fn compute_packet_start_sample(
     let now_100ns = qpc_now_100ns();
     if qpc_pos_100ns > 0 {
         let pos_i64 = qpc_pos_100ns as i64;
-        // Sanity check: hardware QPC position should lie within +-500 ms of current QPC.
+        // Reject bogus driver QPC timestamps outside +-500 ms of current QPC.
         if (now_100ns - pos_i64).abs() < 5_000_000 {
             let delta_100ns = pos_i64 - origin_100ns;
             return ((delta_100ns as i128 * TARGET_SAMPLE_RATE as i128) / 10_000_000i128) as i64;
         }
     }
-    // Fallback if a virtual driver omits pu64QPCPosition.
+    // Fallback for virtual drivers that omit pu64QPCPosition.
     qpc_delta_samples(origin_qpc, now_qpc, TARGET_SAMPLE_RATE) - out_frames as i64
 }
 
@@ -351,7 +348,6 @@ fn run_capture_loop(
     while !stop.load(Ordering::Acquire) {
         let _wait = unsafe { WaitForSingleObject(event, 20) };
 
-        // Periodically detect Windows default mic/output changes when user selected "Auto".
         if let Some(expected_id) = expected_default_id {
             if last_default_check.elapsed() >= Duration::from_secs(1) {
                 last_default_check = Instant::now();
@@ -471,7 +467,6 @@ fn run_capture_loop(
     loop_result
 }
 
-/// Manages a live WASAPI Process Loopback capture for a single target PID (+ its children).
 pub struct ProcessLoopbackHandle {
     pid: u32,
     stop: Arc<AtomicBool>,
@@ -517,7 +512,7 @@ impl ProcessLoopbackHandle {
                         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                    // Low-latency 20 ms shared buffer; fall back to device default (0) if rejected.
+                    // Fall back to device default period (0) if the 20 ms request is rejected.
                     let init_res = unsafe {
                         client
                             .Initialize(
@@ -604,12 +599,10 @@ fn open_endpoint_device(
                 .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
 
         if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-            // 1. Try direct IMMDevice ID lookup.
             let h_id = HSTRING::from(req);
             if let Ok(dev) = enumerator.GetDevice(&h_id) {
                 return Ok((dev, req.to_string(), false));
             }
-            // 2. Try case-insensitive friendly name lookup (portable across device re-enumeration).
             if let Ok(devs) = enumerate_audio_devices(is_capture) {
                 if let Some(matched) = devs
                     .into_iter()
@@ -676,7 +669,7 @@ fn init_client_for_capture(
         });
     }
 
-    // Fallback: open with the device's native mix format and convert in software.
+    // Fall back to the device's native mix format and convert in software.
     let mix_ptr = unsafe { client.GetMixFormat().context("GetMixFormat failed")? };
     let native_fmt = unsafe { parse_waveformat(&*mix_ptr) };
     let native_flags = extra_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
@@ -699,8 +692,6 @@ fn init_client_for_capture(
     Ok(native_fmt)
 }
 
-/// Manages live WASAPI microphone capture with automatic hot-plug, headset disconnect,
-/// default-device switch recovery, and optional zero-lag noise gate / spectral noise suppression.
 pub struct MicCaptureHandle {
     stop: Arc<AtomicBool>,
     buffer: Arc<TimedPcmBuffer>,
@@ -804,8 +795,6 @@ impl Drop for MicCaptureHandle {
     }
 }
 
-/// Manages live WASAPI render endpoint loopback capture (used in `AllPcAudio` mode)
-/// with automatic default-output switch and disconnect recovery.
 pub struct RenderLoopbackHandle {
     stop: Arc<AtomicBool>,
     buffer: Arc<TimedPcmBuffer>,

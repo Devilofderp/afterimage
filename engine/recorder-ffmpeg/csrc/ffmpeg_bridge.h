@@ -27,18 +27,18 @@ typedef enum FfRateControlMode {
 } FfRateControlMode;
 
 typedef struct FfEncoderConfig {
-    const char *encoder_name;     /* e.g. "h264_nvenc", "hevc_nvenc", "av1_nvenc", "h264_amf" */
-    const char *preset_name;      /* e.g. "p4" */
+    const char *encoder_name;
+    const char *preset_name;
     uint32_t width;
     uint32_t height;
     uint32_t fps;
     uint32_t gop_size;
     FfRateControlMode rc_mode;
-    uint32_t qp_or_cq;            /* CQP QP or CQ-VBR CQ */
-    uint32_t target_bitrate_kbps; /* VBR/CBR target */
-    uint32_t max_bitrate_kbps;    /* VBR/CQ-VBR peak (0 = unlimited) */
-    int32_t prefer_bgra_input;    /* 1 = prefer D3D11 BGRA direct input for NVENC silicon CSC */
-    const char *tune_name;        /* NULL/empty = default ("hq"); e.g. "hq", "ll" */
+    uint32_t qp_or_cq;
+    uint32_t target_bitrate_kbps;
+    uint32_t max_bitrate_kbps;    /* 0 = unlimited */
+    int32_t prefer_bgra_input;
+    const char *tune_name;        /* NULL/empty = "hq" */
     uint32_t surfaces;            /* 0 = default (24) */
     uint32_t delay;               /* 0 = default (6) */
 } FfEncoderConfig;
@@ -57,10 +57,8 @@ typedef void (*FfPacketCallback)(
     void *user_data
 );
 
-/* Initializes FFmpeg logging level (quiet/warning). */
 void ff_bridge_init_logging(void);
 
-/* Wraps an existing ID3D11Device* (AddRef'd internally) into an FFmpeg AV_HWDEVICE_TYPE_D3D11VA context. */
 FfHwDevice *ff_hw_device_create_from_d3d11(
     void *d3d11_device,
     char *err_buf,
@@ -68,11 +66,10 @@ FfHwDevice *ff_hw_device_create_from_d3d11(
 );
 void ff_hw_device_destroy(FfHwDevice *dev);
 
-/* Locks/unlocks the same recursive mutex FFmpeg uses around ID3D11DeviceContext operations. */
+/* Shares FFmpeg's recursive ID3D11DeviceContext mutex. */
 void ff_hw_device_lock(FfHwDevice *dev);
 void ff_hw_device_unlock(FfHwDevice *dev);
 
-/* Probes whether a named hardware encoder opens cleanly with D3D11VA zero-copy NV12 frames. */
 int32_t ff_probe_encoder(
     FfHwDevice *dev,
     const char *encoder_name,
@@ -84,7 +81,6 @@ int32_t ff_probe_encoder(
     size_t err_buf_len
 );
 
-/* Opens a zero-copy D3D11VA hardware encoder. */
 FfEncoder *ff_encoder_open(
     FfHwDevice *dev,
     const FfEncoderConfig *cfg,
@@ -93,11 +89,8 @@ FfEncoder *ff_encoder_open(
 );
 void ff_encoder_destroy(FfEncoder *enc);
 
-/* Returns 1 if the opened encoder's D3D11 surfaces are BGRA (DXGI_FORMAT_B8G8R8A8_UNORM), 0 for NV12. */
 int32_t ff_encoder_uses_bgra_input(const FfEncoder *enc);
 
-/* Creates a thread-safe ref-counted handle to the encoder's D3D11VA hardware frame pool
- * so a capture thread can acquire/fill GPU textures while a dedicated encoder thread encodes. */
 FfHwFramePool *ff_encoder_create_frame_pool(
     const FfEncoder *enc,
     char *err_buf,
@@ -112,7 +105,6 @@ FfHwFrame *ff_frame_pool_acquire_frame(
     size_t err_buf_len
 );
 
-/* Acquires a pooled D3D11 NV12 frame texture for zero-copy VideoProcessorBlt output. */
 FfHwFrame *ff_encoder_acquire_frame(
     FfEncoder *enc,
     void **out_d3d11_texture2d,
@@ -121,10 +113,8 @@ FfHwFrame *ff_encoder_acquire_frame(
     size_t err_buf_len
 );
 
-/* Releases an acquired frame without encoding (e.g., on error before submit). */
 void ff_hw_frame_discard(FfHwFrame *frame);
 
-/* Submits the acquired frame (consumes it) to the encoder and emits ready packets via callback. */
 int32_t ff_encoder_encode_frame(
     FfEncoder *enc,
     FfHwFrame *frame,
@@ -136,7 +126,6 @@ int32_t ff_encoder_encode_frame(
     size_t err_buf_len
 );
 
-/* Flushes delayed encoder packets at end of session. */
 int32_t ff_encoder_flush(
     FfEncoder *enc,
     FfPacketCallback callback,
@@ -145,7 +134,6 @@ int32_t ff_encoder_flush(
     size_t err_buf_len
 );
 
-/* Opens an LGPL built-in AAC audio encoder (stereo float planar, global header). */
 FfAudioEncoder *ff_audio_encoder_open(
     uint32_t sample_rate,
     uint32_t channels,
@@ -157,7 +145,6 @@ uint32_t ff_audio_encoder_frame_size(const FfAudioEncoder *enc);
 uint32_t ff_audio_encoder_sample_rate(const FfAudioEncoder *enc);
 void ff_audio_encoder_destroy(FfAudioEncoder *enc);
 
-/* Encodes exactly `num_frames` interleaved f32 samples (channels interleaved) at `pts_samples`. */
 int32_t ff_audio_encoder_encode_f32(
     FfAudioEncoder *enc,
     const float *interleaved_f32,
@@ -169,7 +156,6 @@ int32_t ff_audio_encoder_encode_f32(
     size_t err_buf_len
 );
 
-/* Flushes delayed AAC audio encoder packets. */
 int32_t ff_audio_encoder_flush(
     FfAudioEncoder *enc,
     FfPacketCallback callback,
@@ -178,12 +164,9 @@ int32_t ff_audio_encoder_flush(
     size_t err_buf_len
 );
 
-/* Frees or ref-count clones an owned packet received from FfPacketCallback. */
 FfPacket *ff_packet_clone(const FfPacket *pkt);
 void ff_packet_free(FfPacket *pkt);
 
-/* Creates an immutable, thread-safe snapshot of video+audio codec parameters so a background
- * disk-writer thread can open new MKV/MP4 segments without touching active encoder contexts. */
 FfMuxerTemplate *ff_muxer_template_create(
     const FfEncoder *enc,
     const FfAudioEncoder *const *audio_encs,
@@ -194,19 +177,17 @@ FfMuxerTemplate *ff_muxer_template_create(
 );
 void ff_muxer_template_destroy(FfMuxerTemplate *tmpl);
 
-/* Opens a Matroska (.mkv) or MP4 (.mp4) muxer from an immutable FfMuxerTemplate (safe on any thread). */
 FfMuxer *ff_muxer_open_from_template(
     const char *output_path_utf8,
-    const char *format_name, /* "matroska" or "mp4" */
+    const char *format_name,
     const FfMuxerTemplate *tmpl,
     char *err_buf,
     size_t err_buf_len
 );
 
-/* Opens a Matroska (.mkv) or MP4 (.mp4) muxer with 1 video stream and 0..FF_MAX_AUDIO_TRACKS audio streams. */
 FfMuxer *ff_muxer_open_multi(
     const char *output_path_utf8,
-    const char *format_name, /* "matroska" or "mp4" */
+    const char *format_name,
     const FfEncoder *enc,
     const FfAudioEncoder *const *audio_encs,
     const char *const *audio_track_titles,
@@ -215,7 +196,6 @@ FfMuxer *ff_muxer_open_multi(
     size_t err_buf_len
 );
 
-/* Video-only convenience wrapper around ff_muxer_open_multi. */
 FfMuxer *ff_muxer_open(
     const char *output_path_utf8,
     const char *format_name,
@@ -224,7 +204,6 @@ FfMuxer *ff_muxer_open(
     size_t err_buf_len
 );
 
-/* Writes a video packet to the muxer, rebasing timestamps by subtracting pts_offset. */
 int32_t ff_muxer_write_video_packet(
     FfMuxer *muxer,
     const FfPacket *pkt,
@@ -233,7 +212,6 @@ int32_t ff_muxer_write_video_packet(
     size_t err_buf_len
 );
 
-/* Writes an audio packet for `audio_track_index` (0-based among audio streams), rebasing by pts_offset_samples. */
 int32_t ff_muxer_write_audio_packet(
     FfMuxer *muxer,
     uint32_t audio_track_index,
@@ -243,7 +221,6 @@ int32_t ff_muxer_write_audio_packet(
     size_t err_buf_len
 );
 
-/* Finalizes trailer, closes file handle, and frees the muxer. */
 int32_t ff_muxer_close(
     FfMuxer *muxer,
     char *err_buf,
@@ -276,8 +253,6 @@ int32_t ff_generate_thumbnail_bmp(
     size_t err_buf_len
 );
 
-/* Extracts a scaled BMP thumbnail seeking to `seek_fraction` (0.0..1.0) of duration,
- * optionally capped at `max_seek_secs` (<= 0.0 means uncapped, e.g. exact 50% midpoint for clips). */
 int32_t ff_generate_thumbnail_bmp_ex(
     const char *input_path_utf8,
     const char *output_bmp_utf8,
@@ -308,4 +283,4 @@ int32_t ff_export_trimmed_mp4(
 }
 #endif
 
-#endif /* RECORDER_FFMPEG_BRIDGE_H */
+#endif

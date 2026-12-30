@@ -319,7 +319,6 @@ int32_t ff_generate_thumbnail_bmp_ex(
     if (frame) {
         got_frame = decode_frame_near_target(fmt, dec_ctx, vidx, vstream, target_us, origin_us, frame);
         if (!got_frame && target_us > 0) {
-            /* Clean fallback to near-start if midpoint seek could not decode a frame. */
             av_seek_frame(fmt, -1, origin_us, AVSEEK_FLAG_BACKWARD);
             avcodec_flush_buffers(dec_ctx);
             got_frame = decode_frame_near_target(fmt, dec_ctx, vidx, vstream, 0, origin_us, frame);
@@ -381,7 +380,6 @@ int32_t ff_generate_thumbnail_bmp(
     char *err_buf,
     size_t err_buf_len
 ) {
-    /* Sessions fallback: seek to ~15% into the file (capped at 3s). */
     return ff_generate_thumbnail_bmp_ex(
         input_path_utf8,
         output_bmp_utf8,

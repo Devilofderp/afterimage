@@ -21,10 +21,6 @@ public sealed class PlayerPreferences
     };
 }
 
-/// <summary>
-/// Persists lightweight player UI preferences (master volume and mute state)
-/// under %LOCALAPPDATA%\Afterimage\player_prefs.json (or portable exe folder when portable mode is active).
-/// </summary>
 public static class PlayerPreferencesStore
 {
     private const string AppFolderName = "Afterimage";
@@ -87,7 +83,6 @@ public static class PlayerPreferencesStore
         }
         catch
         {
-            // Non-fatal: never interrupt video playback if preferences disk write fails.
         }
     }
 }

@@ -10,8 +10,6 @@ const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "Afterimage";
 const LEGACY_VALUE_NAME: &str = "GameRecorder";
 
-/// Enables or disables starting the background recorder engine automatically at Windows sign-in.
-/// Uses the standard user-level `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key (no admin required).
 pub fn set_start_with_windows(enabled: bool, engine_exe_path: &Path) -> Result<()> {
     unsafe {
         let mut hkey = HKEY::default();
@@ -26,7 +24,6 @@ pub fn set_start_with_windows(enabled: bool, engine_exe_path: &Path) -> Result<(
         .ok()
         .context("Failed to open HKCU Run registry key")?;
 
-        // Clean up any legacy pre-rebrand Run entry if present.
         let legacy_name = HSTRING::from(LEGACY_VALUE_NAME);
         let _ = RegDeleteValueW(hkey, &legacy_name);
 

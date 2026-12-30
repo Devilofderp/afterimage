@@ -166,7 +166,6 @@ public partial class SettingsView : UserControl
         _loading = true;
         try
         {
-            // Video & Hardware
             SelectComboByTag(GpuAdapterCombo, c.Video.GpuAdapter ?? "");
             SelectComboByTag(PreferredMonitorCombo, c.Video.PreferredMonitor ?? "");
             SelectComboByTag(CaptureMethodCombo, c.Video.CaptureMethod);
@@ -209,7 +208,6 @@ public partial class SettingsView : UserControl
             KeyframeBox.Text = c.Video.KeyframeIntervalSecs.ToString();
             CaptureCursorCheck.IsChecked = c.Video.CaptureCursor;
 
-            // Recording & Desktop
             SaveFullSessionsCheck.IsChecked = c.Recording.SaveFullSessions;
             SplitOnSwitchCheck.IsChecked = c.Recording.SplitFileOnSourceSwitch;
             DesktopFallbackCheck.IsChecked = c.Recording.DesktopFallbackEnabled;
@@ -223,7 +221,6 @@ public partial class SettingsView : UserControl
             SelectComboByTag(OverlayStrategyCombo, c.Overlays.IncludeStrategy);
             HideBorderCheck.IsChecked = c.Overlays.HideCaptureBorder;
 
-            // Audio
             AudioEnabledCheck.IsChecked = c.Audio.Enabled;
             MultipleAudioTracksCheck.IsChecked = c.Audio.MultipleAudioTracks;
             SelectComboByTag(AudioCaptureModeCombo, c.Audio.CaptureMode);
@@ -267,7 +264,6 @@ public partial class SettingsView : UserControl
             }
             UpdateAudioModePanels();
 
-            // Clips & Hotkeys
             EnableClipsCheck.IsChecked = c.Recording.EnableHotkeyClips;
             RamCapSlider.Value = c.Hotkeys.ReplayBufferMaxMb;
             RamCapText.Text = $"{c.Hotkeys.ReplayBufferMaxMb} MB";
@@ -287,7 +283,6 @@ public partial class SettingsView : UserControl
                 });
             }
 
-            // Game Detection
             ScanSteamCheck.IsChecked = c.Detection.ScanSteamLibraries;
             ScanRiotCheck.IsChecked = c.Detection.ScanRiotGames;
             ScanEpicCheck.IsChecked = c.Detection.ScanEpicGames;
@@ -298,7 +293,6 @@ public partial class SettingsView : UserControl
             _neverList.Clear();
             foreach (var n in c.Detection.NeverRecord) _neverList.Add(n);
 
-            // Keyboard Overlay (Master switch -> BurnIntoRecording; sub-toggles preserved when Master OFF)
             KbEnableMasterCheck.IsChecked = c.KeyboardOverlay.BurnIntoRecording;
             KbShowOnScreenCheck.IsChecked = c.KeyboardOverlay.ShowOnScreen;
             KbHideDesktopCheck.IsChecked = c.KeyboardOverlay.DisableInDesktopMode;
@@ -312,7 +306,6 @@ public partial class SettingsView : UserControl
             KbOpacitySlider.Value = c.KeyboardOverlay.Opacity;
             UpdateKbLabels();
 
-            // Storage & General
             OutputDirBox.Text = c.Storage.OutputDir ?? "";
             MaxStorageGbBox.Text = c.Storage.MaxStorageGb.ToString();
             RetentionDaysBox.Text = (c.Storage.RetentionDays ?? 0).ToString();
@@ -333,7 +326,6 @@ public partial class SettingsView : UserControl
     {
         var c = new RecorderConfigDto();
 
-        // Video & Hardware
         var gpuTag = GetSelectedTag(GpuAdapterCombo);
         c.Video.GpuAdapter = string.IsNullOrWhiteSpace(gpuTag) ? null : gpuTag;
         var monTag = GetSelectedTag(PreferredMonitorCombo);
@@ -372,7 +364,6 @@ public partial class SettingsView : UserControl
             _ => new RateControlDto { Mode = "vbr", TargetKbps = targetKbps, MaxKbps = maxVbrKbps },
         };
 
-        // Recording & Desktop
         c.Recording.SaveFullSessions = SaveFullSessionsCheck.IsChecked == true;
         c.Recording.EnableHotkeyClips = EnableClipsCheck.IsChecked == true;
         c.Recording.SplitFileOnSourceSwitch = SplitOnSwitchCheck.IsChecked == true;
@@ -388,7 +379,6 @@ public partial class SettingsView : UserControl
         c.Overlays.IncludeStrategy = GetSelectedTag(OverlayStrategyCombo) ?? "auto";
         c.Overlays.HideCaptureBorder = HideBorderCheck.IsChecked == true;
 
-        // Audio
         c.Audio.Enabled = AudioEnabledCheck.IsChecked == true;
         c.Audio.MultipleAudioTracks = MultipleAudioTracksCheck.IsChecked == true;
         c.Audio.CaptureMode = GetSelectedTag(AudioCaptureModeCombo) ?? "split_by_process";
@@ -429,13 +419,11 @@ public partial class SettingsView : UserControl
         c.Audio.RecordVoice = c.Audio.VoiceAppExecutables.Count > 0;
         c.Audio.VoiceGain = c.Audio.AppSources.FirstOrDefault()?.Volume ?? 1.0f;
 
-        // Hotkeys
         c.Hotkeys.Bindings = _hotkeys.ToList();
         c.Hotkeys.ReplayBufferMaxMb = (uint)Math.Round(RamCapSlider.Value);
         c.Hotkeys.SoundConfirmation = ClipSoundCheck.IsChecked == true;
         c.Hotkeys.ToastConfirmation = ClipToastCheck.IsChecked == true;
 
-        // Detection
         c.Detection.ScanSteamLibraries = ScanSteamCheck.IsChecked == true;
         c.Detection.ScanRiotGames = ScanRiotCheck.IsChecked == true;
         c.Detection.ScanEpicGames = ScanEpicCheck.IsChecked == true;
@@ -443,7 +431,6 @@ public partial class SettingsView : UserControl
         c.Detection.AlwaysRecord = _alwaysList.ToList();
         c.Detection.NeverRecord = _neverList.ToList();
 
-        // Keyboard Overlay (Master ON/OFF -> BurnIntoRecording; preserve sub-toggle selections)
         c.KeyboardOverlay.BurnIntoRecording = KbEnableMasterCheck.IsChecked == true;
         c.KeyboardOverlay.ShowOnScreen = KbShowOnScreenCheck.IsChecked == true;
         c.KeyboardOverlay.DisableInDesktopMode = KbHideDesktopCheck.IsChecked == true;
@@ -457,7 +444,6 @@ public partial class SettingsView : UserControl
         c.KeyboardOverlay.Scale = (float)KbScaleSlider.Value;
         c.KeyboardOverlay.Opacity = (float)KbOpacitySlider.Value;
 
-        // Storage & General
         var outDir = OutputDirBox.Text.Trim();
         c.Storage.OutputDir = string.IsNullOrWhiteSpace(outDir) ? null : outDir;
         c.Storage.MaxStorageGb = ulong.TryParse(MaxStorageGbBox.Text, out ulong gb) && gb >= 1 ? gb : 300;
@@ -492,7 +478,6 @@ public partial class SettingsView : UserControl
             return;
         }
         if (SelectComboByTag(combo, requested)) return;
-        // Also match by friendly name (portable configs or friendly device selection).
         var byName = devices?.FirstOrDefault(d => string.Equals(d.Name, requested, StringComparison.OrdinalIgnoreCase));
         if (byName != null && SelectComboByTag(combo, byName.Id)) return;
         SelectComboByTag(combo, "");

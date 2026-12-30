@@ -14,14 +14,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource};
 use windows_core::Interface;
 
-/// 8-slot GPU texture ring gives ~48 ms of producer headroom on 164 Hz displays
-/// so producer callbacks never block on consumer copies or overwrite an in-flight slot.
 pub const CAPTURE_RING_SLOTS: usize = 8;
 
-/// Strictly acquires an `IDXGIKeyedMutex`, checking raw `HRESULT == S_OK`.
-/// Note: `WAIT_TIMEOUT` (`0x00000102`) and `WAIT_ABANDONED` (`0x00000080`) are positive
-/// HRESULTs that `windows::core::HRESULT::ok()` treats as `Ok(())`; inspecting the raw
-/// vtable return prevents silent unlocked GPU reads/writes.
+// Check raw HRESULT == S_OK: WAIT_TIMEOUT/WAIT_ABANDONED are positive HRESULTs that .ok() treats as Ok(()).
 #[inline]
 pub fn keyed_mutex_acquire_strict(km: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> bool {
     let hr = unsafe { (Interface::vtable(km).AcquireSync)(Interface::as_raw(km), key, timeout_ms) };
@@ -50,7 +45,7 @@ struct RingSlot {
     producer_km: Option<IDXGIKeyedMutex>,
     consumer_tex: ID3D11Texture2D,
     consumer_km: Option<IDXGIKeyedMutex>,
-    /// Keyed-mutex state: `0` = producer-free, `1` = producer-written (ready for consumer).
+    // Keyed-mutex state: 0 = producer-free, 1 = ready for consumer.
     key: u64,
     in_use_by_consumer: bool,
 }
@@ -88,11 +83,6 @@ struct ConsumerCache {
 
 unsafe impl Send for ConsumerCache {}
 
-/// Hardware-synchronized cross-device GPU frame ring (`D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`)
-/// with a plain consumer-device snapshot texture so:
-/// - WDDM GPU fences strictly order every producer `CopyResource` before consumer reads (zero stale reads).
-/// - Producer never overwrites a slot currently being read or pointed to as `latest`.
-/// - Repeat consumer samples (`seq == last_seq`) reuse `consumer_cache` with zero GPU/mutex work.
 pub struct CrossDeviceFrameRing {
     inner: Mutex<RingInner>,
     consumer_cache: Mutex<Option<ConsumerCache>>,
@@ -215,11 +205,7 @@ impl CrossDeviceFrameRing {
         Ok(slots)
     }
 
-    /// Copies `src_tex` (cropped to `copy_w x copy_h` from `(0, 0)`) into an available ring slot
-    /// on `producer_context`, releases the cross-device keyed mutex with key `1`, and atomically
-    /// publishes it as `latest`.
-    ///
-    /// Caller MUST serialize producer calls (e.g., via callback mutex or single capture thread).
+    // Caller must serialize producer calls.
     pub fn publish_from_source(
         &self,
         producer_device: &ID3D11Device,
@@ -355,8 +341,6 @@ impl CrossDeviceFrameRing {
         Some(seq)
     }
 
-    /// Samples the freshest published frame into a plain consumer-device texture (`consumer_cache`),
-    /// waiting via WDDM hardware fence (`IDXGIKeyedMutex::AcquireSync(1)`) when a new frame arrived.
     pub fn sample_latest(
         &self,
         gpu: &GpuContext,
@@ -364,7 +348,6 @@ impl CrossDeviceFrameRing {
     ) -> Option<SampledGpuFrame> {
         let mut cache_guard = self.consumer_cache.lock();
 
-        // Check `latest` and either fast-return cached repeat or claim the latest slot.
         let claim = {
             let mut inner = self.inner.lock();
             let latest = inner.latest.as_ref()?.clone();
@@ -405,7 +388,6 @@ impl CrossDeviceFrameRing {
 
         let (latest, cross_device, expected_key, consumer_tex, consumer_km) = claim;
 
-        // Ensure plain consumer-device snapshot texture matches latest dimensions.
         let need_cache_alloc = match cache_guard.as_ref() {
             Some(c) => c.width != latest.width || c.height != latest.height,
             None => true,
@@ -533,7 +515,6 @@ mod tests {
         let ring = Arc::new(CrossDeviceFrameRing::new(true));
         let stop = Arc::new(AtomicBool::new(false));
 
-        // Create producer source texture on producer_gpu and staging readback texture on consumer_gpu.
         let src_desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -603,7 +584,6 @@ mod tests {
         let ring_prod = Arc::clone(&ring);
         let stop_prod = Arc::clone(&stop);
 
-        // Producer rapidly publishes 240 monotonically increasing frame indices (encoded in R & G channels).
         let prod_thread = thread::spawn(move || {
             let p = prod;
             for frame_id in 1u32..=240 {

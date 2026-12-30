@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Overhead estimate per VecDeque entry in addition to raw packet payload bytes.
 const PACKET_STRUCT_OVERHEAD_BYTES: usize = 96;
 
 #[derive(Clone)]
@@ -58,8 +57,6 @@ pub struct SavedClipInfo {
     pub write_ms: f64,
 }
 
-/// In-memory GOP ring buffer holding up to `max_duration_secs` (default 300 s = 5 min)
-/// under a strict hard RAM byte cap (`max_bytes`). Persists continuously across Game <-> Desktop switches.
 pub struct ReplayBuffer {
     video: VecDeque<BufferedVideoPacket>,
     audio: VecDeque<BufferedAudioPacket>,
@@ -97,9 +94,7 @@ impl ReplayBuffer {
     }
 
     pub fn push_video(&mut self, pkt: &EncodedPacket, source_label: &str) {
-        // When a brand-new CapturePipeline starts its timeline at PTS 0 (not a hot-swap),
-        // clear stale packets from the previous session so timestamps stay monotonic and
-        // buffered_secs / snapshot_clip never mix two unrelated sessions.
+        // Clear stale packets when a new CapturePipeline restarts PTS from 0 so timelines never mix.
         if let Some(prev) = self.video.back() {
             if pkt.pts < prev.pkt.pts {
                 self.clear();
@@ -116,7 +111,7 @@ impl ReplayBuffer {
     }
 
     pub fn push_audio(&mut self, track_idx: u32, pkt: &EncodedPacket) {
-        // Guard against audio from a freshly restarted pipeline arriving before its first video packet.
+        // Also clear if audio from a restarted pipeline arrives before its first video packet.
         if let Some(prev) = self.audio.back() {
             if pkt.pts + (AUDIO_SAMPLE_RATE as i64) < prev.pkt.pts {
                 self.clear();
@@ -150,7 +145,7 @@ impl ReplayBuffer {
             }
 
             if !self.evict_oldest_gop() {
-                // Edge case: only 1 GOP left and still above byte cap -> drop oldest audio/video packet to obey hard cap.
+                // If only 1 GOP remains above byte cap, evict individual packets to enforce the hard cap.
                 if let Some(a) = self.audio.pop_front() {
                     self.used_bytes = self.used_bytes.saturating_sub(a.approx_bytes);
                     self.evictions += 1;
@@ -164,9 +159,7 @@ impl ReplayBuffer {
         }
     }
 
-    /// Drops the oldest complete GOP (all packets before the second keyframe) and all audio older than that keyframe.
     fn evict_oldest_gop(&mut self) -> bool {
-        // Find the next keyframe after index 0.
         let next_kf_idx = self
             .video
             .iter()
@@ -219,7 +212,6 @@ impl ReplayBuffer {
         }
     }
 
-    /// Snapshots the last `duration_secs` starting cleanly on an IDR keyframe with ref-counted packets (sub-millisecond).
     pub fn snapshot_clip(&self, duration_secs: u32) -> Result<ClipSnapshot> {
         let latest = self
             .video
@@ -228,7 +220,6 @@ impl ReplayBuffer {
         let latest_pts = latest.pkt.pts;
         let desired_start_pts = latest_pts - (duration_secs as i64 * self.fps as i64);
 
-        // Pick the latest keyframe at or before `desired_start_pts`, or else the earliest keyframe in the buffer.
         let mut start_idx: Option<usize> = None;
         for (idx, v) in self.video.iter().enumerate() {
             if v.pkt.is_keyframe {
@@ -263,7 +254,6 @@ impl ReplayBuffer {
             .collect();
 
         let duration = (latest_pts - start_video_pts + 1).max(1) as f64 / self.fps as f64;
-        // Label the clip after the latest non-Desktop game seen in the clip window, or else the latest source label.
         let source_label = self
             .video
             .iter()
@@ -285,7 +275,6 @@ impl ReplayBuffer {
     }
 }
 
-/// Thread-safe shared wrapper around `ReplayBuffer` that implements `PacketObserver`.
 #[derive(Clone)]
 pub struct SharedReplayBuffer {
     inner: Arc<Mutex<ReplayBuffer>>,
@@ -339,8 +328,6 @@ impl PacketObserver for ReplayPacketObserver {
     }
 }
 
-/// Prepares a clip MP4 muxer synchronously on the capture thread (sub-millisecond) and returns
-/// a closure/task that writes the entire clip on a background thread with zero gaming hitch.
 pub fn prepare_clip_write(
     pipeline: &CapturePipeline,
     replay: &SharedReplayBuffer,
@@ -354,8 +341,6 @@ pub fn prepare_clip_write(
     Ok((muxer, snap, snapshot_ms))
 }
 
-/// Writes the snapshotted video & multi-track audio packets to the opened MP4 muxer and finalizes `+faststart`.
-/// Safe to execute on a background worker thread while capture continues uninterrupted.
 pub fn write_clip_snapshot(
     mut muxer: MkvMuxer,
     snap: ClipSnapshot,
@@ -402,7 +387,6 @@ mod tests {
 
     #[test]
     fn enforces_hard_ram_cap_under_heavy_load() {
-        // Generate real AAC packets so we test actual FfPacket ref-counting & eviction.
         let mut aenc = FfmpegAudioEncoder::open_aac(48_000, 2, 192).unwrap();
         let silence = vec![0.0f32; aenc.frame_size() as usize * 2];
         let mut sample_pkts = Vec::new();
@@ -414,7 +398,6 @@ mod tests {
         }
         assert!(!sample_pkts.is_empty());
 
-        // Set a strict 1 MB cap (minimum enforced floor) and push > 2 MB worth of packets.
         let cap = 1024 * 1024;
         let mut buf = ReplayBuffer::new(60, 300, cap);
         let mut pts = 0i64;
@@ -424,7 +407,6 @@ mod tests {
                 pkt.pts = pts;
                 pkt.dts = pts;
                 pkt.is_keyframe = f == 0;
-                // Simulate a realistic ~16 KB compressed frame size in accounting
                 pkt.size_bytes = 16_000;
                 buf.push_video(&pkt, "TestGame");
                 pts += 1;
@@ -449,7 +431,6 @@ mod tests {
         let mut aenc = FfmpegAudioEncoder::open_aac(AUDIO_SAMPLE_RATE, 2, 192).unwrap();
         let silence = vec![0.0f32; aenc.frame_size() as usize * 2];
         let mut audio_pkts = Vec::new();
-        // 10 seconds of 48 kHz audio packets.
         for i in 0..470 {
             let pkts = aenc
                 .encode_interleaved_f32(&silence, i * aenc.frame_size() as i64)
@@ -459,7 +440,6 @@ mod tests {
         assert!(!audio_pkts.is_empty());
 
         let mut buf = ReplayBuffer::new(60, 300, 64 * 1024 * 1024);
-        // Push 10.0 real seconds (600 ticks @ 60 FPS) with simulated 50-150 ms stalls so only ~540 frames exist.
         let mut pts: i64 = 0;
         let mut frame_idx: usize = 0;
         while pts < 600 {
@@ -472,9 +452,9 @@ mod tests {
             frame_idx += 1;
 
             if pts % 100 == 30 {
-                pts += 9; // 150 ms stall
+                pts += 9;
             } else if pts % 100 == 70 {
-                pts += 4; // 67 ms stall
+                pts += 4;
             } else {
                 pts += 1;
             }
@@ -485,7 +465,6 @@ mod tests {
 
         let snap = buf.snapshot_clip(5).unwrap();
         assert!(snap.video_packets.first().unwrap().is_keyframe);
-        // Verify strictly monotonic video PTS/DTS in snapshot.
         for w in snap.video_packets.windows(2) {
             assert!(w[1].pts > w[0].pts, "Non-monotonic clip video PTS");
             assert!(w[1].dts > w[0].dts, "Non-monotonic clip video DTS");
@@ -500,7 +479,6 @@ mod tests {
             "Expected >= 4.9s clip duration, got {:.3}s",
             snap.duration_secs
         );
-        // Verify audio packets span the exact same wall-clock duration as the video clip.
         let first_a_pts = snap.audio_packets.first().unwrap().1.pts;
         let last_a_pts = snap.audio_packets.last().unwrap().1.pts;
         let audio_span_secs = (last_a_pts - first_a_pts) as f64 / AUDIO_SAMPLE_RATE as f64;
@@ -530,7 +508,6 @@ mod tests {
         let base_pkt = base_pkt.expect("expected AAC encoder to emit a packet");
 
         let mut buf = ReplayBuffer::new(60, 300, 16 * 1024 * 1024);
-        // Old session ends at PTS 10000..10120.
         for p in 10_000..10_120 {
             let mut pkt = base_pkt.clone();
             pkt.pts = p;
@@ -540,7 +517,6 @@ mod tests {
         }
         assert!(buf.stats().buffered_secs >= 1.9);
 
-        // Brand-new session starts fresh at PTS 0..120 (must auto-clear old session!).
         for p in 0..120 {
             let mut pkt = base_pkt.clone();
             pkt.pts = p;

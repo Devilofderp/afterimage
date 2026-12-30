@@ -40,7 +40,7 @@ unsafe extern "system" fn win_event_proc(
     if hwnd.0.is_null() {
         return;
     }
-    // Filter object events strictly to top-level window objects (not child controls).
+    // Ignore child control events; only track top-level windows.
     if (event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_NAMECHANGE)
         && (id_object != OBJID_WINDOW.0 || id_child != 0)
     {
@@ -65,7 +65,6 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
-/// Event-driven Win32 window watcher backed by `SetWinEventHook` (zero polling, anti-cheat safe).
 pub struct WinEventWatcher {
     rx: Receiver<WindowEvent>,
     thread_id: u32,

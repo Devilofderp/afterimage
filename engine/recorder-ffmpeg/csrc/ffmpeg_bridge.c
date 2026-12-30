@@ -188,10 +188,7 @@ static int configure_encoder_options(
         uint32_t delay = cfg->delay > 0 ? cfg->delay : 6;
         av_opt_set(ctx->priv_data, "tune", tune, 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
-        /* Keep encoding strictly on dedicated NVENC silicon:
-         * - spatial-aq=0 avoids CUDA 3D/Compute shaders competing behind a 99%-saturated game 3D queue.
-         * - multipass=disabled removes the extra pass + sync barrier per frame.
-         * - surfaces + delay give an async hardware pipeline so NvEncLockBitstream never lockstep-stalls. */
+        /* Stay off CUDA/3D shaders (spatial-aq=0, multipass=disabled) and pipeline async surfaces/delay to avoid game GPU stalls. */
         av_opt_set(ctx->priv_data, "spatial-aq", "0", 0);
         av_opt_set(ctx->priv_data, "multipass", "disabled", 0);
         snprintf(num_buf, sizeof(num_buf), "%u", surfaces);
@@ -304,8 +301,7 @@ static int init_hw_frames_ctx(
     frames_ctx->sw_format = sw_fmt;
     frames_ctx->width = (int)width;
     frames_ctx->height = (int)height;
-    /* Keep initial_pool_size = 0 so D3D11VA uses ArraySize=1 surfaces (required by
-     * D3D11_BIND_RENDER_TARGET for VideoProcessorOutputView / CopyResource) backed by FFmpeg's AVBufferPool. */
+    /* initial_pool_size=0 forces ArraySize=1 D3D11VA textures required by D3D11_BIND_RENDER_TARGET. */
     frames_ctx->initial_pool_size = 0;
 
     AVD3D11VAFramesContext *d3d_frames = (AVD3D11VAFramesContext *)frames_ctx->hwctx;
@@ -716,8 +712,6 @@ int32_t ff_encoder_flush(
     return drain_codec_packets(enc->codec_ctx, enc->scratch_pkt, callback, user_data, err_buf, err_buf_len);
 }
 
-/* ==================== AAC AUDIO ENCODER ==================== */
-
 FfAudioEncoder *ff_audio_encoder_open(
     uint32_t sample_rate,
     uint32_t channels,
@@ -896,8 +890,6 @@ int32_t ff_audio_encoder_flush(
     return drain_codec_packets(enc->codec_ctx, enc->scratch_pkt, callback, user_data, err_buf, err_buf_len);
 }
 
-/* ==================== PACKET CLONE / FREE ==================== */
-
 FfPacket *ff_packet_clone(const FfPacket *pkt) {
     if (!pkt || !pkt->pkt) {
         return NULL;
@@ -924,8 +916,6 @@ void ff_packet_free(FfPacket *pkt) {
     }
     free(pkt);
 }
-
-/* ==================== MULTI-TRACK MUXER ==================== */
 
 void ff_muxer_template_destroy(FfMuxerTemplate *tmpl) {
     if (!tmpl) {
@@ -1277,8 +1267,7 @@ int32_t ff_muxer_write_audio_packet(
     AVStream *stream = muxer->audio_streams[audio_track_index];
     AVPacket *out = muxer->scratch_pkt;
     int64_t min_priming = -(int64_t)(stream->codecpar->initial_padding > 0 ? stream->codecpar->initial_padding : 1024);
-    /* Preserve negative AAC encoder priming PTS (e.g. -1024 samples) so Matroska CodecDelay and MP4
-     * edit lists align the first real decoded audio sample to exact 0.000s with zero +21.3ms shift. */
+    /* Preserve negative AAC priming PTS so Matroska CodecDelay / MP4 edit lists align 0.000s without a +21.3ms shift. */
     if (out->pts != AV_NOPTS_VALUE) {
         out->pts -= pts_offset_samples;
         if (out->pts < min_priming) {

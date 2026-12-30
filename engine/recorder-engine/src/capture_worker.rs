@@ -59,8 +59,6 @@ enum WorkerCmd {
     Stop(Sender<Result<PipelineSummary>>),
 }
 
-/// Runs `CapturePipeline` on a dedicated high-priority OS thread so IPC requests, SQLite writes,
-/// Win32 window enumeration, tray updates, and disk health checks NEVER stall 60/120 FPS capture.
 pub struct CaptureWorker {
     cmd_tx: Sender<WorkerCmd>,
     state: Arc<Mutex<LiveCaptureSnapshot>>,

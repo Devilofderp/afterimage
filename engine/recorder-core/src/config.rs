@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AltTabBehavior {
-    /// Keep recording the game until the game closes or is minimized.
     StayUntilClosedOrMinimized,
-    /// Switch to the desktop as soon as the game loses focus.
     SwitchOnFocusLoss,
 }
 
@@ -41,11 +39,8 @@ impl Default for DesktopTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayIncludeStrategy {
-    /// Use Windows 24H2 IncludeSecondaryWindows where sufficient, or cropped-monitor when full external overlays are required.
     Auto,
-    /// Window capture with GraphicsCaptureSession.IncludeSecondaryWindows = true.
     SecondaryWindowsOnly,
-    /// Monitor capture cropped to the target window while it is in the foreground (falls back to window capture when covered).
     CroppedMonitorFallback,
 }
 
@@ -58,19 +53,12 @@ impl Default for OverlayIncludeStrategy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingConfig {
-    /// Save full sessions automatically.
     pub save_full_sessions: bool,
-    /// Keep replay buffer active for hotkey clips.
     pub enable_hotkey_clips: bool,
-    /// Always start a new MKV file when switching between a game and the desktop.
     pub split_file_on_source_switch: bool,
-    /// Record desktop when no game is running.
     pub desktop_fallback_enabled: bool,
-    /// Behavior when alt-tabbing out of a game with desktop mode enabled.
     pub alt_tab_behavior: AltTabBehavior,
-    /// Which monitor(s) represent "the desktop".
     pub desktop_target: DesktopTarget,
-    /// Preset clip lengths in seconds (Phase 4).
     pub clip_lengths_seconds: Vec<u32>,
 }
 
@@ -91,11 +79,8 @@ impl Default for RecordingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayCaptureConfig {
-    /// Exclude other applications' separate-window overlays by default; toggle true to include them.
     pub include_third_party_overlays: bool,
-    /// Method used when include_third_party_overlays is enabled.
     pub include_strategy: OverlayIncludeStrategy,
-    /// Disable the Windows yellow capture border when supported.
     pub hide_capture_border: bool,
 }
 
@@ -122,12 +107,9 @@ pub struct VideoQualityConfig {
     pub rate_control: RateControl,
     pub preset: EncoderPreset,
     pub capture_method: CaptureMethod,
-    /// Optional DXGI GPU adapter name; None selects the default primary hardware GPU.
     pub gpu_adapter: Option<String>,
-    /// Optional preferred capture monitor device name (e.g. `\\.\DISPLAY1`); None selects Primary.
     pub preferred_monitor: Option<String>,
     pub capture_cursor: bool,
-    /// Keyframe interval in seconds (default 2s = 120 frames at 60 FPS).
     pub keyframe_interval_secs: u32,
 }
 
@@ -201,16 +183,10 @@ impl VideoQualityConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
-    /// Custom save folder. None resolves portably to the user's Videos\Afterimage folder.
     pub output_dir: Option<PathBuf>,
-    /// Maximum total storage cap in gigabytes (default 300 GB).
     pub max_storage_gb: u64,
-    /// Automatically delete oldest unpinned recordings when exceeding the cap or retention window.
     pub auto_delete_oldest_sessions: bool,
-    /// Optional retention window in days for full session recordings (None = keep until cap).
     pub retention_days: Option<u32>,
-    /// When true, saved clips count toward `max_storage_gb` and oldest unpinned clips may be
-    /// auto-deleted after unpinned sessions if still over cap. Defaults to false.
     #[serde(default)]
     pub include_clips_in_storage_limit: bool,
 }
@@ -234,7 +210,6 @@ impl StorageConfig {
             .unwrap_or_else(default_recordings_dir)
     }
 
-    /// Returns true when saved clips are exempt from automatic storage cleanup.
     pub const fn clips_never_auto_deleted(&self) -> bool {
         !self.include_clips_in_storage_limit
     }
@@ -243,9 +218,7 @@ impl StorageConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCaptureMode {
-    /// Capture Game + customizable per-app process loopback sources on separate tracks.
     SplitByProcess,
-    /// Capture all PC playback audio from the selected output device (or Windows default).
     AllPcAudio,
 }
 
@@ -260,7 +233,6 @@ impl Default for AudioCaptureMode {
 pub struct AudioAppSource {
     pub executable: String,
     pub enabled: bool,
-    /// Per-source volume multiplier applied in Full Mix (0.0..=2.0, 1.0 = 100%).
     pub volume: f32,
 }
 
@@ -294,19 +266,12 @@ impl AudioAppSource {
 pub struct AudioConfig {
     pub enabled: bool,
     pub capture_mode: AudioCaptureMode,
-    /// When true, records each source on its own isolated audio track alongside Track 1 Full Mix.
     pub multiple_audio_tracks: bool,
-    /// Selected render/output device ID or friendly name for All PC Audio mode; None = System Default.
     pub output_device_id: Option<String>,
-    /// Output playback gain multiplier in All PC Audio mode (1.0 = 100%).
     pub output_gain: f32,
-    /// Selected microphone device ID or friendly name; None = System Default.
     pub mic_device_id: Option<String>,
-    /// Customizable per-application sources captured in Split by Process mode.
     pub app_sources: Vec<AudioAppSource>,
-    /// Legacy voice app list preserved for backward config migration.
     pub voice_app_executables: Vec<String>,
-    /// Always exclude SteelSeriesSonar.exe playback stream to prevent mic echo when Sonar is active.
     pub exclude_sonar_playback: bool,
     pub sample_rate: u32,
     pub bitrate_kbps: u32,
@@ -314,18 +279,13 @@ pub struct AudioConfig {
     pub record_game: bool,
     pub record_voice: bool,
     pub record_desktop: bool,
-    /// Optional per-track gain multipliers applied in Track 1 Full Mix (1.0 = unity).
     pub mic_gain: f32,
     pub game_gain: f32,
     pub voice_gain: f32,
     pub desktop_gain: f32,
-    /// Smooth zero-latency microphone noise gate.
     pub mic_noise_gate_enabled: bool,
-    /// Noise gate open threshold in dBFS (-80.0..=-10.0, default -50.0 dB).
     pub mic_noise_gate_threshold_db: f32,
-    /// Real-time spectral noise suppression with compensated latency (0 ms net A/V offset).
     pub mic_noise_suppression_enabled: bool,
-    /// Fine-tune audio sync offset in milliseconds (-500..=+500 ms, default 0).
     pub sync_offset_ms: i32,
 }
 
@@ -371,8 +331,6 @@ impl Default for AudioConfig {
 }
 
 impl AudioConfig {
-    /// Returns normalized per-application sources for Split by Process mode, preserving
-    /// any executables from legacy `voice_app_executables` not already present.
     pub fn effective_app_sources(&self) -> Vec<AudioAppSource> {
         let mut out: Vec<AudioAppSource> = self
             .app_sources
@@ -438,7 +396,6 @@ pub struct ClipHotkeyBinding {
 #[serde(default)]
 pub struct HotkeysConfig {
     pub bindings: Vec<ClipHotkeyBinding>,
-    /// Hard RAM cap for the in-memory GOP replay buffer (default 768 MB).
     pub replay_buffer_max_mb: u32,
     pub sound_confirmation: bool,
     pub toast_confirmation: bool,
@@ -519,16 +476,11 @@ impl KeyboardOverlayStyle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyboardOverlayConfig {
-    /// Show the transparent click-through overlay live on screen (excluded from capture via WDA_EXCLUDEFROMCAPTURE).
     pub show_on_screen: bool,
-    /// Composite the keyboard overlay directly into recorded frames in the GPU pipeline.
     pub burn_into_recording: bool,
-    /// Hide the keyboard overlay while recording desktop mode so typed passwords never appear.
     pub disable_in_desktop_mode: bool,
     pub style: KeyboardOverlayStyle,
-    /// Horizontal anchor as fraction of screen width (0.0..1.0).
     pub position_x_pct: f32,
-    /// Vertical anchor as fraction of screen height (0.0..1.0).
     pub position_y_pct: f32,
     pub scale: f32,
     pub opacity: f32,

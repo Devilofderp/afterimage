@@ -864,7 +864,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Ensure only one background recorder engine runs per user session.
     let mutex_name = HSTRING::from("Local\\AfterimageEngineSingleton_v1");
     let single_mutex = unsafe { CreateMutexW(None, false, &mutex_name) };
     if let Ok(handle) = single_mutex {
@@ -928,7 +927,6 @@ fn main() -> Result<()> {
     let mut clip_flash_until: Option<Instant> = None;
 
     while !should_exit {
-        // Handle Windows sleep/resume, screen lock/unlock, monitor/display changes, and USB drive disconnect/arrival.
         for sev in system_events.drain_events() {
             match sev {
                 SystemEvent::SleepSuspend => {
@@ -963,7 +961,6 @@ fn main() -> Result<()> {
             tracing::warn!("Engine tick warning: {}", e);
         }
 
-        // Drain completed clip writes from background threads.
         while let Ok(done) = clip_done_rx.try_recv() {
             let _ = auto.db().upsert_recording(&done.entry);
             auto.set_notification(Some(done.toast_body.clone()));
@@ -972,7 +969,6 @@ fn main() -> Result<()> {
             }
         }
 
-        // Drain completed thumbnail jobs and persist paths to SQLite.
         while let Ok((media_path, thumb_path)) = thumb_done_rx.try_recv() {
             let key = media_path.to_string_lossy().into_owned();
             thumbs_in_flight.remove(&key);
@@ -983,7 +979,6 @@ fn main() -> Result<()> {
             }
         }
 
-        // Handle global clip hotkeys.
         for trig in hotkeys.drain_triggers() {
             match trigger_save_clip(&mut auto, &replay, trig.duration_secs, &clip_done_tx, &tray) {
                 Ok(_) => {
@@ -996,7 +991,6 @@ fn main() -> Result<()> {
             }
         }
 
-        // Handle system tray commands.
         for cmd in tray.drain_commands() {
             match cmd {
                 TrayCommand::OpenApp => launch_desktop_app(),
@@ -1045,7 +1039,6 @@ fn main() -> Result<()> {
             }
         }
 
-        // Handle Named Pipe IPC requests from WPF desktop app.
         for call in ipc.drain_calls() {
             handle_ipc_call(
                 call,
@@ -1063,7 +1056,6 @@ fn main() -> Result<()> {
             );
         }
 
-        // Refresh on-screen keyboard overlay (WDA_EXCLUDEFROMCAPTURE) instantaneously on key or config changes.
         {
             let kcfg = &auto.config().keyboard_overlay;
             let key_mask = current_pressed_key_mask();
@@ -1097,7 +1089,6 @@ fn main() -> Result<()> {
             }
         }
 
-        // Refresh fast status snapshot & tray visual state every ~100ms.
         if last_status_pub.elapsed() >= Duration::from_millis(100) {
             last_status_pub = Instant::now();
             let rb = replay.stats();
@@ -1170,7 +1161,6 @@ mod tests {
         std::fs::write(&active_path, vec![0u8; 8192]).unwrap();
         std::fs::write(&finished_path, vec![0u8; 8192]).unwrap();
 
-        // Pass active path with altered ASCII casing to verify case-insensitive matching.
         let active_upper = PathBuf::from(active_path.to_string_lossy().to_ascii_uppercase());
         let mut probed: Vec<PathBuf> = Vec::new();
 
@@ -1221,7 +1211,6 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!("afterimage_log_test_{}", nanos));
         let log_path = tmp_dir.join("engine.log");
 
-        // Small file <= limit should append cleanly.
         {
             let mut f = open_bounded_engine_log(&log_path, 1024).unwrap();
             writeln!(f, "line1").unwrap();
@@ -1233,7 +1222,6 @@ mod tests {
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert!(content.contains("line1") && content.contains("line2"));
 
-        // Oversized file > limit should truncate on startup.
         std::fs::write(&log_path, vec![b'X'; 2048]).unwrap();
         {
             let mut f = open_bounded_engine_log(&log_path, 1024).unwrap();

@@ -43,10 +43,7 @@ pub struct WgcCaptureOptions {
     pub capture_cursor: bool,
     pub hide_capture_border: bool,
     pub include_secondary_windows: bool,
-    /// Target recording FPS (metadata; `min_update_interval_100ns` controls WGC callback pacing).
     pub target_fps: u32,
-    /// Optional explicit WGC `SetMinUpdateInterval` in 100ns units (`0` = unthrottled, recommended
-    /// on 120-240 Hz displays to prevent Nyquist beat-frequency duplicate frames).
     pub min_update_interval_100ns: i64,
 }
 
@@ -77,7 +74,6 @@ pub struct WgcSessionDiagnostics {
     pub include_secondary_windows_error: Option<String>,
 }
 
-/// Captured WGC frame already synchronized into a plain consumer-device D3D11 texture.
 pub type WgcGpuFrame = SampledGpuFrame;
 
 struct SendDirect3DDevice(windows::Graphics::DirectX::Direct3D11::IDirect3DDevice);
@@ -166,10 +162,8 @@ fn create_dedicated_wgc_device(
 }
 
 struct SharedState {
-    /// Serializes concurrent WinRT `CreateFreeThreaded` `FrameArrived` callbacks so an older
-    /// preempted callback can NEVER race with or overwrite a newer frame (`A -> B -> A`).
+    // Serializes CreateFreeThreaded FrameArrived callbacks so an older callback cannot overwrite a newer frame.
     callback_lock: Mutex<()>,
-    /// Strictly monotonic `Direct3D11CaptureFrame::SystemRelativeTime()` in 100ns ticks.
     last_rel_time_100ns: AtomicI64,
     pool_size: Mutex<SizeInt32>,
     ring: CrossDeviceFrameRing,
@@ -237,9 +231,6 @@ impl WgcCaptureSession {
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
 
-        // Dedicated D3D11 device + 8-slot `IDXGIKeyedMutex` cross-device ring:
-        // zero lock contention with consumer/encoder D3D11 contexts AND 100% WDDM hardware-fenced
-        // GPU execution ordering so consumer can NEVER read stale or partially-copied slots.
         let (wgc_device, wgc_context, wgc_winrt_device, cross_device) =
             match create_dedicated_wgc_device(&gpu.device) {
                 Ok((d, c, w)) => (d, c, w, true),
@@ -270,8 +261,7 @@ impl WgcCaptureSession {
             .context("Direct3D11CaptureFramePool::CreateCaptureSession failed")?;
 
         let _ = session.SetIsCursorCaptureEnabled(opts.capture_cursor);
-        // Default `0` (unthrottled) avoids Nyquist beat-frequency aliasing on 144-240 Hz monitors
-        // where an 8.33 ms cap rejects every other 6.1 ms (164 Hz) refresh and causes duplicate frames.
+        // Default 0 (unthrottled) avoids Nyquist beat-frequency duplicate frames on 144-240 Hz monitors.
         let _ = session.SetMinUpdateInterval(TimeSpan {
             Duration: opts.min_update_interval_100ns.max(0),
         });
@@ -326,8 +316,6 @@ impl WgcCaptureSession {
                 Direct3D11CaptureFramePool,
                 IInspectable,
             >::new(move |pool_opt, _| {
-                // Serialize all WinRT threadpool callbacks so frame timestamps and ring updates
-                // execute strictly in-order with zero race conditions.
                 let _cb_guard = state_for_frame.callback_lock.lock();
                 if state_for_frame.closed.load(Ordering::Acquire) {
                     return Ok(());
@@ -337,8 +325,7 @@ impl WgcCaptureSession {
                     return Ok(());
                 };
 
-                // Drain the pool to the frame with the highest SystemRelativeTime, closing older
-                // frames immediately so DWM never runs out of pool slots.
+                // Drain to highest SystemRelativeTime and close older frames so DWM does not exhaust pool slots.
                 let mut newest: Option<(Direct3D11CaptureFrame, i64)> = None;
                 while let Ok(frame) = pool.TryGetNextFrame() {
                     let rel_time = frame
@@ -363,7 +350,6 @@ impl WgcCaptureSession {
                     return Ok(());
                 };
 
-                // Enforce strict SystemRelativeTime monotonicity across callbacks.
                 let prev_rel = state_for_frame.last_rel_time_100ns.load(Ordering::Acquire);
                 if rel_time != i64::MIN && prev_rel != i64::MIN && rel_time <= prev_rel {
                     state_for_frame
@@ -395,7 +381,7 @@ impl WgcCaptureSession {
                     )
                 })();
 
-                // Always release the WGC pool frame immediately BEFORE checking resize.
+                // Close the WGC pool frame before Recreate.
                 let _ = frame.Close();
 
                 if published_seq.is_some() && rel_time != i64::MIN {
@@ -404,7 +390,6 @@ impl WgcCaptureSession {
                         .store(rel_time, Ordering::Release);
                 }
 
-                // Handle dynamic window resize by recreating the frame pool.
                 let needs_recreate = {
                     let mut current = state_for_frame.pool_size.lock();
                     if current.Width != content_size.Width || current.Height != content_size.Height
@@ -473,7 +458,6 @@ impl WgcCaptureSession {
         self.state.closed.load(Ordering::Acquire)
     }
 
-    /// Samples the latest synchronized WGC frame into a plain consumer-device D3D11 texture.
     pub fn sample_frame(
         &self,
         gpu: &GpuContext,

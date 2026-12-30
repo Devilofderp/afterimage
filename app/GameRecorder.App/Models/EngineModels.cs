@@ -457,8 +457,6 @@ public sealed class ExportJobStatusDto
     public string? Error { get; set; }
 }
 
-// ==================== FULL CONFIG DTO ====================
-
 public sealed class DesktopTargetDto
 {
     [JsonPropertyName("mode")]

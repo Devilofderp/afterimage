@@ -8,7 +8,6 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Header & Save Bar -->
         <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="16,12" Margin="0,0,0,12">
             <DockPanel LastChildFill="False">
                 <StackPanel DockPanel.Dock="Left" VerticalAlignment="Center">
@@ -24,7 +23,6 @@
         </Border>
 
         <TabControl Grid.Row="1">
-            <!-- TAB 1: VIDEO & QUALITY -->
             <TabItem Header="Video &amp; Quality">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>
@@ -183,7 +181,6 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 2: RECORDING & DESKTOP -->
             <TabItem Header="Recording &amp; Desktop">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>
@@ -254,7 +251,6 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 3: AUDIO -->
             <TabItem Header="Audio">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>
@@ -410,7 +406,6 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 4: CLIPS & HOTKEYS -->
             <TabItem Header="Clips &amp; Hotkeys">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>
@@ -460,7 +455,6 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 5: GAME DETECTION -->
             <TabItem Header="Game Detection">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>
@@ -534,7 +528,6 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 6: KEYBOARD OVERLAY -->
             <TabItem Header="Keyboard Overlay">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>
@@ -555,12 +548,10 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- 3 Selectable Visual Presets -->
                         <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
                             <StackPanel>
                                 <TextBlock Text="Visual Style Preset (Select Live)" FontSize="14.5" FontWeight="Bold" Margin="0,0,0,12" />
                                 <UniformGrid Columns="3">
-                                    <!-- Style 1: Obsidian Crimson -->
                                     <RadioButton x:Name="StyleObsidianRadio" GroupName="KbStyle" Margin="0,0,10,0" Cursor="Hand" Click="KbStyle_Click" Tag="obsidian_crimson">
                                         <RadioButton.Template>
                                             <ControlTemplate TargetType="RadioButton">
@@ -603,7 +594,6 @@
                                         </RadioButton.Template>
                                     </RadioButton>
 
-                                    <!-- Style 2: Minimal Glass -->
                                     <RadioButton x:Name="StyleGlassRadio" GroupName="KbStyle" Margin="0,0,10,0" Cursor="Hand" Click="KbStyle_Click" Tag="minimal_glass">
                                         <RadioButton.Template>
                                             <ControlTemplate TargetType="RadioButton">
@@ -646,7 +636,6 @@
                                         </RadioButton.Template>
                                     </RadioButton>
 
-                                    <!-- Style 3: Compact Keys -->
                                     <RadioButton x:Name="StyleCompactRadio" GroupName="KbStyle" Cursor="Hand" Click="KbStyle_Click" Tag="compact_keys">
                                         <RadioButton.Template>
                                             <ControlTemplate TargetType="RadioButton">
@@ -724,7 +713,6 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 7: STORAGE & GENERAL -->
             <TabItem Header="Storage &amp; General">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
                     <StackPanel>

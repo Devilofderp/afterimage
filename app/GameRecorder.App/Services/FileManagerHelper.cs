@@ -4,11 +4,6 @@ using Microsoft.Win32;
 
 namespace GameRecorder.App.Services;
 
-/// <summary>
-/// Opens folders and reveals files using Windows' registered default file manager
-/// (e.g., RustyFiles when registered under HKCU\Software\Classes\Folder\shell\open\command),
-/// falling back cleanly to Windows Explorer on standard setups.
-/// </summary>
 public static class FileManagerHelper
 {
     private const string FolderCommandSubKey = @"Software\Classes\Folder\shell\open\command";
@@ -19,9 +14,6 @@ public static class FileManagerHelper
         string? ShellArguments,
         bool UseShellExecute);
 
-    /// <summary>
-    /// Opens a directory in the user's registered default file manager (or Explorer fallback).
-    /// </summary>
     public static bool OpenFolder(string folderPath)
     {
         if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
@@ -31,11 +23,6 @@ public static class FileManagerHelper
         return ExecutePlan(plan);
     }
 
-    /// <summary>
-    /// Reveals/selects a file in the user's registered default file manager.
-    /// Uses `--select` directly for RustyFiles (zero Explorer flash), opens the parent directory
-    /// for other custom file managers, or falls back to `explorer.exe /select,"<filePath>"`.
-    /// </summary>
     public static bool RevealFile(string filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
@@ -45,10 +32,6 @@ public static class FileManagerHelper
         return ExecutePlan(plan);
     }
 
-    /// <summary>
-    /// Reads HKCU\Software\Classes\Folder\shell\open\command (default value) and returns the
-    /// resolved executable path if a custom (non-Explorer) file manager is registered and exists.
-    /// </summary>
     public static string? ResolveRegisteredCustomFileManagerExe()
     {
         try
@@ -63,10 +46,6 @@ public static class FileManagerHelper
         }
     }
 
-    /// <summary>
-    /// Parses a shell open command template and returns the custom file manager executable path
-    /// when it exists and is not standard Windows Explorer.
-    /// </summary>
     internal static string? ResolveCustomFileManagerExeFromCommand(
         string? commandTemplate,
         Func<string, bool> fileExists)
@@ -100,7 +79,6 @@ public static class FileManagerHelper
             return null;
         }
 
-        // Unquoted path: handle paths containing spaces that end with ".exe" followed by args or EOL.
         int exeIdx = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
         if (exeIdx > 0)
         {
@@ -136,6 +114,7 @@ public static class FileManagerHelper
         if (!string.IsNullOrWhiteSpace(customFileManagerExe))
         {
             var exeName = Path.GetFileName(customFileManagerExe);
+            // Pass --select directly to RustyFiles to avoid flashing Windows Explorer.
             if (string.Equals(exeName, "rustyfiles.exe", StringComparison.OrdinalIgnoreCase))
             {
                 return new LaunchPlan(

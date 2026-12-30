@@ -52,8 +52,6 @@ impl fmt::Display for VideoCodec {
     }
 }
 
-/// Hardware encoder backend abstraction. Auto probes available GPU hardware in priority order
-/// so NVIDIA, AMD, Intel, and future GPUs work cleanly without code changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncoderBackend {
@@ -71,7 +69,6 @@ impl Default for EncoderBackend {
 }
 
 impl EncoderBackend {
-    /// Concrete hardware backends in preferred probe order for Auto selection.
     pub const PROBE_ORDER: [EncoderBackend; 4] = [
         EncoderBackend::Nvenc,
         EncoderBackend::Amf,
@@ -93,16 +90,12 @@ impl EncoderBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RateControl {
-    /// Constant Quantization Parameter (NVENC constqp).
     Cqp { qp: u32 },
-    /// Constant Quality VBR (target quality with optional peak bitrate cap).
     CqVbr {
         cq: u32,
         max_bitrate_kbps: Option<u32>,
     },
-    /// Variable bitrate with target and max kbps. Portable default is 15 Mbps target / 22.5 Mbps peak.
     Vbr { target_kbps: u32, max_kbps: u32 },
-    /// Constant bitrate in kbps.
     Cbr { bitrate_kbps: u32 },
 }
 
@@ -134,12 +127,8 @@ impl Default for VideoQualityPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMethod {
-    /// Uses DXGI Desktop Duplication for monitors & overlay-included foreground games,
-    /// and zero-starvation WGC for overlay-excluded windows (with DXGI fullscreen fallback).
     Auto,
-    /// Always use Windows Graphics Capture (WGC).
     Wgc,
-    /// Always use DXGI Desktop Duplication on the target monitor (cropped for windowed games).
     DxgiDesktopDuplication,
 }
 
@@ -197,8 +186,6 @@ pub struct ResolvedVideoCodec {
     pub override_reason: Option<String>,
 }
 
-/// Resolves the effective codec for the requested output dimensions.
-/// Enforces HEVC when H.264 is selected and width or height exceeds 4096 px (e.g., triple-monitor capture).
 pub fn resolve_effective_codec(
     requested: VideoCodec,
     output_width: u32,

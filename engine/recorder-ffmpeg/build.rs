@@ -11,7 +11,6 @@ fn find_ffmpeg_dir() -> PathBuf {
         }
     }
 
-    // Check untracked workspace-local path file (keeps machine-specific paths out of version control).
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     if let Some(workspace_root) = manifest_dir.parent().and_then(Path::parent) {
         let local_path_file = workspace_root.join("ffmpeg.local.path");
@@ -27,7 +26,6 @@ fn find_ffmpeg_dir() -> PathBuf {
         }
     }
 
-    // Check entries on PATH for an ffmpeg shared installation (bin -> parent with include/ and lib/).
     if let Ok(path_var) = env::var("PATH") {
         for entry in env::split_paths(&path_var) {
             if let Some(parent) = entry.parent() {
@@ -79,7 +77,6 @@ fn copy_required_dlls(ffmpeg_bin: &Path) {
         if !lower.ends_with(".dll") {
             continue;
         }
-        // Copy core LGPL FFmpeg runtime DLLs needed by our binaries.
         let wanted = lower.starts_with("avcodec-")
             || lower.starts_with("avformat-")
             || lower.starts_with("avutil-")

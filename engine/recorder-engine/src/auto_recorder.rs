@@ -81,7 +81,6 @@ pub struct EngineStatusSnapshot {
     pub last_notification: Option<String>,
 }
 
-/// Pure alt-tab & game/desktop decision function (thoroughly unit-tested).
 pub fn resolve_next_target(
     current: &DesiredTarget,
     foreground_game: Option<&DetectedGame>,
@@ -91,12 +90,10 @@ pub fn resolve_next_target(
     desktop_fallback_enabled: bool,
     desktop_monitor_device: Option<String>,
 ) -> DesiredTarget {
-    // If a recognized game is currently foreground, always prefer it!
     if let Some(fg_game) = foreground_game {
         return DesiredTarget::Game(GameTarget::from(fg_game));
     }
 
-    // No game is foreground: check if we already have an active game running.
     if let DesiredTarget::Game(active_game) = current {
         if current_game_alive_and_not_minimized {
             match alt_tab_behavior {
@@ -121,7 +118,6 @@ pub fn resolve_next_target(
     }
 }
 
-/// Builds a `CaptureSourceSpec` for the configured `DesktopTarget`.
 pub fn build_desktop_source_spec(target: &DesktopTarget) -> Result<(CaptureSourceSpec, Option<String>)> {
     let monitors = enumerate_monitors()?;
     if monitors.is_empty() {
@@ -201,8 +197,6 @@ struct ActivePlaySession {
     last_db_flush: Instant,
 }
 
-/// Core Phase 3 automatic recorder coordinator managing event-driven game detection,
-/// single-encoder seamless switching, playtime tracking, and storage cleanup.
 pub struct AutoRecorder {
     cfg: RecorderConfig,
     matcher: GameMatcher,
@@ -407,8 +401,6 @@ impl AutoRecorder {
         self.last_warning = None;
     }
 
-    /// Evaluates window events, updates playtime, handles automatic start/switch/stop,
-    /// and steps one video/audio frame when active.
     pub fn tick(&mut self, observer_factory: Option<&dyn Fn() -> Box<dyn PacketObserver>>) -> Result<()> {
         if self.paused_for_system {
             std::thread::sleep(Duration::from_millis(50));
@@ -427,7 +419,6 @@ impl AutoRecorder {
             || self.last_sanity_check.elapsed() >= Duration::from_secs(1)
             || self.worker.is_none();
 
-        // Check if active window closed/minimized right away from events.
         for ev in &events {
             if matches!(
                 ev.kind,
@@ -445,10 +436,8 @@ impl AutoRecorder {
             self.evaluate_target_transition(observer_factory)?;
         }
 
-        // Update live playtime counters (total + focused).
         self.tick_playtime();
 
-        // Drain completed segments & check worker health without blocking the dedicated capture thread.
         let worker_poll = self
             .worker
             .as_ref()
@@ -473,16 +462,13 @@ impl AutoRecorder {
                 self.consecutive_errors = 0;
             }
         }
-        // Control thread sleeps lightly (~20ms) while dedicated capture thread runs uninterrupted at full FPS.
         std::thread::sleep(Duration::from_millis(20));
 
-        // Mid-recording disk health check every 10s (detects full disk or unplugged USB drive before corruption).
         if self.last_drive_check.elapsed() >= Duration::from_secs(10) {
             self.last_drive_check = Instant::now();
             if self.active_file_path.is_some() || self.paused_for_storage {
                 let base = self.cfg.storage.resolved_output_dir();
                 if let Err(e) = ensure_storage_writable(&base, MIN_REQUIRED_FREE_BYTES) {
-                    // Attempt automatic oldest-session cleanup once before pausing.
                     let _ = enforce_storage_cleanup(
                         &self.cfg.storage,
                         &self.db,
@@ -504,7 +490,6 @@ impl AutoRecorder {
             }
         }
 
-        // Periodic storage cleanup every 30s.
         if self.last_cleanup_check.elapsed() >= Duration::from_secs(30) {
             self.last_cleanup_check = Instant::now();
             let _ = enforce_storage_cleanup(
@@ -525,8 +510,7 @@ impl AutoRecorder {
         let fg_info = get_window_info(fg_hwnd);
         let fg_game = fg_info.as_ref().and_then(|w| self.matcher.match_window(w));
 
-        // When alt-tab mode is StayUntilClosedOrMinimized and no game is foreground yet,
-        // also detect a newly launched visible non-minimized game (e.g., launched while user is on Discord).
+        // Also catch games launched in the background while another app has focus.
         let candidate_game = if fg_game.is_some() {
             fg_game
         } else if !matches!(self.current_target, DesiredTarget::Game(_))
@@ -566,7 +550,6 @@ impl AutoRecorder {
             desktop_mon_dev.clone(),
         );
 
-        // If game exited or minimized and desktop fallback is off, see if another game window is still running.
         if matches!(next, DesiredTarget::Idle) && matches!(self.current_target, DesiredTarget::Game(_)) {
             if let Some(other_game) = self.matcher.find_running_game(None) {
                 next = DesiredTarget::Game(GameTarget::from(&other_game));
@@ -574,7 +557,6 @@ impl AutoRecorder {
         }
 
         if next == self.current_target {
-            // Even when target didn't change, ensure capture worker is running if it should be.
             if !matches!(next, DesiredTarget::Idle) && self.worker.is_none() {
                 self.apply_target_change(next, observer_factory)?;
             }
@@ -589,7 +571,6 @@ impl AutoRecorder {
         next: DesiredTarget,
         observer_factory: Option<&dyn Fn() -> Box<dyn PacketObserver>>,
     ) -> Result<()> {
-        // Update playtime session whenever game identity changes.
         match &next {
             DesiredTarget::Game(g) => {
                 let same_game = self
@@ -630,7 +611,6 @@ impl AutoRecorder {
             return Ok(());
         }
 
-        // Check drive health before writing full sessions.
         let save_file = self.cfg.recording.save_full_sessions;
         let output_path = if save_file {
             let base = self.cfg.storage.resolved_output_dir();
@@ -661,7 +641,6 @@ impl AutoRecorder {
 
         let (spec, effective_video_cfg) = self.build_capture_spec_for_target(&next)?;
 
-        // If capture worker is already running with matching video dimensions, do a seamless hot-swap!
         let can_hot_swap = self.worker.as_ref().is_some_and(|w| {
             let snap = w.snapshot();
             snap.fatal_error.is_none()
@@ -734,7 +713,6 @@ impl AutoRecorder {
             let _ = self.stop_pipeline();
         }
 
-        // Start a fresh dedicated CaptureWorker for `next`.
         let obs1 = observer_factory.map(|f| f());
         let started = CaptureWorker::start(
             effective_video_cfg.clone(),
@@ -1053,7 +1031,6 @@ impl Drop for AutoRecorder {
     }
 }
 
-/// Ensures active recording file path is preserved when querying external callers.
 pub fn active_recording_path(recorder: &AutoRecorder) -> Option<&Path> {
     recorder.active_file_path.as_deref()
 }
@@ -1080,7 +1057,6 @@ mod tests {
         let g = sample_game("Valorant", 42);
         let cur = DesiredTarget::Game(GameTarget::from(&g));
 
-        // User alt-tabs to Discord (foreground_game = None), game still open & not minimized:
         let next = resolve_next_target(
             &cur,
             None,
@@ -1092,7 +1068,6 @@ mod tests {
         );
         assert_eq!(next, cur, "Must stay on game during alt-tab");
 
-        // Now user minimizes the game: must fall back to Desktop!
         let next_min = resolve_next_target(
             &cur,
             None,
@@ -1104,7 +1079,6 @@ mod tests {
         );
         assert!(matches!(next_min, DesiredTarget::Desktop { .. }));
 
-        // With desktop fallback OFF and game minimized: must go Idle!
         let next_idle = resolve_next_target(
             &cur,
             None,

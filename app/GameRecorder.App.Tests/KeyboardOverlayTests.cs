@@ -21,7 +21,6 @@ public sealed class KeyboardOverlayTests
         Assert.False(KeyboardOverlayPolicy.ShouldBurnIntoRecording(cfg, isGameActive: false));
         Assert.False(KeyboardOverlayPolicy.ShouldShowOnScreen(cfg, isGameActive: true));
         Assert.False(KeyboardOverlayPolicy.ShouldShowOnScreen(cfg, isGameActive: false));
-        // Sub-toggle preference remains preserved in DTO when Master is toggled OFF.
         Assert.True(cfg.ShowOnScreen);
     }
 
@@ -36,19 +35,15 @@ public sealed class KeyboardOverlayTests
         };
 
         Assert.True(KeyboardOverlayPolicy.AreSubOptionsEnabled(cfg.BurnIntoRecording));
-        // Game active: burns in, does not show on screen because ShowOnScreen is false.
         Assert.True(KeyboardOverlayPolicy.ShouldBurnIntoRecording(cfg, isGameActive: true));
         Assert.False(KeyboardOverlayPolicy.ShouldShowOnScreen(cfg, isGameActive: true));
-        // Desktop capture: hidden automatically because DisableInDesktopMode is true.
         Assert.False(KeyboardOverlayPolicy.ShouldBurnIntoRecording(cfg, isGameActive: false));
         Assert.False(KeyboardOverlayPolicy.ShouldShowOnScreen(cfg, isGameActive: false));
 
-        // Enable live on-screen display while playing.
         cfg.ShowOnScreen = true;
         Assert.True(KeyboardOverlayPolicy.ShouldShowOnScreen(cfg, isGameActive: true));
         Assert.False(KeyboardOverlayPolicy.ShouldShowOnScreen(cfg, isGameActive: false));
 
-        // Allow during desktop capture too.
         cfg.DisableInDesktopMode = false;
         Assert.True(KeyboardOverlayPolicy.ShouldBurnIntoRecording(cfg, isGameActive: false));
         Assert.True(KeyboardOverlayPolicy.ShouldShowOnScreen(cfg, isGameActive: false));

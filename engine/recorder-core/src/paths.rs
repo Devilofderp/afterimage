@@ -18,8 +18,6 @@ fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
     }
 }
 
-/// Resolves the portable default recordings directory:
-/// `%USERPROFILE%\Videos\Afterimage`, falling back to `.\Recordings` next to the executable.
 pub fn default_recordings_dir() -> PathBuf {
     if let Some(videos) = known_folder_path(&FOLDERID_Videos) {
         return videos.join(APP_FOLDER_NAME);
@@ -32,8 +30,6 @@ pub fn default_recordings_dir() -> PathBuf {
     PathBuf::from("Recordings")
 }
 
-/// Resolves the persistent app data directory (portable sibling folder if `config.toml` exists next to exe,
-/// otherwise `%LOCALAPPDATA%\Afterimage`).
 pub fn default_data_dir() -> PathBuf {
     if is_portable_data_mode() {
         if let Ok(exe) = std::env::current_exe() {
@@ -57,9 +53,6 @@ fn is_portable_data_mode() -> bool {
     false
 }
 
-/// One-time automatic migration from legacy `%LOCALAPPDATA%\GameRecorder` to `%LOCALAPPDATA%\Afterimage`.
-/// Runs only if `%LOCALAPPDATA%\Afterimage` does not exist yet while the legacy folder does.
-/// Copies `config.toml` and `recorder.db` (plus WAL/SHM if present) so settings and history carry over cleanly.
 pub fn migrate_legacy_data_dir_if_needed() -> bool {
     if is_portable_data_mode() {
         return false;
@@ -72,7 +65,6 @@ pub fn migrate_legacy_data_dir_if_needed() -> bool {
     migrate_legacy_dir(&legacy_dir, &target_dir).unwrap_or(false)
 }
 
-/// Pure helper that performs the one-time legacy data copy from `legacy_dir` into `target_dir`.
 pub fn migrate_legacy_dir(legacy_dir: &Path, target_dir: &Path) -> std::io::Result<bool> {
     if target_dir.exists() || !legacy_dir.is_dir() {
         return Ok(false);
@@ -102,37 +94,30 @@ pub fn migrate_legacy_dir(legacy_dir: &Path, target_dir: &Path) -> std::io::Resu
     Ok(copied_any)
 }
 
-/// Resolves the configuration file path.
 pub fn default_config_path() -> PathBuf {
     default_data_dir().join("config.toml")
 }
 
-/// Resolves the local SQLite database path.
 pub fn default_database_path() -> PathBuf {
     default_data_dir().join("recorder.db")
 }
 
-/// Resolves the thumbnail cache directory.
 pub fn default_thumbnails_dir() -> PathBuf {
     default_data_dir().join("thumbnails")
 }
 
-/// Resolves the background engine log file path (`%LOCALAPPDATA%\Afterimage\engine.log`).
 pub fn default_engine_log_path() -> PathBuf {
     default_data_dir().join("engine.log")
 }
 
-/// Subfolder for full session recordings inside the chosen recordings base directory.
 pub fn sessions_dir(base: &Path) -> PathBuf {
     base.join("Sessions")
 }
 
-/// Subfolder for hotkey & exported clips inside the chosen recordings base directory.
 pub fn clips_dir(base: &Path) -> PathBuf {
     base.join("Clips")
 }
 
-/// Sanitizes a game or source label for safe Windows filenames.
 pub fn sanitize_filename(label: &str) -> String {
     let mut out = String::with_capacity(label.len());
     for ch in label.chars() {
@@ -154,7 +139,6 @@ pub fn sanitize_filename(label: &str) -> String {
     }
 }
 
-/// Builds a timestamped MKV session filename, e.g. `Desktop_2026-12-25_16-45-00.mkv`.
 pub fn format_session_filename(source_label: &str, sequence_suffix: Option<u32>) -> String {
     let safe = sanitize_filename(source_label);
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
@@ -164,7 +148,6 @@ pub fn format_session_filename(source_label: &str, sequence_suffix: Option<u32>)
     }
 }
 
-/// Builds a timestamped MP4 clip filename, e.g. `League_of_Legends_clip_30s_2026-12-25_16-45-00.mp4`.
 pub fn format_clip_filename(source_label: &str, duration_secs: u32) -> String {
     let safe = sanitize_filename(source_label);
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
@@ -198,7 +181,6 @@ mod tests {
             b"sqlite-placeholder"
         );
 
-        // Second call is a no-op and never overwrites modified target files.
         std::fs::write(target.join("config.toml"), "max_storage_gb = 500\n").unwrap();
         assert!(!migrate_legacy_dir(&legacy, &target).unwrap());
         assert_eq!(

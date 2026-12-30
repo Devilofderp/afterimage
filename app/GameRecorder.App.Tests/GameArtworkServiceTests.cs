@@ -124,17 +124,14 @@ public sealed class GameArtworkServiceTests
                 Path.Combine(steamApps, "appmanifest_1782120.acf"),
                 "\"AppState\"\n{\n\"appid\" \"1782120\"\n\"name\" \"ZERO Sievert\"\n\"installdir\" \"ZERO Sievert\"\n}");
 
-            // Valid minimal JPEG payloads >= 2048 bytes (distinguishable sizes to verify priority)
             var headerJpeg = CreateFakeJpegBytes(4096);
             var heroJpeg = CreateFakeJpegBytes(8192);
-            // Modern hashed subdir layout: <librarycache>\294100\<hash>\library_header.jpg must beat library_hero.jpg!
             var hashHeaderDir = Path.Combine(libCache, "294100", "88d319d95e47");
             var hashHeroDir = Path.Combine(libCache, "294100", "6d7bd7e3d848");
             Directory.CreateDirectory(hashHeaderDir);
             Directory.CreateDirectory(hashHeroDir);
             await File.WriteAllBytesAsync(Path.Combine(hashHeroDir, "library_hero.jpg"), heroJpeg);
             await File.WriteAllBytesAsync(Path.Combine(hashHeaderDir, "library_header.jpg"), headerJpeg);
-            // Legacy flat layout: <librarycache>\1782120_header.jpg
             await File.WriteAllBytesAsync(Path.Combine(libCache, "1782120_header.jpg"), headerJpeg);
 
             var svc = new GameArtworkService(
@@ -178,7 +175,6 @@ public sealed class GameArtworkServiceTests
             if (url.Contains("storesearch", StringComparison.OrdinalIgnoreCase) &&
                 url.Contains("ZERO%20Sievert", StringComparison.OrdinalIgnoreCase))
             {
-                // Intentionally place sequel first to verify strict match picks 1782120 instead of 4210060.
                 const string json = """
                 {
                   "items": [
@@ -240,7 +236,6 @@ public sealed class GameArtworkServiceTests
             Assert.NotNull(resolved);
             Assert.True(File.Exists(resolved));
 
-            // Miss cooldown check: second lookup for unknown title must not re-hit network.
             var miss1 = await svc.ResolveArtworkAsync("TotallyUnknownAppXYZ");
             var miss2 = await svc.ResolveArtworkAsync("TotallyUnknownAppXYZ");
             Assert.Null(miss1);

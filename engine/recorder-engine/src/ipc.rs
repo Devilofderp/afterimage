@@ -61,8 +61,6 @@ pub struct PendingIpcCall {
     pub reply_tx: Sender<IpcResponse>,
 }
 
-/// Local-only Windows Named Pipe JSON-RPC server (`\\.\pipe\AfterimageEngine_v1`).
-/// Zero network sockets; safe for multi-client / UI reopen workflows.
 pub struct IpcServer {
     rx: Receiver<PendingIpcCall>,
     stop: Arc<AtomicBool>,
@@ -161,7 +159,6 @@ fn handle_pipe_client(
     tx: Sender<PendingIpcCall>,
     fast_status: Arc<parking_lot::Mutex<Option<Value>>>,
 ) {
-    // Wrap the raw pipe handle into a File for buffered line I/O.
     let file = unsafe { std::fs::File::from_raw_handle(handle.0 as *mut _) };
     let Ok(mut writer) = file.try_clone() else {
         return;
@@ -224,7 +221,6 @@ fn dispatch_request(
     }
 }
 
-/// Simple synchronous IPC client helper (used by tests and CLI diagnostics).
 pub fn send_ipc_request(method: &str, params: Value) -> Result<IpcResponse> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)

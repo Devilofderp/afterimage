@@ -82,7 +82,7 @@ impl MetricsTracker {
             .unwrap_or(1.0);
         let start_cpu_100ns = current_process_cpu_100ns();
         let gpu_before = Arc::new(Mutex::new(None));
-        // Never spawn nvidia-smi synchronously on the capture thread (causes 80-130ms startup frame dups).
+        // Spawn off capture thread; synchronous nvidia-smi stalls startup by ~100 ms.
         let gb_bg = Arc::clone(&gpu_before);
         let _ = std::thread::Builder::new()
             .name("gpu-metrics-before".to_string())
@@ -134,7 +134,6 @@ impl MetricsTracker {
         self.stage_max.encode_ms = self.stage_max.encode_ms.max(stages.encode_ms);
         self.stage_max.mux_ms = self.stage_max.mux_ms.max(stages.mux_ms);
         self.stage_max.audio_ms = self.stage_max.audio_ms.max(stages.audio_ms);
-        // Keep a bounded sliding sample window so multi-hour sessions never grow unboundedly.
         if self.frame_work_ms.len() < 3600 {
             self.frame_work_ms.push(work_ms);
         } else {

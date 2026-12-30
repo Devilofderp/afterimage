@@ -53,25 +53,14 @@ impl Drop for TimerPeriodGuard {
     }
 }
 
-/// Result of a single QPC-anchored frame pacing decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickDecision {
-    /// Presentation timestamp in `1/fps` ticks strictly anchored to `origin_qpc`.
     pub pts: i64,
-    /// Target QPC counter to sleep until before sampling/encoding (equal to `now_qpc` when already due).
     pub wait_until_qpc: i64,
-    /// Number of missed `1/fps` frame slots skipped because the previous tick overran wall-clock time.
     pub skipped_slots: u64,
 }
 
-/// Pure QPC-anchored video frame slot clock (separated from OS sleep primitives for deterministic testing).
-///
-/// Maps monotonic Windows QPC time onto the `1/fps` presentation grid anchored to `origin_qpc`:
-/// - On time (`now < target_qpc(last_slot + 1)`): sleeps to exact grid `last_slot + 1` (jitter-free CFR).
-/// - Overrun (`now >= target_qpc(last_slot + 1)`): snaps `last_slot` forward to the real QPC wall-clock
-///   slot `floor((now - origin_qpc) * fps / qpc_freq)` (clamped `>= last_slot + 1`) so video never
-///   compresses time (no speed-up), never burst-spins past real time (no slow-motion catch-up), and
-///   never accumulates drift against QPC-anchored audio tracks.
+// Maps monotonic QPC time onto the 1/fps grid; overruns snap to wall-clock slot so video never speeds up, slow-mos, or drifts from audio.
 #[derive(Debug, Clone)]
 pub struct QpcFrameClock {
     fps: u32,
@@ -154,7 +143,6 @@ impl QpcFrameClock {
         }
     }
 
-    /// Reconciles `pts` after sleeping in case the OS scheduler woke the thread >= 1 frame late.
     pub fn reconcile_after_wait(&mut self, planned_pts: i64, woke_qpc: i64) -> (i64, u64) {
         let woke_slot = self.qpc_to_slot(woke_qpc);
         if woke_slot > planned_pts {
@@ -168,7 +156,6 @@ impl QpcFrameClock {
     }
 }
 
-/// Steady high-resolution pacer anchored directly to the shared Windows QPC clock.
 struct HighResPacer {
     _period_guard: TimerPeriodGuard,
     timer: Option<HANDLE>,
@@ -197,7 +184,6 @@ impl HighResPacer {
         }
     }
 
-    /// Waits (if ahead of wall-clock) and returns `(qpc_anchored_pts, skipped_slots)`.
     fn wait_next_tick(&mut self) -> (i64, u64) {
         let now = qpc_now();
         let decision = self.clock.plan_next_tick(now);
@@ -240,7 +226,6 @@ impl Drop for HighResPacer {
     }
 }
 
-/// Optional observer notified of every encoded video & audio packet (used by the Phase 4 replay buffer).
 pub trait PacketObserver: Send {
     fn on_video_packet(&mut self, pkt: &EncodedPacket, source_label: &str);
     fn on_audio_packet(&mut self, track_idx: u32, pkt: &EncodedPacket);
@@ -329,8 +314,6 @@ fn source_game_pid(spec: &CaptureSourceSpec) -> Option<u32> {
     }
 }
 
-/// Steady-clock zero-copy GPU capture -> D3D11 scaling -> async NVENC + 5-track WASAPI AAC -> MKV pipeline
-/// with seamless single-encoder hot-swapping between window and desktop sources.
 pub struct CapturePipeline {
     active_source: ActiveSource,
     overlay_compositor: Option<GpuOverlayCompositor>,
@@ -368,7 +351,6 @@ pub struct CapturePipeline {
 }
 
 impl CapturePipeline {
-    /// Starts a video-only capture pipeline (Phase 1 compatibility wrapper).
     pub fn start(
         video_cfg: VideoQualityConfig,
         initial_source: &CaptureSourceSpec,
@@ -388,8 +370,6 @@ impl CapturePipeline {
         )
     }
 
-    /// Starts the full zero-copy video + optional multi-track WASAPI audio capture pipeline.
-    /// `initial_output_path` may be `None` when running in replay-buffer-only mode (`save_full_sessions = false`).
     pub fn start_with_audio(
         mut video_cfg: VideoQualityConfig,
         audio_cfg: AudioConfig,
@@ -407,8 +387,7 @@ impl CapturePipeline {
         video_cfg.validate()?;
         let gpu = GpuContext::new_for_adapter(video_cfg.gpu_adapter.as_deref())?;
         let hw_device = FfmpegHwDevice::from_d3d11_device(&gpu.device)?;
-        // Dedicated sibling D3D11 device for the async video encoder thread so NVENC never
-        // lock-contends with `afterimage-capture` on `ID3D11Multithread` during 99% game bursts.
+        // Sibling D3D11 device isolates NVENC from capture's ID3D11Multithread lock.
         let enc_gpu = gpu.new_sibling_on_same_adapter()?;
         let enc_hw_device = FfmpegHwDevice::from_d3d11_device(&enc_gpu.device)?;
         let encoder = FfmpegHwEncoder::open(&enc_hw_device, &video_cfg)?;
@@ -435,8 +414,7 @@ impl CapturePipeline {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Open AAC encoders and initial MKV muxer BEFORE anchoring `origin_qpc` so startup I/O
-        // never introduces catch-up duplicate frames or initial A/V offset!
+        // Open encoders and initial muxer before anchoring origin_qpc so startup I/O does not skew A/V sync.
         let audio_encoders = if audio_cfg.enabled {
             let titles = resolve_audio_track_titles(&audio_cfg);
             if titles.is_empty() {
@@ -545,7 +523,6 @@ impl CapturePipeline {
         self.observer = observer;
     }
 
-    /// Opens an MP4 clip muxer from the immutable `MuxerTemplate` without touching the active encoder thread.
     pub fn open_clip_mp4_muxer(&self, output_mp4_path: &Path) -> Result<MkvMuxer> {
         self.clip_muxer_template.open_mp4_muxer(output_mp4_path)
     }
@@ -584,7 +561,6 @@ impl CapturePipeline {
         }
     }
 
-    /// Exposes a track test buffer for deterministic multi-track verification.
     pub fn audio_test_track_buffer(&self, track: AudioTrackId) -> Option<Arc<TimedPcmBuffer>> {
         self.audio_engine
             .as_ref()
@@ -633,7 +609,6 @@ impl CapturePipeline {
         out
     }
 
-    /// Runs the capture/encode loop for the requested duration at the steady configured FPS.
     pub fn record_for(&mut self, duration: Duration) -> Result<()> {
         let target_frames = ((duration.as_secs_f64() * self.video_cfg.fps as f64).round() as i64)
             .max(1);
@@ -650,8 +625,6 @@ impl CapturePipeline {
         Ok(())
     }
 
-    /// Seamlessly switches to a new source (window <-> desktop) without restarting the encoder.
-    /// Also retargets Track 3 (Game) WASAPI process loopback to the new source's PID (or None for desktop).
     pub fn switch_source(
         &mut self,
         new_spec: &CaptureSourceSpec,
@@ -678,7 +651,7 @@ impl CapturePipeline {
         )
         .with_context(|| format!("Failed to open new source '{}'", new_spec.label()))?;
 
-        // Keep ticking the existing source while waiting for the new source's first real frame.
+        // Keep ticking the existing source until the new source produces a real frame.
         while !new_source.has_real_frame() {
             if wait_start.elapsed() >= wait_timeout {
                 return Err(anyhow!(
@@ -694,11 +667,9 @@ impl CapturePipeline {
         let new_label = new_source.label().to_string();
         let diag = new_source.primary_diagnostics().cloned();
 
-        // Retarget Track 3 (Game audio) immediately on source swap.
         self.set_audio_game_pid(source_game_pid(new_spec));
         self.active_source_is_game = matches!(new_spec, CaptureSourceSpec::Window { .. });
 
-        // Swap the active source now that a real GPU frame is ready, then drop old source cleanly.
         self.scaler.clear_input_view_cache();
         let old_source = std::mem::replace(&mut self.active_source, new_source);
         drop(old_source);
@@ -711,7 +682,6 @@ impl CapturePipeline {
             source_label: new_label.clone(),
         });
 
-        // Immediately encode the first real frame of the new source as a forced IDR keyframe.
         self.step_frame(true)?;
 
         Ok(SwitchResult {
@@ -723,7 +693,6 @@ impl CapturePipeline {
         })
     }
 
-    /// Executes a single QPC-anchored capture -> scale/overlay -> async handoff -> packet drain -> audio tick.
     pub fn step_frame(&mut self, force_keyframe: bool) -> Result<()> {
         self.mux_writer.check_error()?;
         self.video_encoder.check_error()?;
@@ -810,7 +779,6 @@ impl CapturePipeline {
             .submit_handoff_slot(handoff_slot, pts, force_keyframe || is_first_frame)?;
         let scale_ms = t_scale.elapsed().as_secs_f64() * 1000.0;
 
-        // Drain any already-encoded video packets from the async encoder thread without blocking.
         let t_mux = Instant::now();
         let mut encode_ms = 0.0f64;
         for batch in self.video_encoder.drain_ready_batches() {
@@ -881,7 +849,7 @@ impl CapturePipeline {
                     let split = self.pending_splits.pop_front().unwrap();
                     let audio_split_pts = self.video_pts_to_audio_samples(pkt.pts);
 
-                    // Move old segment into draining queue if audio still has ~60 ms in flight, else finish asynchronously.
+                    // Drain old segment until in-flight audio (~60 ms) crosses the split point.
                     if let Some(old_seg_id) = self.active_segment_id.take() {
                         let old_end_pts = self
                             .active_segment_last_pts
@@ -929,7 +897,6 @@ impl CapturePipeline {
                             self.video_encoder.encoder_name()
                         );
                     }
-                    // Release any audio packets held across the async encoder latency window for this split.
                     if !self.pending_audio_for_split.is_empty() {
                         let held: Vec<(u32, EncodedPacket)> =
                             self.pending_audio_for_split.drain(..).collect();
@@ -981,9 +948,7 @@ impl CapturePipeline {
                 obs.on_audio_packet(track_idx, &pkt);
             }
 
-            // Route to the segment whose audio range contains `pkt.pts`.
-            // Allow AAC encoder priming packets (e.g. -1024 samples) at segment start so Matroska
-            // CodecDelay and MP4 edit lists align the first decoded audio sample to exact 0.000s.
+            // Allow negative AAC priming PTS (e.g. -1024 samples) at segment start so CodecDelay/edit lists align 0.000s.
             let mut target_seg: Option<(u64, i64)> = None;
             let mut matched_draining = false;
             for dm in self.draining_segments.iter() {
@@ -1008,7 +973,6 @@ impl CapturePipeline {
             }
         }
 
-        // Queue finalization for any draining segments whose audio horizon has been passed.
         while let Some(front) = self.draining_segments.front() {
             if self.last_audio_pts_samples >= front.audio_end_pts + 2048 {
                 let dm = self.draining_segments.pop_front().unwrap();
@@ -1046,8 +1010,6 @@ impl CapturePipeline {
         )
     }
 
-    /// Flushes remaining queued/delayed video & audio packets and waits for the async encoder
-    /// and disk-writer threads to finalize and close all open MKVs cleanly.
     pub fn finish(mut self) -> Result<PipelineSummary> {
         let encoder_name = self.video_encoder.encoder_name().to_string();
         let flushed_batches = self.video_encoder.flush_and_join()?;
@@ -1155,18 +1117,13 @@ mod tests {
 
     #[test]
     fn qpc_frame_clock_no_drift_and_no_slowmo_catchup_under_stalls() {
-        let freq: i64 = 10_000_000; // 10 MHz (standard Windows QPC frequency)
+        let freq: i64 = 10_000_000;
         let origin: i64 = 50_000_000;
         let fps: u32 = 60;
         let mut clock = QpcFrameClock::new(fps, freq, origin);
 
         let ms_to_qpc = |ms: f64| -> i64 { (ms * (freq as f64) / 1000.0).round() as i64 };
 
-        // Simulated frame work durations (ms):
-        // - 30 smooth frames (3 ms)
-        // - Heavy Overwatch stalls: 25, 42, 85, 150, 60 ms
-        // - Sustained 40 FPS overload: 120 frames taking 25 ms each (= 3.0 s real time)
-        // - Instant GPU load drop (killcam/menu): 120 fast ticks taking 3 ms each (= 2.0 s real time)
         let mut work_ms_schedule = Vec::new();
         work_ms_schedule.extend(std::iter::repeat(3.0).take(30));
         work_ms_schedule.extend([25.0, 42.0, 85.0, 150.0, 60.0]);
@@ -1174,7 +1131,7 @@ mod tests {
         work_ms_schedule.extend(std::iter::repeat(3.0).take(120));
 
         let mut now_qpc = origin;
-        let mut emitted: Vec<(i64, i64, bool)> = Vec::new(); // (pts, capture_qpc, slept)
+        let mut emitted: Vec<(i64, i64, bool)> = Vec::new();
 
         for (idx, work_ms) in work_ms_schedule.iter().enumerate() {
             let decision = clock.plan_next_tick(now_qpc);
@@ -1194,7 +1151,6 @@ mod tests {
                 );
             }
 
-            // Verify every frame's stamped PTS stays within 1 frame of real wall-clock QPC!
             let wall_secs = (now_qpc - origin) as f64 / freq as f64;
             let pts_secs = pts as f64 / fps as f64;
             assert!(
@@ -1209,7 +1165,6 @@ mod tests {
             now_qpc += ms_to_qpc(*work_ms);
         }
 
-        // Verify zero cumulative drift at end of session.
         let last_pts = emitted.last().unwrap().0;
         let final_video_dur = (last_pts + 1) as f64 / fps as f64;
         let final_wall_secs = (emitted.last().unwrap().1 - origin) as f64 / freq as f64;
@@ -1220,11 +1175,8 @@ mod tests {
             final_wall_secs
         );
 
-        // Verify ZERO >60 Hz slow-motion catch-up burst when GPU load eases into the final 120 fast ticks!
         let recovery_start = emitted.len() - 120;
         let recovery_slice = &emitted[recovery_start..];
-        // Skip the very first recovery tick (which may execute immediately after the last 25 ms stall);
-        // every subsequent fast tick MUST sleep to pace at 60 Hz!
         for w in recovery_slice[1..].windows(2) {
             let dt_ms = (w[1].1 - w[0].1) as f64 * 1000.0 / freq as f64;
             assert!(
@@ -1254,18 +1206,15 @@ mod tests {
         let d0 = clock.plan_next_tick(origin);
         assert_eq!(d0.pts, 0);
 
-        // Frame 1 planned normally while ahead of target (3 ms elapsed).
         let d1 = clock.plan_next_tick(origin + 30_000);
         assert_eq!(d1.pts, 1);
         assert!(d1.wait_until_qpc > origin + 30_000);
 
-        // Simulate OS scheduler preempting the sleep so we wake up at 100 ms (slot 6) instead of 16.7 ms!
         let (reconciled_pts, extra_skipped) = clock.reconcile_after_wait(d1.pts, origin + 1_000_000);
         assert_eq!(reconciled_pts, 6);
         assert_eq!(extra_skipped, 5);
         assert_eq!(clock.last_slot(), 6);
 
-        // Next tick at 103 ms must sleep until slot 7 (116.7 ms) rather than burst-spinning.
         let d2 = clock.plan_next_tick(origin + 1_030_000);
         assert_eq!(d2.pts, 7);
         assert!(d2.wait_until_qpc > origin + 1_030_000);
@@ -1314,20 +1263,18 @@ mod tests {
             .open_mp4_muxer_with_audio(&clip_mp4_path, &[&aenc], &["Full Mix"])
             .unwrap();
 
-        // Build a 3.0-second QPC-anchored PTS schedule with simulated 50 ms, 100 ms, and 150 ms stalls
-        // interleaved with normal 60 FPS ticks (total wall span = 180 ticks = 3.000 s, fewer than 180 frames).
         let mut video_pts_schedule: Vec<i64> = Vec::new();
         let mut p: i64 = 0;
         while p < 180 {
             video_pts_schedule.push(p);
             if p == 20 {
-                p += 3; // 50 ms stall
+                p += 3;
             } else if p == 55 {
-                p += 6; // 100 ms stall
+                p += 6;
             } else if p == 100 {
-                p += 9; // 150 ms stall
+                p += 9;
             } else if p == 140 {
-                p += 4; // 67 ms stall
+                p += 4;
             } else {
                 p += 1;
             }
@@ -1380,7 +1327,6 @@ mod tests {
             "Async NVENC pipeline (delay=4) + flush must emit every submitted frame with zero loss"
         );
 
-        // Write QPC-anchored 48 kHz audio spanning the exact same real duration.
         let target_audio_samples = ((last_vpts + 1) * AUDIO_SAMPLE_RATE as i64) / 60;
         let frame_sz = aenc.frame_size() as i64;
         let silence = vec![0.0f32; (frame_sz as usize) * 2];
@@ -1416,7 +1362,6 @@ mod tests {
             expected_secs
         );
 
-        // Verify trimmed MP4 export preserves wall-clock duration across the 100ms & 150ms stalls (0.5s..2.5s = 2.0s).
         export_trimmed_mp4(&mkv_path, &trimmed_mp4_path, 0.5, 2.5, &[1.0], |_| {}).unwrap();
         let trimmed_info = probe_media_file(&trimmed_mp4_path).unwrap();
         assert!(
@@ -1501,12 +1446,11 @@ mod tests {
         let mid_bmp = tmp_dir.join("midpoint.bmp");
 
         let mut muxer = enc.open_mp4_muxer(&mp4_path).unwrap();
-        // 3.0s @ 30fps = 90 frames: first 1.2s (frames 0..36) solid BLUE, rest (frames 36..90) solid RED.
         for f in 0..90i64 {
             let color = if f < 36 {
-                [0.05f32, 0.15, 0.95, 1.0] // Blue
+                [0.05f32, 0.15, 0.95, 1.0]
             } else {
-                [0.95f32, 0.10, 0.05, 1.0] // Red
+                [0.95f32, 0.10, 0.05, 1.0]
             };
             {
                 let _lock = hw_device.lock();
@@ -1607,7 +1551,7 @@ mod tests {
                     let hdc = BeginPaint(hwnd, &mut ps);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    // Solid pure blue RGB(20, 40, 220) -> COLORREF 0x00BBGGRR
+                    // COLORREF is 0x00BBGGRR (RGB 20, 40, 220).
                     let brush = CreateSolidBrush(COLORREF(0x00DC_2814));
                     FillRect(hdc, &rc, brush);
                     let _ = DeleteObject(brush.into());
@@ -1721,7 +1665,6 @@ mod tests {
 
         set_synthetic_key_mask_for_test(KEY_BIT_W | KEY_BIT_D | KEY_BIT_LMB);
 
-        // 1) Master ON: overlay MUST visibly burn into bottom-left region of recorded frame.
         {
             let mut pipe =
                 CapturePipeline::start(vcfg.clone(), &spec, &mkv_on, true, Duration::from_secs(3))
@@ -1746,7 +1689,6 @@ mod tests {
             );
         }
 
-        // 2) Master OFF (even with show_on_screen=true): overlay MUST NOT burn into recorded frame.
         {
             let mut pipe =
                 CapturePipeline::start(vcfg, &spec, &mkv_off, true, Duration::from_secs(3))
@@ -1778,7 +1720,6 @@ mod tests {
             let w = 320usize;
             let mut crimson = 0usize;
             let mut non_blue = 0usize;
-            // Bottom-left quadrant where overlay sits (x: 8..130, y: 120..176).
             for y in 120..176 {
                 for x in 8..130 {
                     let off = 54 + y * (w * 3) + x * 3;

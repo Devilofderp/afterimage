@@ -30,8 +30,6 @@ pub struct HotkeyRegistrationStatus {
     pub registered: bool,
 }
 
-/// Manages anti-cheat-safe global Win32 hotkeys (`RegisterHotKey` — zero keyboard hooks)
-/// for all preset clip lengths (15s, 30s, 1m, 2m, 5m).
 pub struct GlobalHotkeyManager {
     rx: Receiver<HotkeyTrigger>,
     desired: Arc<Mutex<Vec<ClipHotkeyBinding>>>,
@@ -175,7 +173,6 @@ unsafe fn register_all(
     *statuses.lock() = stat_list;
 }
 
-/// Plays a subtle, soft in-memory synthesized two-tone confirmation chime asynchronously.
 pub fn play_clip_saved_chime() {
     static CHIME_WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let wav = CHIME_WAV.get_or_init(build_soft_chime_wav);
@@ -190,7 +187,7 @@ pub fn play_clip_saved_chime() {
 
 fn build_soft_chime_wav() -> Vec<u8> {
     let sr: u32 = 44_100;
-    let total_samples = (sr as f32 * 0.16) as usize; // 160 ms crisp two-note chime
+    let total_samples = (sr as f32 * 0.16) as usize;
     let data_bytes = (total_samples * 2) as u32;
     let mut buf = Vec::with_capacity(44 + data_bytes as usize);
     buf.extend_from_slice(b"RIFF");
@@ -198,8 +195,8 @@ fn build_soft_chime_wav() -> Vec<u8> {
     buf.extend_from_slice(b"WAVE");
     buf.extend_from_slice(b"fmt ");
     buf.extend_from_slice(&16u32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    buf.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
     buf.extend_from_slice(&sr.to_le_bytes());
     buf.extend_from_slice(&(sr * 2).to_le_bytes());
     buf.extend_from_slice(&2u16.to_le_bytes());
@@ -209,7 +206,7 @@ fn build_soft_chime_wav() -> Vec<u8> {
 
     for i in 0..total_samples {
         let t = i as f32 / sr as f32;
-        let freq = if t < 0.075 { 659.25 } else { 987.77 }; // E5 -> B5 gentle fifth
+        let freq = if t < 0.075 { 659.25 } else { 987.77 };
         let local_t = if t < 0.075 { t } else { t - 0.075 };
         let env = (local_t * 140.0).min(1.0) * (-local_t * 24.0).exp();
         let s = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 0.14;

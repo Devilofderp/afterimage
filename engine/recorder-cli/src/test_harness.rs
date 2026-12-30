@@ -25,7 +25,6 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// RGB triple for deterministic test window rendering.
 #[derive(Debug, Clone, Copy)]
 pub struct Rgb {
     pub r: u8,
@@ -41,9 +40,7 @@ impl Rgb {
 
 #[derive(Debug, Clone, Copy)]
 pub enum TestWindowPattern {
-    /// Solid fill (ideal for deterministic overlay/border pixel checks).
     Solid(Rgb),
-    /// Animated vivid cyan/blue background with a moving bright-green vertical bar (never black).
     AnimatedBar,
 }
 
@@ -99,7 +96,6 @@ unsafe extern "system" fn test_wnd_proc(
                         FillRect(hdc, &bar_rc, bar_brush);
                         let _ = DeleteObject(bar_brush.into());
 
-                        // Secondary vivid orange indicator in the corner so every quadrant is clearly non-black.
                         let corner_rc = RECT {
                             left: 24,
                             top: 24,
@@ -133,7 +129,6 @@ unsafe extern "system" fn test_wnd_proc(
     }
 }
 
-/// Manages a live Win32 window on a dedicated message-loop thread and destroys it on Drop.
 pub struct TestWindowHandle {
     hwnd_raw: isize,
     stop: Arc<AtomicBool>,
@@ -169,8 +164,6 @@ impl TestWindowHandle {
         )
     }
 
-    /// Spawns an unobstructed main test window together with a same-thread owned secondary popup window
-    /// (the exact hierarchy targeted by Windows 11 24H2 `GraphicsCaptureSession.IncludeSecondaryWindows`).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_main_with_owned_popup(
         title: &str,
@@ -201,7 +194,6 @@ impl TestWindowHandle {
         )
     }
 
-    /// Spawns an unowned top-most layered click-through overlay (matching Discord / Game Bar window style).
     pub fn spawn_unowned_topmost_overlay(
         title: &str,
         x: i32,
@@ -401,7 +393,6 @@ impl TestWindowHandle {
         loop {
             let h = ready_hwnd.load(Ordering::Acquire);
             if h != 0 {
-                // Give DWM a brief moment to compose the freshly shown window.
                 thread::sleep(Duration::from_millis(180));
                 return Ok(Self {
                     hwnd_raw: h,
@@ -428,12 +419,9 @@ impl Drop for TestWindowHandle {
     }
 }
 
-/// Captures a desktop region via GDI `BitBlt(SRCCOPY | CAPTUREBLT)` to inspect DWM-composed pixels
-/// (e.g., checking for the Windows yellow capture border around a window) and optionally writes a 24-bit BMP.
 pub struct CapturedRegion {
     pub width: u32,
     pub height: u32,
-    /// Top-down BGRA bytes (`width * height * 4`).
     pub bgra: Vec<u8>,
 }
 
@@ -499,8 +487,6 @@ impl CapturedRegion {
         }
     }
 
-    /// Counts pixels along a ring (`ring_thickness` px inside/outside the target window edge)
-    /// that match the Windows WGC yellow capture border hue (high R, high G, low B).
     pub fn count_yellow_border_pixels(&self, pad: u32, ring_thickness: u32) -> (u64, u64) {
         let mut yellow_hits = 0u64;
         let mut total_checked = 0u64;
@@ -518,7 +504,6 @@ impl CapturedRegion {
 
         for y in min_y..max_y {
             for x in min_x..max_x {
-                // Skip interior of the window; only inspect the border band around the window frame.
                 if x >= inner_l && x < inner_r && y >= inner_t && y < inner_b {
                     continue;
                 }
@@ -527,7 +512,7 @@ impl CapturedRegion {
                 let g = self.bgra[idx + 1];
                 let r = self.bgra[idx + 2];
                 total_checked += 1;
-                // Windows WGC capture border is bright yellow (~RGB(255, 224, 0) / RGB(240, 200, 20)).
+                // Windows WGC capture border is bright yellow (~RGB(255, 224, 0)).
                 if r >= 200 && g >= 170 && b <= 90 {
                     yellow_hits += 1;
                 }
@@ -551,7 +536,6 @@ impl CapturedRegion {
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&54u32.to_le_bytes());
 
-        // BITMAPINFOHEADER
         buf.extend_from_slice(&40u32.to_le_bytes());
         buf.extend_from_slice(&(self.width as i32).to_le_bytes());
         buf.extend_from_slice(&(-(self.height as i32)).to_le_bytes()); // top-down
@@ -568,9 +552,9 @@ impl CapturedRegion {
         for y in 0..self.height as usize {
             for x in 0..self.width as usize {
                 let idx = (y * (self.width as usize) + x) * 4;
-                buf.push(self.bgra[idx]);     // B
-                buf.push(self.bgra[idx + 1]); // G
-                buf.push(self.bgra[idx + 2]); // R
+                buf.push(self.bgra[idx]);
+                buf.push(self.bgra[idx + 1]);
+                buf.push(self.bgra[idx + 2]);
             }
             for _ in 0..pad_bytes {
                 buf.push(0);

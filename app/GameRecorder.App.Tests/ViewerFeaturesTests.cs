@@ -7,9 +7,9 @@ public sealed class ViewerFeaturesTests
 {
     [Theory]
     [InlineData(100, 100, 100, 100, true)]
-    [InlineData(100, 100, 103, 104, true)]   // distance = 5.0 px (< 6 px)
-    [InlineData(100, 100, 106, 100, false)]  // distance = 6.0 px (drag)
-    [InlineData(100, 100, 105, 105, false)]  // distance = 7.07 px (drag)
+    [InlineData(100, 100, 103, 104, true)]
+    [InlineData(100, 100, 106, 100, false)]
+    [InlineData(100, 100, 105, 105, false)]
     [InlineData(100, 100, 80, 120, false)]
     public void VideoClickThreshold_AcceptsSmallClicksAndRejectsDrags(
         int startX, int startY, int endX, int endY, bool expected)
@@ -32,17 +32,14 @@ public sealed class ViewerFeaturesTests
     [Fact]
     public void ClampTrimHandles_NeverCrossAndEnforceMinimumSpan()
     {
-        // Dragging In handle past Out clamps to Out - MinTrimSpanSecs
         var (in1, out1) = ViewerTrimMath.ClampTrimIn(candidateIn: 12.0, currentOut: 10.0, durationSecs: 30.0);
         Assert.Equal(9.9, in1, 3);
         Assert.Equal(10.0, out1, 3);
 
-        // Dragging Out handle before In clamps to In + MinTrimSpanSecs
         var (in2, out2) = ViewerTrimMath.ClampTrimOut(candidateOut: 4.0, currentIn: 8.0, durationSecs: 30.0);
         Assert.Equal(8.0, in2, 3);
         Assert.Equal(8.1, out2, 3);
 
-        // Clamping beyond duration stays within [0, duration]
         var (in3, out3) = ViewerTrimMath.ClampTrimOut(candidateOut: 99.0, currentIn: 2.0, durationSecs: 30.0);
         Assert.Equal(2.0, in3, 3);
         Assert.Equal(30.0, out3, 3);

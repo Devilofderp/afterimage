@@ -97,7 +97,6 @@ const TRAY_CLIP_16: &[u8] = include_bytes!("../../../assets/tray_clipping_16.bgr
 const TRAY_CLIP_24: &[u8] = include_bytes!("../../../assets/tray_clipping_24.bgra");
 const TRAY_CLIP_32: &[u8] = include_bytes!("../../../assets/tray_clipping_32.bgra");
 
-/// Creates a DPI-appropriate Afterimage tray icon from embedded pixel-tuned BGRA assets.
 unsafe fn create_tray_icon(state: TrayIconState) -> HICON {
     let sm_cx = GetSystemMetrics(SM_CXSMICON);
     let (dim, bgra): (i32, &[u8]) = if sm_cx <= 18 {
@@ -338,7 +337,6 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-/// Manages the persistent Windows System Tray icon for `afterimage-engine.exe`.
 pub struct TrayController {
     rx: Receiver<TrayCommand>,
     hwnd_raw: isize,

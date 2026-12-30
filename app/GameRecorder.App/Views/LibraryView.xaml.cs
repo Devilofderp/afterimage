@@ -94,7 +94,6 @@ public partial class LibraryView : UserControl
         }
         catch
         {
-            // Engine may still be warming up.
         }
     }
 

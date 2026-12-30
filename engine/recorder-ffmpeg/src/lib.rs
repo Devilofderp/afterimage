@@ -26,7 +26,6 @@ fn read_err_buf(buf: &[c_char]) -> String {
     }
 }
 
-/// Shared D3D11VA hardware device wrapper used by FFmpeg encoders so GPU surfaces stay zero-copy.
 pub struct FfmpegHwDevice {
     raw: *mut ffi::FfHwDevice,
 }
@@ -168,7 +167,6 @@ impl Drop for HwDeviceLockGuard<'_> {
     }
 }
 
-/// Pooled D3D11 NV12/BGRA surface acquired from FFmpeg's hardware frames context.
 pub struct AcquiredGpuFrame {
     raw: *mut ffi::FfHwFrame,
     texture: ID3D11Texture2D,
@@ -177,8 +175,6 @@ pub struct AcquiredGpuFrame {
 
 unsafe impl Send for AcquiredGpuFrame {}
 
-/// Thread-safe handle to an encoder's D3D11VA hardware frame pool so the capture thread
-/// can acquire pooled GPU surfaces while a dedicated video encoder thread owns `FfmpegHwEncoder`.
 pub struct FfmpegHwFramePool {
     raw: *mut ffi::FfHwFramePool,
     uses_bgra_input: bool,
@@ -259,8 +255,6 @@ impl Drop for AcquiredGpuFrame {
     }
 }
 
-/// Owned encoded video or audio packet returned by an encoder.
-/// Cloning shares the underlying AVBuffer ref-counted payload (zero data copy).
 pub struct EncodedPacket {
     raw: *mut ffi::FfPacket,
     pub pts: i64,
@@ -299,7 +293,6 @@ impl Drop for EncodedPacket {
     }
 }
 
-/// Clean vendor-agnostic video encoder abstraction so NVIDIA, AMD, Intel, or future GPUs slot in cleanly.
 pub trait VideoEncoder {
     fn backend(&self) -> EncoderBackend;
     fn codec(&self) -> VideoCodec;
@@ -324,7 +317,6 @@ pub struct FfmpegHwEncoder {
 
 unsafe impl Send for FfmpegHwEncoder {}
 
-/// Low-level NVENC tuning parameters for hardware encoder creation and benchmarking.
 #[derive(Debug, Clone)]
 pub struct HwEncoderTuning {
     pub prefer_bgra_for_nvenc: bool,
@@ -640,7 +632,6 @@ impl Drop for FfmpegHwEncoder {
     }
 }
 
-/// LGPL built-in AAC audio encoder (stereo f32 input -> planar FLTP AAC packets).
 pub struct FfmpegAudioEncoder {
     raw: *mut ffi::FfAudioEncoder,
     sample_rate: u32,
@@ -687,7 +678,6 @@ impl FfmpegAudioEncoder {
         self.frame_size
     }
 
-    /// Encodes one exact AAC frame (`frame_size` frames * `channels` interleaved f32 samples).
     pub fn encode_interleaved_f32(
         &mut self,
         interleaved: &[f32],
@@ -752,8 +742,6 @@ impl Drop for FfmpegAudioEncoder {
     }
 }
 
-/// Thread-safe immutable snapshot of video & audio codec parameters so a background disk-writer
-/// thread can open new MKV/MP4 segment muxers without touching active encoder contexts.
 pub struct MuxerTemplate {
     raw: *mut ffi::FfMuxerTemplate,
     audio_track_count: u32,
@@ -1151,8 +1139,6 @@ pub fn generate_thumbnail_bmp(
     generate_thumbnail_bmp_at_fraction(input_media, output_bmp, width, height, 1.0 / 6.0, 3.0)
 }
 
-/// Extracts a clip video-frame thumbnail from halfway through the clip (50% of duration),
-/// falling back cleanly to near-start when duration is unknown or very short.
 pub fn generate_clip_thumbnail_bmp(
     input_media: &Path,
     output_bmp: &Path,
@@ -1162,8 +1148,6 @@ pub fn generate_clip_thumbnail_bmp(
     generate_thumbnail_bmp_at_fraction(input_media, output_bmp, width, height, 0.5, 0.0)
 }
 
-/// Frame-accurate trim + multi-track audio mix export into a Discord-compatible H.264/AAC MP4 (`+faststart`).
-/// Never modifies the source recording file.
 pub fn export_trimmed_mp4<F>(
     input_media: &Path,
     output_mp4: &Path,

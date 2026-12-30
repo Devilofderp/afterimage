@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 
 const SAMPLE_RATE: f32 = 48_000.0;
 const FFT_SIZE: usize = 256;
-const HOP_SIZE: usize = FFT_SIZE / 2; // 128 samples = 2.67 ms at 48 kHz
+const HOP_SIZE: usize = FFT_SIZE / 2;
 const NUM_BINS: usize = FFT_SIZE / 2 + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,7 +22,6 @@ impl Default for MicDspSettings {
     }
 }
 
-/// Second-order Butterworth high-pass biquad (80 Hz at 48 kHz) to remove desk rumble and DC hum.
 struct BiquadHpf {
     b0: f32,
     b1: f32,
@@ -40,7 +39,7 @@ impl BiquadHpf {
         let w0 = 2.0 * PI * (cutoff_hz / sample_rate);
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = sin_w0 / std::f32::consts::SQRT_2; // Q = 0.7071 (Butterworth)
+        let alpha = sin_w0 / std::f32::consts::SQRT_2;
         let a0 = 1.0 + alpha;
         Self {
             b0: ((1.0 + cos_w0) * 0.5) / a0,
@@ -69,8 +68,6 @@ impl BiquadHpf {
     }
 }
 
-/// Smooth zero-latency noise gate with fast attack (2 ms), comfortable hold (120 ms),
-/// and smooth exponential release (140 ms) plus 4 dB hysteresis to avoid chatter.
 struct SmoothNoiseGate {
     open_threshold: f32,
     close_threshold: f32,
@@ -96,11 +93,11 @@ impl SmoothNoiseGate {
             env: 0.0,
             gain: 0.0,
             hold_counter: 0,
-            hold_samples: (SAMPLE_RATE * 0.120) as u32, // 120 ms hold
+            hold_samples: (SAMPLE_RATE * 0.120) as u32,
             env_attack: (-1.0 / (SAMPLE_RATE * 0.0015)).exp(),
             env_release: (-1.0 / (SAMPLE_RATE * 0.035)).exp(),
-            gain_attack: (-1.0 / (SAMPLE_RATE * 0.002)).exp(), // 2 ms attack
-            gain_release: (-1.0 / (SAMPLE_RATE * 0.140)).exp(), // 140 ms release
+            gain_attack: (-1.0 / (SAMPLE_RATE * 0.002)).exp(),
+            gain_release: (-1.0 / (SAMPLE_RATE * 0.140)).exp(),
             is_open: false,
         }
     }
@@ -141,12 +138,10 @@ impl SmoothNoiseGate {
     }
 }
 
-/// In-place radix-2 Cooley-Tukey complex FFT (power-of-two N = 256).
 fn fft_inplace(re: &mut [f32], im: &mut [f32], inverse: bool) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
 
-    // Bit-reversal permutation
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -199,8 +194,6 @@ fn fft_inplace(re: &mut [f32], im: &mut [f32], inverse: bool) {
     }
 }
 
-/// Low-latency (256-sample = 5.33 ms, compensated in timestamp) overlap-add spectral Wiener
-/// denoiser with adaptive noise-floor tracking and Ephraim-Malah decision-directed smoothing.
 struct SpectralDenoiser {
     window: [f32; FFT_SIZE],
     in_buf_l: Vec<f32>,
@@ -220,7 +213,7 @@ struct SpectralDenoiser {
 impl SpectralDenoiser {
     fn new() -> Self {
         let mut window = [0.0f32; FFT_SIZE];
-        // Periodic sqrt-Hann analysis/synthesis window (COLA at 50% overlap -> exact unity sum).
+        // Periodic sqrt-Hann window satisfies COLA at 50% overlap.
         for (i, w) in window.iter_mut().enumerate() {
             let hann = 0.5 * (1.0 - (2.0 * PI * (i as f32) / (FFT_SIZE as f32)).cos());
             *w = hann.sqrt();
@@ -267,7 +260,6 @@ impl SpectralDenoiser {
             self.process_stft_frame(&mut frame_l, &mut frame_r);
         }
 
-        // Pull exact `num_frames` out (initial priming emits leading zeros matching exact latency).
         if self.out_q_l.len() < num_frames {
             let deficit = num_frames - self.out_q_l.len();
             for i in 0..deficit {
@@ -306,7 +298,6 @@ impl SpectralDenoiser {
 
         self.frame_count += 1;
 
-        // Compute joint stereo power spectrum and speech-band activity ratio.
         let mut power = [0.0f32; NUM_BINS];
         let mut speech_energy = 0.0f32;
         let mut noise_ref_energy = 0.0f32;
@@ -315,7 +306,7 @@ impl SpectralDenoiser {
             let pr = re_r[k] * re_r[k] + im_r[k] * im_r[k];
             let p = 0.5 * (pl + pr);
             power[k] = p;
-            // Speech formants: ~200 Hz .. 4000 Hz -> bins 1..22 at 48kHz/256 (187.5 Hz/bin)
+            // Speech formants (~200-4000 Hz) map to bins 1..=22 at 48 kHz / 256.
             if (1..=22).contains(&k) {
                 speech_energy += p;
                 noise_ref_energy += self.noise_psd[k];
@@ -325,25 +316,20 @@ impl SpectralDenoiser {
         let is_initial = self.frame_count <= 12;
         let is_noise_like = speech_energy < noise_ref_energy * 2.6;
 
-        // Update noise floor estimate per bin.
         for k in 0..NUM_BINS {
             let p = power[k].max(1e-12);
             if is_initial {
                 let n = self.frame_count as f32;
                 self.noise_psd[k] = ((n - 1.0) * self.noise_psd[k] + p) / n;
             } else if p < self.noise_psd[k] {
-                // Track downward swiftly when true noise floor drops.
                 self.noise_psd[k] = 0.85 * self.noise_psd[k] + 0.15 * p;
             } else if is_noise_like {
-                // During pauses, gently track steady ambient fan/AC hum upward.
                 self.noise_psd[k] = 0.96 * self.noise_psd[k] + 0.04 * p;
             } else {
-                // During active speech, barely allow noise estimate to creep upward.
                 self.noise_psd[k] = 0.9985 * self.noise_psd[k] + 0.0015 * p.min(self.noise_psd[k] * 2.0);
             }
         }
 
-        // Ephraim-Malah decision-directed Wiener gain with natural floor (-18 dB).
         const ALPHA_DD: f32 = 0.90;
         const OVER_SUB: f32 = 1.35;
         const MIN_GAIN: f32 = 0.12;
@@ -360,13 +346,12 @@ impl SpectralDenoiser {
             self.prev_post_snr[k] = post_snr;
         }
 
-        // Mild frequency smoothing across adjacent bins to eliminate residual musical-noise tones.
+        // Smooth gain across adjacent bins to suppress musical-noise artifacts.
         let mut smooth_gains = gains;
         for k in 1..(NUM_BINS - 1) {
             smooth_gains[k] = 0.2 * gains[k - 1] + 0.6 * gains[k] + 0.2 * gains[k + 1];
         }
 
-        // Apply symmetric real gain to both positive and conjugate-symmetric negative bins.
         re_l[0] *= smooth_gains[0];
         im_l[0] *= smooth_gains[0];
         re_r[0] *= smooth_gains[0];
@@ -391,7 +376,6 @@ impl SpectralDenoiser {
         fft_inplace(&mut re_l, &mut im_l, true);
         fft_inplace(&mut re_r, &mut im_r, true);
 
-        // Synthesis window + 50% overlap-add.
         for i in 0..HOP_SIZE {
             let out_l = self.ola_l[i] + re_l[i] * self.window[i];
             let out_r = self.ola_r[i] + re_r[i] * self.window[i];
@@ -403,8 +387,6 @@ impl SpectralDenoiser {
     }
 }
 
-/// Real-time microphone DSP chain: optional high-pass + compensated spectral noise suppression +
-/// zero-latency smooth noise gate.
 pub struct MicDspChain {
     settings: MicDspSettings,
     hpf: BiquadHpf,
@@ -436,8 +418,7 @@ impl MicDspChain {
         self.settings.noise_gate_enabled || self.settings.noise_suppression_enabled
     }
 
-    /// Algorithmic latency in audio frames (0 when only gate is on, 128 when STFT denoiser is on).
-    /// Subtracted from mic capture timestamps so net A/V lag remains 0.0 ms.
+    // Subtracted from mic capture timestamps so STFT denoiser latency stays 0 ms net A/V offset.
     pub fn latency_samples(&self) -> i64 {
         if self.denoiser.is_some() {
             HOP_SIZE as i64
@@ -452,7 +433,6 @@ impl MicDspChain {
         }
         let num_frames = interleaved_stereo.len() / 2;
 
-        // 1. 80 Hz high-pass rumble filter
         for i in 0..num_frames {
             let (l, r) = self
                 .hpf
@@ -461,12 +441,11 @@ impl MicDspChain {
             interleaved_stereo[i * 2 + 1] = r;
         }
 
-        // 2. Spectral noise suppression (before noise gate so gate reacts to clean voice SNR)
+        // Run denoiser before the noise gate so the gate tracks clean voice SNR.
         if let Some(denoiser) = self.denoiser.as_mut() {
             denoiser.process_block_in_place(interleaved_stereo);
         }
 
-        // 3. Smooth zero-latency noise gate
         if let Some(gate) = self.gate.as_mut() {
             for i in 0..num_frames {
                 let (l, r) =
@@ -499,7 +478,6 @@ mod tests {
         });
         assert_eq!(chain.latency_samples(), 0);
 
-        // -60 dB background hum (amp 0.001) should stay gated silent.
         let mut quiet = vec![0.0f32; 4800 * 2];
         for i in 0..4800 {
             let s = 0.001 * (2.0 * PI * 300.0 * i as f32 / SAMPLE_RATE).sin();
@@ -513,7 +491,6 @@ mod tests {
             rms(&quiet[2400..])
         );
 
-        // -20 dB voice tone (amp 0.1) should open smoothly and pass near unity.
         let mut loud = vec![0.0f32; 4800 * 2];
         for i in 0..4800 {
             let s = 0.1 * (2.0 * PI * 440.0 * i as f32 / SAMPLE_RATE).sin();
@@ -538,7 +515,6 @@ mod tests {
         });
         assert_eq!(chain.latency_samples(), HOP_SIZE as i64);
 
-        // Deterministic PRNG white noise (amp ~0.015 = -36 dB)
         let mut seed = 0x1234_5678u32;
         let mut next_noise = || -> f32 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -546,7 +522,6 @@ mod tests {
             f * 0.015
         };
 
-        // Feed 0.4s of steady noise so noise estimator converges.
         let mut noise_only = vec![0.0f32; 19200 * 2];
         for i in 0..19200 {
             let n = next_noise();
@@ -565,7 +540,6 @@ mod tests {
             out_noise_rms
         );
 
-        // Now feed speech-band tone (500 Hz + 1400 Hz, amp 0.2) + noise -> voice must stay loud and clear.
         let mut voice_plus_noise = vec![0.0f32; 9600 * 2];
         for i in 0..9600 {
             let t = i as f32 / SAMPLE_RATE;

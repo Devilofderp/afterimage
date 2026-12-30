@@ -277,7 +277,7 @@ public partial class ViewerView : UserControl
             ViewerEmptyOverlay.Visibility = Visibility.Collapsed;
             MpvHost.LoadFile(entry.FilePath);
             UpdatePlayPauseVisual(isPaused: false);
-            // Allow mpv brief init before applying multi-track lavfi-complex mix.
+            // Let mpv finish loading streams before applying lavfi-complex.
             await Task.Delay(180);
             ApplyCurrentAudioMixToMpv();
             _playbackTimer.Start();
@@ -301,8 +301,7 @@ public partial class ViewerView : UserControl
 
         if (firstIsFullMix)
         {
-            // Track 0 is Full Mix and Tracks 1..N-1 are isolated stems (Mic, Game, Discord, Spotify, etc.).
-            // Expose the isolated stems so toggling/adjusting each gives independent control without doubling Track 0.
+            // Skip Track 0 (Full Mix) so individual stems can be adjusted without doubling.
             string[] fallbackNames = { "Full Mix", "Microphone", "Game", "Voice", "Desktop" };
             for (int i = 1; i < count; i++)
             {

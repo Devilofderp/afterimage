@@ -200,7 +200,7 @@ public partial class MainWindow : Window
         LibraryViewHost.SetWindowFocused(false);
         try { _lifecycleCts.Cancel(); } catch { }
         ViewerViewHost.StopPlayback();
-        // Intentionally does NOT stop afterimage-engine.exe: background capture stays alive in system tray.
+        // Keep afterimage-engine.exe alive in the tray when closing the UI.
     }
 
     private async void StatusTimer_Tick(object? sender, EventArgs e)
@@ -209,7 +209,6 @@ public partial class MainWindow : Window
         await RefreshStatusOnceAsync();
         if (_isShuttingDown) return;
         _pollTick++;
-        // Periodically refresh thumbnails / newly saved recordings every ~5s when viewing Library.
         if (_pollTick % 15 == 0 && LibraryViewHost.Visibility == Visibility.Visible)
         {
             await LibraryViewHost.RefreshAsync(false);
@@ -238,7 +237,6 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            // Normal during app shutdown.
         }
         catch
         {
@@ -310,7 +308,6 @@ public partial class MainWindow : Window
             StartStopBtn.Content = "Record Desktop";
         }
 
-        // Sidebar meters
         SidebarReplayText.Text = $"{st.ReplayBufferSecs:F0}s • {st.ReplayBufferMb:F1} MB";
         double rbFrac = st.ReplayBufferCapMb > 0 ? Math.Clamp(st.ReplayBufferMb / st.ReplayBufferCapMb, 0, 1) : 0;
         ReplayFillBar.Width = Math.Max(2, rbFrac * 154.0);
@@ -405,8 +402,7 @@ public partial class MainWindow : Window
 
             await RefreshStatusOnceAsync();
 
-            // When starting manual desktop recording, CaptureWorker initializes on the next engine tick (~20-100ms).
-            // Poll briefly so the live slot appears immediately without waiting for the 350ms timer.
+            // CaptureWorker initializes on the next engine tick; poll briefly so the live slot appears immediately.
             if (!wasRecording)
             {
                 for (int i = 0; i < 6 && !_isShuttingDown && _lastStatus?.IsRecording != true; i++)

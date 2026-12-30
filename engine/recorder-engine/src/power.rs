@@ -89,8 +89,6 @@ unsafe extern "system" fn power_wnd_proc(
     }
 }
 
-/// Monitors Windows power (sleep/resume), lock screen (WTS), display resolution/monitor changes,
-/// and removable drive (USB) connect/disconnect notifications so the recorder recovers gracefully.
 pub struct SystemEventWatcher {
     rx: Receiver<SystemEvent>,
     hwnd_raw: isize,
@@ -117,8 +115,7 @@ impl SystemEventWatcher {
                 };
                 let _ = RegisterClassW(&wc);
 
-                // Must be a top-level hidden window (not HWND_MESSAGE) so it receives broadcast
-                // WM_POWERBROADCAST, WM_DISPLAYCHANGE, and WM_DEVICECHANGE messages!
+                // Top-level hidden window (not HWND_MESSAGE) is required for broadcast power/display/device messages.
                 let Ok(hwnd) = CreateWindowExW(
                     Default::default(),
                     PCWSTR(class_name.as_ptr()),

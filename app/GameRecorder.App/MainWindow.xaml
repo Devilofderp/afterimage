@@ -14,16 +14,13 @@
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- LEFT SIDEBAR RAIL -->
         <Border x:Name="SidebarBorder" Grid.Column="0" Background="{StaticResource BgSidebarBrush}"
                 BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,1,0">
             <DockPanel LastChildFill="True">
-                <!-- Brand Header -->
                 <StackPanel DockPanel.Dock="Top" Margin="14,14,12,10">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Viewbox Width="30" Height="30" Margin="0,0,9,0" Stretch="Uniform">
                             <Canvas Width="512" Height="512">
-                                <!-- Sleek Beveled Dark Tile (Option 1 — Echo Frames) -->
                                 <Rectangle x:Name="BrandTileBorder" Width="464" Height="464" Canvas.Left="24" Canvas.Top="24"
                                            RadiusX="108" RadiusY="108" StrokeThickness="12">
                                     <Rectangle.Fill>
@@ -40,13 +37,10 @@
                                         </LinearGradientBrush>
                                     </Rectangle.Stroke>
                                 </Rectangle>
-                                <!-- Ghost Frame 1 (Farthest Trail) -->
                                 <Rectangle Width="256" Height="196" Canvas.Left="82" Canvas.Top="88"
                                            RadiusX="34" RadiusY="34" Fill="#1494A3B8" Stroke="#7094A3B8" StrokeThickness="12" />
-                                <!-- Ghost Frame 2 (Mid Trail) -->
                                 <Rectangle Width="256" Height="196" Canvas.Left="130" Canvas.Top="140"
                                            RadiusX="34" RadiusY="34" Fill="#1FCBD5E1" Stroke="#B8CBD5E1" StrokeThickness="13" />
-                                <!-- Lead Capture Frame -->
                                 <Rectangle Width="256" Height="196" Canvas.Left="180" Canvas.Top="196"
                                            RadiusX="34" RadiusY="34" Fill="#0E121E" StrokeThickness="16">
                                     <Rectangle.Stroke>
@@ -56,10 +50,8 @@
                                         </LinearGradientBrush>
                                     </Rectangle.Stroke>
                                 </Rectangle>
-                                <!-- Viewfinder Corner Brackets -->
                                 <Path Data="M 208 242 L 208 224 L 226 224 M 408 242 L 408 224 L 390 224 M 208 346 L 208 364 L 226 364 M 408 346 L 408 364 L 390 364"
                                       Stroke="#6894A3B8" StrokeThickness="6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                                <!-- Glowing Crimson/Coral Record Dot -->
                                 <Ellipse x:Name="BrandStatusDot" Width="96" Height="96" Canvas.Left="260" Canvas.Top="246"
                                          Fill="#F43F5E" />
                             </Canvas>
@@ -68,7 +60,6 @@
                     </StackPanel>
                 </StackPanel>
 
-                <!-- Bottom Status & Storage Summary -->
                 <Border DockPanel.Dock="Bottom" Margin="10,0,10,12" Background="{StaticResource BgSurfaceBrush}"
                         BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Padding="10,9">
                     <StackPanel>
@@ -95,7 +86,6 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Navigation Buttons -->
                 <StackPanel Margin="2,2,2,0">
                     <RadioButton x:Name="NavLibrary" Content="Library" Style="{StaticResource NavRadioStyle}"
                                  Padding="12,8" FontSize="13" IsChecked="True" Checked="Nav_Checked" Tag="library" />
@@ -109,7 +99,6 @@
             </DockPanel>
         </Border>
 
-        <!-- RIGHT CONTENT AREA -->
         <Grid x:Name="RightContentGrid" Grid.Column="1" Margin="14,10,14,12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
@@ -117,12 +106,10 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <!-- COMPACT TOP STATUS & CLIP BAR -->
             <Border x:Name="TopStatusBarBorder" Grid.Row="0" Background="{StaticResource BgSurfaceBrush}"
                     BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                     CornerRadius="6" Padding="10,6" Margin="0,0,0,10">
                 <DockPanel LastChildFill="False">
-                    <!-- Clean Live Status & Active Recording Badge -->
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                         <Border x:Name="StatusPillBorder" Background="{StaticResource BgElevatedBrush}"
                                 BorderBrush="{StaticResource BorderCrispBrush}" BorderThickness="1"
@@ -136,7 +123,6 @@
                                    FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
                     </StackPanel>
 
-                    <!-- Compact Clip Triggers -->
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
                         <TextBlock Text="CLIP" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMutedBrush}"
                                    VerticalAlignment="Center" Margin="0,0,6,0" />
@@ -149,7 +135,6 @@
                 </DockPanel>
             </Border>
 
-            <!-- Alert / Toast Notification Banner -->
             <Border Grid.Row="1" x:Name="AlertBanner" Background="{StaticResource CrimsonGlowBgBrush}"
                     BorderBrush="{StaticResource CrimsonBrightBrush}" BorderThickness="1" CornerRadius="6"
                     Padding="10,6" Margin="0,0,0,8" Visibility="Collapsed">
@@ -160,7 +145,6 @@
                 </DockPanel>
             </Border>
 
-            <!-- VIEWS HOST -->
             <Grid Grid.Row="2">
                 <views:LibraryView x:Name="LibraryViewHost" Visibility="Visible" />
                 <views:ViewerView x:Name="ViewerViewHost" Visibility="Collapsed" />

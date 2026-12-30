@@ -84,7 +84,6 @@ public sealed class LiveRecordingSlotTests
         Assert.Equal("Recording...", coordinator.VisibleCards[0].LiveCenterLabel);
         Assert.Equal("Recording now", coordinator.VisibleCards[0].LiveStatusText);
 
-        // Adding existing entries keeps live slot pinned at index 0.
         coordinator.SetEntries(new List<RecordingEntryDto>
         {
             MakeEntry(1, "RimWorld", @"D:\Captures\Sessions\RimWorld_old.mkv", startedAt: "2026-12-30T09:00:00-07:00"),
@@ -121,41 +120,33 @@ public sealed class LiveRecordingSlotTests
             filePath: @"D:\Captures\Sessions\RimWorld_2026-12-30_10-20-00_01.mkv",
             elapsedSecs: 4.0));
 
-        // FilterAll -> live slot at index 0
         coordinator.SetFilters(sessionsOnly: false, clipsOnly: false, selectedGame: "All Games", searchQuery: "");
         Assert.True(coordinator.VisibleCards[0].IsLiveRecording);
         Assert.Equal(4, coordinator.VisibleCards.Count);
 
-        // FilterSessions -> live slot at index 0
         coordinator.SetFilters(sessionsOnly: true, clipsOnly: false, selectedGame: "All Games", searchQuery: "");
         Assert.True(coordinator.VisibleCards[0].IsLiveRecording);
         Assert.Equal(3, coordinator.VisibleCards.Count);
 
-        // FilterClips -> live slot hidden
         coordinator.SetFilters(sessionsOnly: false, clipsOnly: true, selectedGame: "All Games", searchQuery: "");
         Assert.Single(coordinator.VisibleCards);
         Assert.False(coordinator.VisibleCards[0].IsLiveRecording);
 
-        // GameFilterCombo matching game -> live slot visible
         coordinator.SetFilters(sessionsOnly: false, clipsOnly: false, selectedGame: "RimWorld", searchQuery: "");
         Assert.True(coordinator.VisibleCards[0].IsLiveRecording);
         Assert.Equal(3, coordinator.VisibleCards.Count);
 
-        // GameFilterCombo different game -> live slot hidden
         coordinator.SetFilters(sessionsOnly: false, clipsOnly: false, selectedGame: "Overwatch", searchQuery: "");
         Assert.Single(coordinator.VisibleCards);
         Assert.False(coordinator.VisibleCards[0].IsLiveRecording);
 
-        // SearchBox matching game name -> live slot visible
         coordinator.SetFilters(sessionsOnly: false, clipsOnly: false, selectedGame: "All Games", searchQuery: "rim");
         Assert.True(coordinator.VisibleCards[0].IsLiveRecording);
 
-        // SearchBox matching active filename -> live slot visible
         coordinator.SetFilters(sessionsOnly: false, clipsOnly: false, selectedGame: "All Games", searchQuery: "10-20-00");
         Assert.Single(coordinator.VisibleCards);
         Assert.True(coordinator.VisibleCards[0].IsLiveRecording);
 
-        // SearchBox non-matching -> live slot hidden
         coordinator.SetFilters(sessionsOnly: false, clipsOnly: false, selectedGame: "All Games", searchQuery: "nomatch");
         Assert.Empty(coordinator.VisibleCards);
         Assert.True(coordinator.IsEmpty);
@@ -175,7 +166,6 @@ public sealed class LiveRecordingSlotTests
         coordinator.UpdateLiveRecordingStatus(MakeLiveStatus(null, activePath, elapsedSecs: 2.0));
         coordinator.SetEntries(new List<RecordingEntryDto>
         {
-            // Simulate defense-in-depth scenario where DB returned active file with different casing/slashes.
             MakeEntry(10, "Desktop", activePath.ToUpperInvariant().Replace('\\', '/')),
             MakeEntry(11, "Desktop", @"D:\Captures\Sessions\Desktop_older.mkv"),
         });
@@ -227,33 +217,26 @@ public sealed class LiveRecordingSlotTests
             loadBitmap: (_, _) => null,
             runOnUiThread: a => a());
 
-        // Start unfocused -> animation MUST be off.
         coordinator.SetFocusState(isWindowFocused: false, isMinimized: false, isLibraryVisible: true);
         coordinator.UpdateLiveRecordingStatus(MakeLiveStatus("RimWorld", activePath, elapsedSecs: 1.0));
         var liveVm = coordinator.VisibleCards[0];
         Assert.False(liveVm.IsAnimationActive);
 
-        // Window gains focus while visible and not minimized -> animation ON.
         coordinator.SetWindowFocused(true);
         Assert.True(liveVm.IsAnimationActive);
 
-        // Window minimized -> animation OFF.
         coordinator.SetWindowMinimized(true);
         Assert.False(liveVm.IsAnimationActive);
 
-        // Restored -> animation ON.
         coordinator.SetWindowMinimized(false);
         Assert.True(liveVm.IsAnimationActive);
 
-        // Switched away from Library tab -> animation OFF.
         coordinator.SetLibraryVisible(false);
         Assert.False(liveVm.IsAnimationActive);
 
-        // Switched back to Library tab -> animation ON.
         coordinator.SetLibraryVisible(true);
         Assert.True(liveVm.IsAnimationActive);
 
-        // Window loses focus (alt-tab to game) -> animation OFF.
         coordinator.SetWindowFocused(false);
         Assert.False(liveVm.IsAnimationActive);
     }
@@ -274,7 +257,6 @@ public sealed class LiveRecordingSlotTests
             fetchRecordingsAsync: (scanDisk, _) =>
             {
                 pollCount++;
-                // Appear on 2nd poll (simulating brief async DB flush).
                 if (pollCount >= 2)
                     return Task.FromResult(new List<RecordingEntryDto> { existingEntry, finishedEntry });
                 return Task.FromResult(new List<RecordingEntryDto> { existingEntry });
@@ -302,13 +284,11 @@ public sealed class LiveRecordingSlotTests
         coordinator.SetEntries(new List<RecordingEntryDto> { existingEntry });
         coordinator.SetWindowFocused(true);
 
-        // Start recording -> artwork pre-warmed immediately, live slot inserted at index 0.
         coordinator.UpdateLiveRecordingStatus(MakeLiveStatus("RimWorld", activePath, elapsedSecs: 0.5));
         Assert.Contains("RimWorld", prewarmedGames);
         Assert.Equal(2, coordinator.VisibleCards.Count);
         Assert.True(coordinator.VisibleCards[0].IsLiveRecording);
 
-        // Stop recording -> transitions to Finalizing... first, then swaps cleanly to finished card with game art.
         coordinator.UpdateLiveRecordingStatus(MakeLiveStatus(null, null, elapsedSecs: 0.0, isRecording: false));
         Assert.True(coordinator.VisibleCards[0].IsLiveRecording);
         Assert.True(coordinator.VisibleCards[0].IsFinalizing);
@@ -351,13 +331,11 @@ public sealed class LiveRecordingSlotTests
         coordinator.UpdateLiveRecordingStatus(MakeLiveStatus(null, null, isRecording: false));
         await coordinator.ActiveFinalizationTask;
 
-        // 2 scanDisk:false polls followed by 1 scanDisk:true fallback.
         Assert.Equal(new[] { false, false, true }, scanDiskCalls);
         Assert.Single(coordinator.VisibleCards);
         Assert.False(coordinator.VisibleCards[0].IsLiveRecording);
         Assert.Equal(5, coordinator.VisibleCards[0].Entry.Id);
 
-        // Now verify zero stuck slot when recording never appears even after scanDisk:true.
         var emptyCoordinator = new LibraryLiveSlotCoordinator(
             fetchRecordingsAsync: (_, _) => Task.FromResult(new List<RecordingEntryDto>()),
             tryGetCachedArtworkPath: _ => null,
@@ -403,7 +381,6 @@ public sealed class LiveRecordingSlotTests
         coordinator.UpdateLiveRecordingStatus(MakeLiveStatus("RimWorld", pathA, elapsedSecs: 10.0));
         var liveVm = coordinator.VisibleCards[0];
 
-        // Source switch directly from RimWorld -> Overwatch without dropping IsRecording.
         coordinator.UpdateLiveRecordingStatus(MakeLiveStatus("Overwatch", pathB, elapsedSecs: 0.2));
 
         await completedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
