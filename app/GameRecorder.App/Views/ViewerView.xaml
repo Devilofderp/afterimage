@@ -6,8 +6,8 @@
     <Grid>
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="10" />
-            <ColumnDefinition Width="272" />
+            <ColumnDefinition x:Name="MixerSpacerColumn" Width="10" />
+            <ColumnDefinition x:Name="AudioMixerColumn" Width="272" />
         </Grid.ColumnDefinitions>
 
         <!-- LEFT: MAXIMUM-AREA VIDEO PLAYER & UNIFIED COMPACT TIMELINE BAR -->
@@ -19,7 +19,7 @@
             </Grid.RowDefinitions>
 
             <!-- Minimal 1-Line Clip Title -->
-            <Grid Grid.Row="0" Margin="2,0,2,5">
+            <Grid x:Name="ViewerTitleRow" Grid.Row="0" Margin="2,0,2,5">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
@@ -36,7 +36,8 @@
             </Grid>
 
             <!-- Embedded libmpv Video Surface -->
-            <Border Grid.Row="1" Background="#050608" BorderBrush="{StaticResource BorderSubtleBrush}"
+            <Border x:Name="VideoSurfaceBorder" Grid.Row="1" Background="#050608"
+                    BorderBrush="{StaticResource BorderSubtleBrush}"
                     BorderThickness="1" CornerRadius="6" ClipToBounds="True">
                 <Grid>
                     <controls:MpvVideoHost x:Name="MpvHost" />
@@ -44,7 +45,7 @@
                         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
                             <TextBlock x:Name="OverlayPromptText" Text="Select a recording from Library to play or trim"
                                        FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <TextBlock x:Name="MpvStatusNote" Text="Hardware playback • Multi-track live mix • Frame-accurate MP4 export"
+                            <TextBlock x:Name="MpvStatusNote" Text="Hardware playback • Multi-track live mix • Frame-accurate clip export"
                                        FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,5,0,0" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Border>
@@ -52,34 +53,70 @@
             </Border>
 
             <!-- Unified Sleek Timeline & Trim Bar -->
-            <Border Grid.Row="2" Background="{StaticResource BgSurfaceBrush}"
+            <Border x:Name="TransportBarBorder" Grid.Row="2" Background="{StaticResource BgSurfaceBrush}"
                     BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                     CornerRadius="6" Padding="8,7" Margin="0,8,0,0">
                 <StackPanel>
-                    <!-- Scrub Bar with Crimson Trim Range & In/Out Markers -->
-                    <Grid Margin="0,0,0,5">
-                        <Grid Height="12" VerticalAlignment="Center" Margin="6,0">
+                    <!-- Scrub Bar with Crimson Trim Range & Draggable In/Out Handles -->
+                    <Grid Height="26" Margin="0,0,0,5">
+                        <Grid Height="18" VerticalAlignment="Center" Margin="6,0">
                             <Border Height="4" VerticalAlignment="Center" Background="#090A0E" CornerRadius="2" />
-                            <Canvas x:Name="TrimHighlightCanvas" ClipToBounds="True">
-                                <Border x:Name="TrimHighlightBar" Height="4" Canvas.Top="4" CornerRadius="2"
-                                        Background="{StaticResource CrimsonBrush}" Opacity="0.78" />
-                                <Border x:Name="TrimInMarker" Width="2" Height="12" Canvas.Top="0"
-                                        Background="#F3F4F6" CornerRadius="1" />
-                                <Border x:Name="TrimOutMarker" Width="2" Height="12" Canvas.Top="0"
-                                        Background="#F3F4F6" CornerRadius="1" />
+                            <Canvas x:Name="TrimHighlightCanvas" ClipToBounds="True" IsHitTestVisible="False">
+                                <Border x:Name="TrimHighlightBar" Height="4" Canvas.Top="7" CornerRadius="2"
+                                        Background="{StaticResource CrimsonBrush}" Opacity="0.85" />
                             </Canvas>
                         </Grid>
+
                         <Slider x:Name="ScrubSlider" Minimum="0" Maximum="10" Value="0"
+                                VerticalAlignment="Center"
                                 PreviewMouseLeftButtonDown="ScrubSlider_DragStart"
                                 PreviewMouseLeftButtonUp="ScrubSlider_DragEnd"
                                 ValueChanged="ScrubSlider_ValueChanged" />
+
+                        <Canvas x:Name="TrimHandlesCanvas" Margin="6,0" Background="{x:Null}">
+                            <Border x:Name="TrimInHandle" Width="10" Height="22" Canvas.Top="2"
+                                    Background="#F3F4F6" BorderBrush="{StaticResource CrimsonBrightBrush}" BorderThickness="1.5"
+                                    CornerRadius="3" Cursor="SizeWE" ToolTip="Drag to adjust clip start (In)"
+                                    AutomationProperties.AutomationId="TrimInHandle"
+                                    AutomationProperties.Name="Trim Start Handle"
+                                    MouseLeftButtonDown="TrimInHandle_MouseDown"
+                                    MouseMove="TrimHandle_MouseMove"
+                                    MouseLeftButtonUp="TrimHandle_MouseUp">
+                                <Border Width="2" Height="10" Background="{StaticResource CrimsonBrush}" CornerRadius="1"
+                                        HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                            </Border>
+                            <Border x:Name="TrimOutHandle" Width="10" Height="22" Canvas.Top="2"
+                                    Background="#F3F4F6" BorderBrush="{StaticResource CrimsonBrightBrush}" BorderThickness="1.5"
+                                    CornerRadius="3" Cursor="SizeWE" ToolTip="Drag to adjust clip end (Out)"
+                                    AutomationProperties.AutomationId="TrimOutHandle"
+                                    AutomationProperties.Name="Trim End Handle"
+                                    MouseLeftButtonDown="TrimOutHandle_MouseDown"
+                                    MouseMove="TrimHandle_MouseMove"
+                                    MouseLeftButtonUp="TrimHandle_MouseUp">
+                                <Border Width="2" Height="10" Background="{StaticResource CrimsonBrush}" CornerRadius="1"
+                                        HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                            </Border>
+                        </Canvas>
                     </Grid>
 
-                    <!-- Single Compact Transport + Trim + Volume Control Row -->
+                    <!-- Single Compact Transport + Trim + Volume + Fullscreen Row -->
                     <DockPanel LastChildFill="False">
                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                            <Button x:Name="PlayPauseBtn" Content="Play" Style="{StaticResource PrimaryButtonStyle}"
-                                    Width="48" Padding="5,3.5" FontSize="11.5" Click="PlayPause_Click" Margin="0,0,3,0" />
+                            <Button x:Name="PlayPauseBtn" Style="{StaticResource PrimaryButtonStyle}"
+                                    Width="36" Height="24" Padding="5,3" Click="PlayPause_Click" Margin="0,0,4,0"
+                                    ToolTip="Play" AutomationProperties.AutomationId="PlayPauseBtn"
+                                    AutomationProperties.Name="Play">
+                                <Viewbox Width="12" Height="12" Stretch="Uniform">
+                                    <Canvas Width="16" Height="16">
+                                        <Path x:Name="PlayIconPath"
+                                              Data="M 3.5,2.2 L 13.5,8.0 L 3.5,13.8 Z"
+                                              Fill="#FFFFFF" />
+                                        <Path x:Name="PauseIconPath"
+                                              Data="M 3.2,2.2 H 6.6 V 13.8 H 3.2 Z M 9.4,2.2 H 12.8 V 13.8 H 9.4 Z"
+                                              Fill="#FFFFFF" Visibility="Collapsed" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
                             <Button Content="&lt;" Style="{StaticResource GhostButtonStyle}"
                                     Padding="5,3.5" FontSize="11" Click="StepBack_Click" ToolTip="Step back 1 frame" />
                             <Button Content="&gt;" Style="{StaticResource GhostButtonStyle}"
@@ -138,27 +175,56 @@
                                        VerticalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,5,0" />
                             <Button Content="Dir" Style="{StaticResource GhostButtonStyle}"
                                     Padding="5.5,3.5" FontSize="11" Click="RevealOriginal_Click" ToolTip="Show original in file manager" />
+                            <Button x:Name="FullscreenBtn" Style="{StaticResource GhostButtonStyle}"
+                                    Width="24" Height="24" Padding="4" Margin="3,0,0,0"
+                                    Click="Fullscreen_Click" ToolTip="Fullscreen"
+                                    AutomationProperties.AutomationId="FullscreenBtn"
+                                    AutomationProperties.Name="Fullscreen">
+                                <Viewbox Width="13" Height="13" Stretch="Uniform">
+                                    <Canvas Width="16" Height="16">
+                                        <Path x:Name="FullscreenEnterIcon"
+                                              Data="M 2,6 V 2 H 6 M 10,2 H 14 V 6 M 14,10 V 14 H 10 M 6,14 H 2 V 10"
+                                              Stroke="{StaticResource TextSecondaryBrush}" StrokeThickness="1.7"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                        <Path x:Name="FullscreenExitIcon"
+                                              Data="M 6,2 V 6 H 2 M 10,2 V 6 H 14 M 14,10 H 10 V 14 M 2,10 H 6 V 14"
+                                              Stroke="{StaticResource CrimsonBrightBrush}" StrokeThickness="1.7"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                              Visibility="Collapsed" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
                         </StackPanel>
                     </DockPanel>
                 </StackPanel>
             </Border>
         </Grid>
 
-        <!-- RIGHT: SLIM UNCLUTTERED AUDIO TRACK MIXER & EXPORT -->
-        <Border Grid.Column="2" Background="{StaticResource BgSurfaceBrush}"
+        <!-- RIGHT: SLIM UNCLUTTERED AUDIO TRACK MIXER & CLIP EXPORT -->
+        <Border x:Name="AudioMixerPanel" Grid.Column="2" Background="{StaticResource BgSurfaceBrush}"
                 BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                 CornerRadius="6" Padding="12,10">
             <DockPanel LastChildFill="True">
-                <!-- Clean Export Footer -->
+                <!-- Clean Clip & Export Footer -->
                 <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+                    <TextBlock x:Name="ClipSelectionSummaryText" Text="No range selected"
+                               FontFamily="Consolas" FontSize="10.5"
+                               Foreground="{StaticResource TextSecondaryBrush}"
+                               Margin="0,0,0,6" />
                     <ProgressBar x:Name="ExportProgressBar" Minimum="0" Maximum="100" Value="0" Height="5"
                                  Foreground="{StaticResource CrimsonBrightBrush}" Background="#090A0E"
                                  BorderThickness="0" Margin="0,0,0,6" Visibility="Collapsed" />
                     <TextBlock x:Name="ExportStatusText" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"
                                TextWrapping="Wrap" Margin="0,0,0,6" Visibility="Collapsed" />
 
-                    <Button x:Name="ExportMp4Btn" Content="Export MP4" Style="{StaticResource PrimaryButtonStyle}"
-                            Padding="12,8" FontSize="12.5" IsEnabled="False" Click="ExportMp4_Click" />
+                    <Button x:Name="CreateClipBtn" Content="Create Clip" Style="{StaticResource PrimaryButtonStyle}"
+                            Padding="12,8" FontSize="12.5" IsEnabled="False" Click="CreateClip_Click"
+                            AutomationProperties.AutomationId="CreateClipBtn"
+                            ToolTip="Save selected range with current Audio Mixer levels directly into Afterimage's Clips library" />
+                    <Button x:Name="ExportMp4Btn" Content="Export MP4..." Style="{StaticResource SecondaryButtonStyle}"
+                            Padding="10,6" FontSize="11.5" Margin="0,6,0,0" IsEnabled="False" Click="ExportMp4_Click"
+                            AutomationProperties.AutomationId="ExportMp4Btn"
+                            ToolTip="Export selected range as a standalone MP4 file to a custom folder" />
                 </StackPanel>
 
                 <!-- Concise Header -->

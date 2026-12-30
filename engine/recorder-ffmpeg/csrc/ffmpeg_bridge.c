@@ -28,6 +28,7 @@ struct FfEncoder {
     AVCodecContext *codec_ctx;
     AVBufferRef *hw_frames_ref;
     AVPacket *scratch_pkt;
+    int uses_bgra;
 };
 
 struct FfAudioEncoder {
@@ -180,12 +181,15 @@ static int configure_encoder_options(
         }
         av_opt_set(ctx->priv_data, "tune", "hq", 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
-        /* Keep Spatial AQ + HQ tune + quarter-res multipass (NVENC silicon) for sharp text/edges,
-         * while avoiding CUDA 3D-shader lookahead / temporal-aq stalls (not needed with max_b_frames=0)
-         * that block avcodec_send_frame behind saturated 3D game queues. */
-        av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
-        av_opt_set(ctx->priv_data, "aq-strength", "8", 0);
-        av_opt_set(ctx->priv_data, "surfaces", "8", 0);
+        /* Keep encoding strictly on dedicated NVENC silicon:
+         * - spatial-aq=0 avoids CUDA 3D/Compute shaders competing behind a 99%-saturated game 3D queue.
+         * - multipass=disabled removes the extra pass + sync barrier per frame.
+         * - surfaces=20 + delay=4 gives a 4-frame (~67ms) async hardware pipeline so avcodec_send_frame /
+         *   avcodec_receive_packet never lockstep-block on NvEncLockBitstream during GPU spikes. */
+        av_opt_set(ctx->priv_data, "spatial-aq", "0", 0);
+        av_opt_set(ctx->priv_data, "multipass", "disabled", 0);
+        av_opt_set(ctx->priv_data, "surfaces", "20", 0);
+        av_opt_set(ctx->priv_data, "delay", "4", 0);
         if (is_h264) {
             av_opt_set(ctx->priv_data, "profile", "high", 0);
         } else if (is_hevc) {
@@ -201,7 +205,6 @@ static int configure_encoder_options(
                 break;
             case FF_RC_CQ_VBR:
                 av_opt_set(ctx->priv_data, "rc", "vbr", 0);
-                av_opt_set(ctx->priv_data, "multipass", "qres", 0);
                 snprintf(num_buf, sizeof(num_buf), "%u", cfg->qp_or_cq);
                 av_opt_set(ctx->priv_data, "cq", num_buf, 0);
                 ctx->bit_rate = 0;
@@ -212,14 +215,12 @@ static int configure_encoder_options(
                 break;
             case FF_RC_VBR:
                 av_opt_set(ctx->priv_data, "rc", "vbr", 0);
-                av_opt_set(ctx->priv_data, "multipass", "qres", 0);
                 ctx->bit_rate = (int64_t)cfg->target_bitrate_kbps * 1000;
                 ctx->rc_max_rate = (int64_t)cfg->max_bitrate_kbps * 1000;
                 ctx->rc_buffer_size = (int)(ctx->rc_max_rate * 2);
                 break;
             case FF_RC_CBR:
                 av_opt_set(ctx->priv_data, "rc", "cbr", 0);
-                av_opt_set(ctx->priv_data, "multipass", "qres", 0);
                 ctx->bit_rate = (int64_t)cfg->target_bitrate_kbps * 1000;
                 ctx->rc_max_rate = ctx->bit_rate;
                 ctx->rc_buffer_size = (int)(ctx->bit_rate * 2);
@@ -279,6 +280,7 @@ static int init_hw_frames_ctx(
     FfHwDevice *dev,
     uint32_t width,
     uint32_t height,
+    enum AVPixelFormat sw_fmt,
     AVBufferRef **out_frames_ref,
     char *err_buf,
     size_t err_buf_len
@@ -291,19 +293,21 @@ static int init_hw_frames_ctx(
 
     AVHWFramesContext *frames_ctx = (AVHWFramesContext *)frames_ref->data;
     frames_ctx->format = AV_PIX_FMT_D3D11;
-    frames_ctx->sw_format = AV_PIX_FMT_NV12;
+    frames_ctx->sw_format = sw_fmt;
     frames_ctx->width = (int)width;
     frames_ctx->height = (int)height;
-    /* Keep initial_pool_size = 0 so D3D11VA uses ArraySize=1 NV12 surfaces (required by
-     * D3D11_BIND_RENDER_TARGET for VideoProcessorOutputView) backed by FFmpeg's reusable AVBufferPool. */
+    /* Keep initial_pool_size = 0 so D3D11VA uses ArraySize=1 surfaces (required by
+     * D3D11_BIND_RENDER_TARGET for VideoProcessorOutputView / CopyResource) backed by FFmpeg's AVBufferPool. */
     frames_ctx->initial_pool_size = 0;
 
     AVD3D11VAFramesContext *d3d_frames = (AVD3D11VAFramesContext *)frames_ctx->hwctx;
-    d3d_frames->BindFlags = D3D11_BIND_RENDER_TARGET;
+    d3d_frames->BindFlags = (sw_fmt == AV_PIX_FMT_BGRA)
+        ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)
+        : D3D11_BIND_RENDER_TARGET;
 
     int ret = av_hwframe_ctx_init(frames_ref);
     if (ret < 0) {
-        write_err(err_buf, err_buf_len, "av_hwframe_ctx_init(D3D11/NV12) failed", ret);
+        write_err(err_buf, err_buf_len, "av_hwframe_ctx_init(D3D11) failed", ret);
         av_buffer_unref(&frames_ref);
         return ret;
     }
@@ -312,27 +316,16 @@ static int init_hw_frames_ctx(
     return 0;
 }
 
-FfEncoder *ff_encoder_open(
+static FfEncoder *open_encoder_with_sw_fmt(
     FfHwDevice *dev,
+    const AVCodec *codec,
     const FfEncoderConfig *cfg,
+    enum AVPixelFormat sw_fmt,
     char *err_buf,
     size_t err_buf_len
 ) {
-    if (!dev || !dev->device_ref || !cfg || !cfg->encoder_name) {
-        write_err(err_buf, err_buf_len, "Invalid arguments to ff_encoder_open", 0);
-        return NULL;
-    }
-
-    const AVCodec *codec = avcodec_find_encoder_by_name(cfg->encoder_name);
-    if (!codec) {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "FFmpeg encoder '%s' not found", cfg->encoder_name);
-        write_err(err_buf, err_buf_len, msg, 0);
-        return NULL;
-    }
-
     AVBufferRef *frames_ref = NULL;
-    int ret = init_hw_frames_ctx(dev, cfg->width, cfg->height, &frames_ref, err_buf, err_buf_len);
+    int ret = init_hw_frames_ctx(dev, cfg->width, cfg->height, sw_fmt, &frames_ref, err_buf, err_buf_len);
     if (ret < 0) {
         return NULL;
     }
@@ -349,7 +342,7 @@ FfEncoder *ff_encoder_open(
     ctx->time_base = av_make_q(1, (int)cfg->fps);
     ctx->framerate = av_make_q((int)cfg->fps, 1);
     ctx->pix_fmt = AV_PIX_FMT_D3D11;
-    ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
+    ctx->sw_pix_fmt = sw_fmt;
     ctx->gop_size = (int)cfg->gop_size;
     ctx->max_b_frames = 0;
     ctx->color_primaries = AVCOL_PRI_BT709;
@@ -391,7 +384,43 @@ FfEncoder *ff_encoder_open(
     enc->codec_ctx = ctx;
     enc->hw_frames_ref = frames_ref;
     enc->scratch_pkt = scratch;
+    enc->uses_bgra = (sw_fmt == AV_PIX_FMT_BGRA) ? 1 : 0;
     return enc;
+}
+
+FfEncoder *ff_encoder_open(
+    FfHwDevice *dev,
+    const FfEncoderConfig *cfg,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!dev || !dev->device_ref || !cfg || !cfg->encoder_name) {
+        write_err(err_buf, err_buf_len, "Invalid arguments to ff_encoder_open", 0);
+        return NULL;
+    }
+
+    const AVCodec *codec = avcodec_find_encoder_by_name(cfg->encoder_name);
+    if (!codec) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "FFmpeg encoder '%s' not found", cfg->encoder_name);
+        write_err(err_buf, err_buf_len, msg, 0);
+        return NULL;
+    }
+
+    if (cfg->prefer_bgra_input) {
+        char bgra_err[256] = {0};
+        FfEncoder *bgra_enc = open_encoder_with_sw_fmt(
+            dev, codec, cfg, AV_PIX_FMT_BGRA, bgra_err, sizeof(bgra_err));
+        if (bgra_enc) {
+            return bgra_enc;
+        }
+    }
+
+    return open_encoder_with_sw_fmt(dev, codec, cfg, AV_PIX_FMT_NV12, err_buf, err_buf_len);
+}
+
+int32_t ff_encoder_uses_bgra_input(const FfEncoder *enc) {
+    return (enc && enc->uses_bgra) ? 1 : 0;
 }
 
 void ff_encoder_destroy(FfEncoder *enc) {

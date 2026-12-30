@@ -2,10 +2,13 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using GameRecorder.App.Models;
 using GameRecorder.App.Services;
+using Microsoft.Win32;
 
 namespace GameRecorder.App.Views;
 
@@ -58,6 +61,13 @@ public partial class ViewerView : UserControl
         private void OnChanged(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 
+    private enum ActiveTrimDrag
+    {
+        None,
+        InHandle,
+        OutHandle,
+    }
+
     private EngineClient? _client;
     private RecordingEntryDto? _currentEntry;
     private MediaFileInfoDto? _mediaInfo;
@@ -69,9 +79,12 @@ public partial class ViewerView : UserControl
     private double _trimInSecs;
     private double _trimOutSecs;
     private bool _draggingScrubber;
+    private ActiveTrimDrag _trimDrag = ActiveTrimDrag.None;
     private bool _suppressScrubSeek;
     private bool _suppressVolumeEvents;
     private bool _previewTrimRange;
+    private bool _isExporting;
+    private bool _isFullscreen;
     private int _totalAudioStreamCount;
     private bool _track0IsFullMix;
     private double _masterVolumePercent = 100.0;
@@ -80,11 +93,18 @@ public partial class ViewerView : UserControl
     private bool _volumePrefsDirty;
 
     public event Action? ClipExported;
+    public event Action<bool>? FullscreenToggleRequested;
+    public event Action? EscapePressed;
+
+    public bool IsFullscreen => _isFullscreen;
 
     public ViewerView()
     {
         InitializeComponent();
         TracksList.ItemsSource = _trackControls;
+
+        MpvHost.VideoClicked += OnVideoSurfaceClicked;
+        MpvHost.EscapePressed += () => EscapePressed?.Invoke();
 
         _playbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _playbackTimer.Tick += PlaybackTimer_Tick;
@@ -97,7 +117,10 @@ public partial class ViewerView : UserControl
         };
 
         LoadSavedPlayerVolume();
+        UpdatePlayPauseVisual(isPaused: true);
+        UpdateFullscreenVisual(isFullscreen: false);
         SizeChanged += (_, _) => UpdateTrimHighlightVisual();
+        TrimHandlesCanvas.SizeChanged += (_, _) => UpdateTrimHighlightVisual();
     }
 
     private void LoadSavedPlayerVolume()
@@ -140,6 +163,38 @@ public partial class ViewerView : UserControl
             : $"Mute player audio ({rounded}%)";
     }
 
+    private void UpdatePlayPauseVisual(bool isPaused)
+    {
+        PlayIconPath.Visibility = isPaused ? Visibility.Visible : Visibility.Collapsed;
+        PauseIconPath.Visibility = isPaused ? Visibility.Collapsed : Visibility.Visible;
+        string label = isPaused ? "Play" : "Pause";
+        PlayPauseBtn.ToolTip = label;
+        AutomationProperties.SetName(PlayPauseBtn, label);
+    }
+
+    private void UpdateFullscreenVisual(bool isFullscreen)
+    {
+        FullscreenEnterIcon.Visibility = isFullscreen ? Visibility.Collapsed : Visibility.Visible;
+        FullscreenExitIcon.Visibility = isFullscreen ? Visibility.Visible : Visibility.Collapsed;
+        string label = isFullscreen ? "Exit Fullscreen" : "Fullscreen";
+        FullscreenBtn.ToolTip = label;
+        AutomationProperties.SetName(FullscreenBtn, label);
+    }
+
+    public void SetFullscreenMode(bool isFullscreen)
+    {
+        _isFullscreen = isFullscreen;
+        ViewerTitleRow.Visibility = isFullscreen ? Visibility.Collapsed : Visibility.Visible;
+        AudioMixerPanel.Visibility = isFullscreen ? Visibility.Collapsed : Visibility.Visible;
+        MixerSpacerColumn.Width = new GridLength(isFullscreen ? 0 : 10);
+        AudioMixerColumn.Width = new GridLength(isFullscreen ? 0 : 272);
+        VideoSurfaceBorder.BorderThickness = new Thickness(isFullscreen ? 0 : 1);
+        VideoSurfaceBorder.CornerRadius = new CornerRadius(isFullscreen ? 0 : 6);
+        TransportBarBorder.Margin = new Thickness(isFullscreen ? 6 : 0, isFullscreen ? 4 : 8, isFullscreen ? 6 : 0, isFullscreen ? 4 : 0);
+        UpdateFullscreenVisual(isFullscreen);
+        Dispatcher.InvokeAsync(UpdateTrimHighlightVisual, DispatcherPriority.Loaded);
+    }
+
     private void ScheduleVolumePreferencesSave()
     {
         _volumePrefsDirty = true;
@@ -161,6 +216,12 @@ public partial class ViewerView : UserControl
 
     public void AttachClient(EngineClient client) => _client = client;
 
+    private void SetExportButtonsEnabled(bool enabled)
+    {
+        CreateClipBtn.IsEnabled = enabled && !_isExporting;
+        ExportMp4Btn.IsEnabled = enabled && !_isExporting;
+    }
+
     public async Task LoadRecordingAsync(RecordingEntryDto entry)
     {
         _currentEntry = entry;
@@ -175,7 +236,8 @@ public partial class ViewerView : UserControl
         {
             OverlayPromptText.Text = "File not found on disk.";
             ViewerEmptyOverlay.Visibility = Visibility.Visible;
-            ExportMp4Btn.IsEnabled = false;
+            SetExportButtonsEnabled(false);
+            UpdatePlayPauseVisual(isPaused: true);
             return;
         }
 
@@ -201,24 +263,27 @@ public partial class ViewerView : UserControl
 
         BuildTrackMixerControls();
         UpdateTrimLabels();
-        TimecodeText.Text = $"{FormatTimeCompact(0)} / {FormatTimeCompact(_durationSecs)}";
+        _ = Dispatcher.InvokeAsync(UpdateTrimHighlightVisual, DispatcherPriority.Loaded);
+        TimecodeText.Text = $"{ViewerTrimMath.FormatTimeCompact(0)} / {ViewerTrimMath.FormatTimeCompact(_durationSecs)}";
 
         if (!MpvHost.IsReady && !string.IsNullOrEmpty(MpvHost.InitError))
         {
             OverlayPromptText.Text = MpvHost.InitError;
             ViewerEmptyOverlay.Visibility = Visibility.Visible;
+            UpdatePlayPauseVisual(isPaused: true);
         }
         else
         {
             ViewerEmptyOverlay.Visibility = Visibility.Collapsed;
             MpvHost.LoadFile(entry.FilePath);
+            UpdatePlayPauseVisual(isPaused: false);
             // Allow mpv brief init before applying multi-track lavfi-complex mix.
             await Task.Delay(180);
             ApplyCurrentAudioMixToMpv();
             _playbackTimer.Start();
         }
 
-        ExportMp4Btn.IsEnabled = true;
+        SetExportButtonsEnabled(true);
     }
 
     private void BuildTrackMixerControls()
@@ -280,6 +345,7 @@ public partial class ViewerView : UserControl
         FlushPendingVolumePreferences();
         _playbackTimer.Stop();
         MpvHost.Stop();
+        UpdatePlayPauseVisual(isPaused: true);
     }
 
     private void PlaybackTimer_Tick(object? sender, EventArgs e)
@@ -303,27 +369,32 @@ public partial class ViewerView : UserControl
             _previewTrimRange = false;
         }
 
-        if (!_draggingScrubber)
+        if (!_draggingScrubber && _trimDrag == ActiveTrimDrag.None)
         {
             _suppressScrubSeek = true;
             ScrubSlider.Value = pos;
             _suppressScrubSeek = false;
         }
 
-        TimecodeText.Text = $"{FormatTimeCompact(pos)} / {FormatTimeCompact(_durationSecs)}";
-        PlayPauseBtn.Content = MpvHost.IsPaused ? "Play" : "Pause";
+        TimecodeText.Text = $"{ViewerTrimMath.FormatTimeCompact(pos)} / {ViewerTrimMath.FormatTimeCompact(_durationSecs)}";
+        UpdatePlayPauseVisual(MpvHost.IsPaused);
     }
 
     private void UpdateTrimLabels()
     {
-        _trimInSecs = Math.Clamp(_trimInSecs, 0, Math.Max(0, _durationSecs - 0.05));
-        _trimOutSecs = Math.Clamp(_trimOutSecs, _trimInSecs + 0.05, Math.Max(0.05, _durationSecs));
+        (_trimInSecs, _trimOutSecs) = ViewerTrimMath.ClampTrimIn(_trimInSecs, _trimOutSecs, _durationSecs);
+        double clipDur = Math.Max(0.0, _trimOutSecs - _trimInSecs);
 
         bool isTrimmed = _trimInSecs > 0.02 || (_durationSecs - _trimOutSecs) > 0.02;
         TrimRangeText.Text = isTrimmed
-            ? $"[{FormatTimeCompact(_trimInSecs)}–{FormatTimeCompact(_trimOutSecs)}]"
+            ? $"[{ViewerTrimMath.FormatTimeCompact(_trimInSecs)}–{ViewerTrimMath.FormatTimeCompact(_trimOutSecs)} • {ViewerTrimMath.FormatClipDurationLabel(clipDur)}]"
             : "";
-        TrimRangeText.ToolTip = $"Trim length: {FormatTimeCompact(_trimOutSecs - _trimInSecs)}";
+        TrimRangeText.ToolTip = $"Selected clip length: {ViewerTrimMath.FormatClipDurationLabel(clipDur)}";
+
+        ClipSelectionSummaryText.Text = _currentEntry != null
+            ? ViewerTrimMath.FormatClipSelectionSummary(_trimInSecs, _trimOutSecs)
+            : "No range selected";
+
         UpdateTrimHighlightVisual();
     }
 
@@ -332,23 +403,18 @@ public partial class ViewerView : UserControl
         if (TrimHighlightCanvas == null || TrimHighlightBar == null || _durationSecs <= 0) return;
         double totalW = TrimHighlightCanvas.ActualWidth;
         if (totalW <= 1) return;
-        double x1 = Math.Clamp((_trimInSecs / _durationSecs) * totalW, 0, totalW);
-        double x2 = Math.Clamp((_trimOutSecs / _durationSecs) * totalW, x1, totalW);
+
+        double x1 = ViewerTrimMath.SecondsToPixel(_trimInSecs, totalW, _durationSecs);
+        double x2 = Math.Max(x1, ViewerTrimMath.SecondsToPixel(_trimOutSecs, totalW, _durationSecs));
         Canvas.SetLeft(TrimHighlightBar, x1);
         TrimHighlightBar.Width = Math.Max(2, x2 - x1);
-        if (TrimInMarker != null)
-            Canvas.SetLeft(TrimInMarker, Math.Clamp(x1 - 1, 0, Math.Max(0, totalW - 2)));
-        if (TrimOutMarker != null)
-            Canvas.SetLeft(TrimOutMarker, Math.Clamp(x2 - 1, 0, Math.Max(0, totalW - 2)));
-    }
 
-    private static string FormatTimeCompact(double secs)
-    {
-        var ts = TimeSpan.FromSeconds(Math.Max(0, secs));
-        int tenths = ts.Milliseconds / 100;
-        return ts.TotalHours >= 1
-            ? $"{(int)ts.TotalHours}:{ts.Minutes:D2}:{ts.Seconds:D2}.{tenths}"
-            : $"{ts.Minutes:D2}:{ts.Seconds:D2}.{tenths}";
+        double handlesW = TrimHandlesCanvas.ActualWidth > 1 ? TrimHandlesCanvas.ActualWidth : totalW;
+        double hx1 = ViewerTrimMath.SecondsToPixel(_trimInSecs, handlesW, _durationSecs);
+        double hx2 = ViewerTrimMath.SecondsToPixel(_trimOutSecs, handlesW, _durationSecs);
+        double halfHandle = TrimInHandle.Width * 0.5;
+        Canvas.SetLeft(TrimInHandle, Math.Clamp(hx1 - halfHandle, -halfHandle, handlesW - halfHandle));
+        Canvas.SetLeft(TrimOutHandle, Math.Clamp(hx2 - halfHandle, -halfHandle, handlesW - halfHandle));
     }
 
     private void SetExportStatus(string message)
@@ -357,9 +423,25 @@ public partial class ViewerView : UserControl
         ExportStatusText.Visibility = string.IsNullOrWhiteSpace(message) ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void ScrubSlider_DragStart(object sender, System.Windows.Input.MouseButtonEventArgs e) => _draggingScrubber = true;
+    private void OnVideoSurfaceClicked()
+    {
+        if (_currentEntry == null || ViewerEmptyOverlay.Visibility == Visibility.Visible || !MpvHost.IsReady)
+            return;
+        TogglePlayPause();
+    }
 
-    private void ScrubSlider_DragEnd(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void TogglePlayPause()
+    {
+        if (!MpvHost.IsReady) return;
+        _previewTrimRange = false;
+        bool nextPaused = !MpvHost.IsPaused;
+        MpvHost.SetPaused(nextPaused);
+        UpdatePlayPauseVisual(nextPaused);
+    }
+
+    private void ScrubSlider_DragStart(object sender, MouseButtonEventArgs e) => _draggingScrubber = true;
+
+    private void ScrubSlider_DragEnd(object sender, MouseButtonEventArgs e)
     {
         _draggingScrubber = false;
         MpvHost.SeekExact(ScrubSlider.Value);
@@ -372,27 +454,82 @@ public partial class ViewerView : UserControl
             MpvHost.SeekExact(e.NewValue);
     }
 
-    private void PlayPause_Click(object sender, RoutedEventArgs e)
+    private void TrimInHandle_MouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (!MpvHost.IsReady) return;
-        _previewTrimRange = false;
-        MpvHost.SetPaused(!MpvHost.IsPaused);
+        if (_currentEntry == null || _durationSecs <= 0) return;
+        _trimDrag = ActiveTrimDrag.InHandle;
+        TrimInHandle.CaptureMouse();
+        e.Handled = true;
     }
+
+    private void TrimOutHandle_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_currentEntry == null || _durationSecs <= 0) return;
+        _trimDrag = ActiveTrimDrag.OutHandle;
+        TrimOutHandle.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void TrimHandle_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_trimDrag == ActiveTrimDrag.None || _durationSecs <= 0) return;
+        double width = TrimHandlesCanvas.ActualWidth;
+        if (width <= 1) return;
+
+        double px = e.GetPosition(TrimHandlesCanvas).X;
+        double secs = ViewerTrimMath.PixelToSeconds(px, width, _durationSecs);
+
+        if (_trimDrag == ActiveTrimDrag.InHandle)
+        {
+            (_trimInSecs, _trimOutSecs) = ViewerTrimMath.ClampTrimIn(secs, _trimOutSecs, _durationSecs);
+            if (MpvHost.IsReady) MpvHost.SeekExact(_trimInSecs);
+        }
+        else
+        {
+            (_trimInSecs, _trimOutSecs) = ViewerTrimMath.ClampTrimOut(secs, _trimInSecs, _durationSecs);
+            if (MpvHost.IsReady) MpvHost.SeekExact(_trimOutSecs);
+        }
+
+        UpdateTrimLabels();
+        e.Handled = true;
+    }
+
+    private void TrimHandle_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_trimDrag == ActiveTrimDrag.None) return;
+        if (_trimDrag == ActiveTrimDrag.InHandle)
+            TrimInHandle.ReleaseMouseCapture();
+        else
+            TrimOutHandle.ReleaseMouseCapture();
+        _trimDrag = ActiveTrimDrag.None;
+        e.Handled = true;
+    }
+
+    private void PlayPause_Click(object sender, RoutedEventArgs e) => TogglePlayPause();
 
     private void StepBack_Click(object sender, RoutedEventArgs e) => MpvHost.FrameStepBackward();
     private void StepForward_Click(object sender, RoutedEventArgs e) => MpvHost.FrameStepForward();
 
+    private void Fullscreen_Click(object sender, RoutedEventArgs e) =>
+        FullscreenToggleRequested?.Invoke(!_isFullscreen);
+
     private void SetIn_Click(object sender, RoutedEventArgs e)
     {
-        _trimInSecs = MpvHost.IsReady ? MpvHost.TimePos : ScrubSlider.Value;
-        if (_trimInSecs >= _trimOutSecs - 0.05) _trimOutSecs = Math.Min(_durationSecs, _trimInSecs + 0.5);
+        double pos = MpvHost.IsReady ? MpvHost.TimePos : ScrubSlider.Value;
+        double targetOut = pos >= _trimOutSecs - ViewerTrimMath.MinTrimSpanSecs
+            ? Math.Min(_durationSecs, pos + 0.5)
+            : _trimOutSecs;
+        (_trimInSecs, _trimOutSecs) = ViewerTrimMath.ClampTrimIn(pos, targetOut, _durationSecs);
         UpdateTrimLabels();
     }
 
     private void SetOut_Click(object sender, RoutedEventArgs e)
     {
-        _trimOutSecs = MpvHost.IsReady ? MpvHost.TimePos : ScrubSlider.Value;
-        if (_trimOutSecs <= _trimInSecs + 0.05) _trimInSecs = Math.Max(0, _trimOutSecs - 0.5);
+        double pos = MpvHost.IsReady ? MpvHost.TimePos : ScrubSlider.Value;
+        double targetIn = pos <= _trimInSecs + ViewerTrimMath.MinTrimSpanSecs
+            ? Math.Max(0.0, pos - 0.5)
+            : _trimInSecs;
+        (_trimInSecs, _trimOutSecs) = ViewerTrimMath.ClampTrimOut(pos, targetIn, _durationSecs);
         UpdateTrimLabels();
     }
 
@@ -423,7 +560,7 @@ public partial class ViewerView : UserControl
         ScheduleVolumePreferencesSave();
     }
 
-    private void MasterVolumeSlider_DragEnd(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void MasterVolumeSlider_DragEnd(object sender, MouseButtonEventArgs e)
     {
         FlushPendingVolumePreferences();
     }
@@ -460,15 +597,38 @@ public partial class ViewerView : UserControl
             FileManagerHelper.RevealFile(_currentEntry.FilePath);
     }
 
+    private async void CreateClip_Click(object sender, RoutedEventArgs e)
+    {
+        await RunTrimExportAsync(customOutputPath: null, isLibraryClip: true);
+    }
+
     private async void ExportMp4_Click(object sender, RoutedEventArgs e)
     {
-        if (_client == null || _currentEntry == null) return;
+        if (_currentEntry == null) return;
+        var dlg = new SaveFileDialog
+        {
+            Title = "Export Trimmed MP4",
+            Filter = "MP4 Video (*.mp4)|*.mp4",
+            DefaultExt = ".mp4",
+            AddExtension = true,
+            FileName = ViewerTrimMath.BuildDefaultExportFileName(_currentEntry.GameName, _trimInSecs, _trimOutSecs),
+        };
+        if (dlg.ShowDialog(Window.GetWindow(this)) != true || string.IsNullOrWhiteSpace(dlg.FileName))
+            return;
+
+        await RunTrimExportAsync(customOutputPath: dlg.FileName, isLibraryClip: false);
+    }
+
+    private async Task RunTrimExportAsync(string? customOutputPath, bool isLibraryClip)
+    {
+        if (_client == null || _currentEntry == null || _isExporting) return;
         try
         {
-            ExportMp4Btn.IsEnabled = false;
+            _isExporting = true;
+            SetExportButtonsEnabled(false);
             ExportProgressBar.Value = 0;
             ExportProgressBar.Visibility = Visibility.Visible;
-            SetExportStatus("Starting MP4 export...");
+            SetExportStatus(isLibraryClip ? "Creating clip..." : "Starting MP4 export...");
 
             var gains = BuildFullStreamGainsArray();
             var startRes = await _client.ExportTrimmedClipAsync(
@@ -476,7 +636,8 @@ public partial class ViewerView : UserControl
                 _currentEntry.GameName,
                 _trimInSecs,
                 _trimOutSecs,
-                gains);
+                gains,
+                outputPath: customOutputPath);
             ulong jobId = startRes.GetProperty("job_id").GetUInt64();
             string outPath = startRes.GetProperty("output_path").GetString() ?? "";
 
@@ -486,26 +647,37 @@ public partial class ViewerView : UserControl
                 var st = await _client.GetExportStatusAsync();
                 if (st.JobId != jobId) break;
                 ExportProgressBar.Value = st.Percent;
-                SetExportStatus(st.Active
-                    ? $"Exporting MP4 ({st.Percent:F0}%)..."
-                    : string.IsNullOrEmpty(st.Error)
-                        ? $"Exported: {Path.GetFileName(outPath)}"
-                        : $"Export failed: {st.Error}");
-                if (!st.Active)
+                if (st.Active)
+                {
+                    SetExportStatus(isLibraryClip
+                        ? $"Creating clip ({st.Percent:F0}%)..."
+                        : $"Exporting MP4 ({st.Percent:F0}%)...");
+                }
+                else
                 {
                     if (string.IsNullOrEmpty(st.Error))
+                    {
+                        SetExportStatus(isLibraryClip
+                            ? "Clip saved to Library"
+                            : $"Exported: {Path.GetFileName(outPath)}");
                         ClipExported?.Invoke();
+                    }
+                    else
+                    {
+                        SetExportStatus($"{(isLibraryClip ? "Clip" : "Export")} failed: {st.Error}");
+                    }
                     break;
                 }
             }
         }
         catch (Exception ex)
         {
-            SetExportStatus($"Export failed: {ex.Message}");
+            SetExportStatus($"{(isLibraryClip ? "Clip" : "Export")} failed: {ex.Message}");
         }
         finally
         {
-            ExportMp4Btn.IsEnabled = _currentEntry != null;
+            _isExporting = false;
+            SetExportButtonsEnabled(_currentEntry != null);
         }
     }
 }

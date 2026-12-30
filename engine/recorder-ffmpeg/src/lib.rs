@@ -262,12 +262,21 @@ pub struct FfmpegHwEncoder {
     backend: EncoderBackend,
     codec: VideoCodec,
     encoder_name: String,
+    uses_bgra_input: bool,
 }
 
 unsafe impl Send for FfmpegHwEncoder {}
 
 impl FfmpegHwEncoder {
     pub fn open(hw_device: &FfmpegHwDevice, video: &VideoQualityConfig) -> Result<Self> {
+        Self::open_with_bgra_preference(hw_device, video, true)
+    }
+
+    pub fn open_with_bgra_preference(
+        hw_device: &FfmpegHwDevice,
+        video: &VideoQualityConfig,
+        prefer_bgra_for_nvenc: bool,
+    ) -> Result<Self> {
         video.validate()?;
         let resolved = video.effective_codec();
         if let Some(reason) = &resolved.override_reason {
@@ -320,6 +329,11 @@ impl FfmpegHwEncoder {
         };
 
         let gop_size = (video.fps.saturating_mul(video.keyframe_interval_secs.max(1))).max(1);
+        let prefer_bgra = if prefer_bgra_for_nvenc && backend == EncoderBackend::Nvenc {
+            1
+        } else {
+            0
+        };
         let cfg = ffi::FfEncoderConfig {
             encoder_name: c_name.as_ptr(),
             preset_name: c_preset.as_ptr(),
@@ -331,6 +345,7 @@ impl FfmpegHwEncoder {
             qp_or_cq,
             target_bitrate_kbps,
             max_bitrate_kbps,
+            prefer_bgra_input: prefer_bgra,
         };
 
         let mut err_buf = [0 as c_char; 512];
@@ -341,12 +356,29 @@ impl FfmpegHwEncoder {
             return Err(anyhow!("{}", read_err_buf(&err_buf)));
         }
 
+        let uses_bgra_input = unsafe { ffi::ff_encoder_uses_bgra_input(raw) != 0 };
+        tracing::info!(
+            "Opened hardware encoder: {} ({}x{} @ {}fps, preset={}, rc={:?}, input={}, spatial_aq=0, multipass=disabled, surfaces=20, delay=4)",
+            encoder_name,
+            video.width,
+            video.height,
+            video.fps,
+            video.preset.nvenc_preset_name(),
+            video.rate_control,
+            if uses_bgra_input { "D3D11_BGRA" } else { "D3D11_NV12" }
+        );
+
         Ok(Self {
             raw,
             backend,
             codec: effective_codec,
             encoder_name: encoder_name.to_string(),
+            uses_bgra_input,
         })
+    }
+
+    pub fn uses_bgra_input(&self) -> bool {
+        self.uses_bgra_input
     }
 
     pub fn open_mkv_muxer(&self, output_path: &Path) -> Result<MkvMuxer> {

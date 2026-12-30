@@ -26,6 +26,7 @@ pub use encoder_spec::{
 };
 pub use paths::{
     clips_dir, default_config_path, default_data_dir, default_database_path,
-    default_recordings_dir, default_thumbnails_dir, format_clip_filename, format_session_filename,
-    migrate_legacy_data_dir_if_needed, migrate_legacy_dir, sanitize_filename, sessions_dir,
+    default_engine_log_path, default_recordings_dir, default_thumbnails_dir, format_clip_filename,
+    format_session_filename, migrate_legacy_data_dir_if_needed, migrate_legacy_dir,
+    sanitize_filename, sessions_dir,
 };

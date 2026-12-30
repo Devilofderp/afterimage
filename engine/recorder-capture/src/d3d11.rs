@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2DARRAY,
     D3D11_TEX2D_ARRAY_VPOV, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
 };
@@ -167,10 +167,23 @@ impl GpuContext {
         // Elevate WDDM GPU scheduling priority so lightweight capture/scaling work is not
         // queued behind a 99%-saturated 3D game frame queue.
         unsafe {
+            let mut granted: Option<i32> = None;
+            let mut last_err = None;
             for prio in [7i32, 5, 2] {
-                if dxgi_device.SetGPUThreadPriority(prio).is_ok() {
-                    break;
+                match dxgi_device.SetGPUThreadPriority(prio) {
+                    Ok(()) => {
+                        granted = Some(prio);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
                 }
+            }
+            match granted {
+                Some(p) => tracing::info!("Consumer D3D11 SetGPUThreadPriority({}) succeeded", p),
+                None => tracing::info!(
+                    "Consumer D3D11 SetGPUThreadPriority unavailable (non-elevated): {:?}",
+                    last_err
+                ),
             }
         }
         let inspectable = unsafe {
@@ -318,7 +331,7 @@ impl GpuScaler {
             },
             OutputWidth: self.out_width,
             OutputHeight: self.out_height,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
 
         let enumerator = unsafe {
@@ -400,7 +413,7 @@ impl GpuScaler {
             },
             OutputWidth: self.out_width,
             OutputHeight: self.out_height,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         let enumerator = unsafe {
             gpu.video_device
@@ -771,7 +784,7 @@ impl GpuScaler {
                         .context("CreateVideoProcessorOutputView(NV12) failed")?;
                 }
                 let view = created.ok_or_else(|| anyhow!("VideoProcessorOutputView was null"))?;
-                if self.output_view_cache.len() >= 32 {
+                if self.output_view_cache.len() >= 64 {
                     self.output_view_cache.clear();
                 }
                 self.output_view_cache
@@ -832,6 +845,77 @@ impl GpuScaler {
         }
 
         Ok(())
+    }
+
+    /// Zero-shader GPU `CopyResource` fast path into a BGRA encoder surface when source matches
+    /// output dimensions with no crop; falls back to `scale_to_bgra` when scaling/letterboxing is needed.
+    pub fn copy_or_scale_to_bgra(
+        &mut self,
+        gpu: &GpuContext,
+        hw_device: &FfmpegHwDevice,
+        src_tex: &ID3D11Texture2D,
+        src_crop: Option<Rect>,
+        dst_bgra_tex: &ID3D11Texture2D,
+        dst_array_index: u32,
+    ) -> Result<()> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            src_tex.GetDesc(&mut src_desc);
+        }
+        let full_frame = match src_crop {
+            None => true,
+            Some(c) => {
+                c.left == 0
+                    && c.top == 0
+                    && c.right == src_desc.Width as i32
+                    && c.bottom == src_desc.Height as i32
+            }
+        };
+
+        let _lock = hw_device.lock();
+        if full_frame
+            && src_desc.Width == self.out_width
+            && src_desc.Height == self.out_height
+            && src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+        {
+            unsafe {
+                if dst_array_index == 0 {
+                    gpu.context.CopyResource(dst_bgra_tex, src_tex);
+                } else {
+                    gpu.context.CopySubresourceRegion(
+                        dst_bgra_tex,
+                        dst_array_index,
+                        0,
+                        0,
+                        0,
+                        src_tex,
+                        0,
+                        None,
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        self.scale_to_bgra(gpu, src_tex, src_crop, dst_bgra_tex)
+    }
+
+    /// Populates a pooled D3D11 encoder surface (BGRA direct copy/scale or NV12 VideoProcessorBlt).
+    pub fn prepare_encoder_frame(
+        &mut self,
+        gpu: &GpuContext,
+        hw_device: &FfmpegHwDevice,
+        src_tex: &ID3D11Texture2D,
+        src_crop: Option<Rect>,
+        dst_tex: &ID3D11Texture2D,
+        dst_array_index: u32,
+        uses_bgra_input: bool,
+    ) -> Result<()> {
+        if uses_bgra_input {
+            self.copy_or_scale_to_bgra(gpu, hw_device, src_tex, src_crop, dst_tex, dst_array_index)
+        } else {
+            self.scale_to_nv12(gpu, hw_device, src_tex, src_crop, dst_tex, dst_array_index)
+        }
     }
 }
 

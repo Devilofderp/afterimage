@@ -724,6 +724,7 @@ impl CapturePipeline {
 
         let t_scale = Instant::now();
         let gpu_frame = self.encoder.acquire_gpu_frame()?;
+        let uses_bgra = self.encoder.uses_bgra_input();
         let should_burn_keys = self.keyboard_overlay_cfg.burn_into_recording
             && (!self.keyboard_overlay_cfg.disable_in_desktop_mode || self.active_source_is_game);
 
@@ -748,32 +749,35 @@ impl CapturePipeline {
                         current_pressed_key_mask(),
                     )?;
                 }
-                self.scaler.scale_to_nv12(
+                self.scaler.prepare_encoder_frame(
                     &self.gpu,
                     &self.hw_device,
                     &comp_tex,
                     None,
                     gpu_frame.texture(),
                     gpu_frame.array_index(),
+                    uses_bgra,
                 )?;
             } else {
-                self.scaler.scale_to_nv12(
+                self.scaler.prepare_encoder_frame(
                     &self.gpu,
                     &self.hw_device,
                     &sample.texture,
                     sample.crop,
                     gpu_frame.texture(),
                     gpu_frame.array_index(),
+                    uses_bgra,
                 )?;
             }
         } else {
-            self.scaler.scale_to_nv12(
+            self.scaler.prepare_encoder_frame(
                 &self.gpu,
                 &self.hw_device,
                 &sample.texture,
                 sample.crop,
                 gpu_frame.texture(),
                 gpu_frame.array_index(),
+                uses_bgra,
             )?;
         }
         let scale_ms = t_scale.elapsed().as_secs_f64() * 1000.0;
@@ -1279,10 +1283,12 @@ mod tests {
 
         let mut prev_pts: Option<i64> = None;
         let mut prev_dts: Option<i64> = None;
+        let mut emitted_video_pkts = 0usize;
         for (i, &pts) in video_pts_schedule.iter().enumerate() {
             let gpu_frame = enc.acquire_gpu_frame().unwrap();
             let pkts = enc.encode_frame(gpu_frame, pts, i == 0).unwrap();
             for pkt in &pkts {
+                emitted_video_pkts += 1;
                 assert!(pkt.dts <= pkt.pts, "DTS {} exceeded PTS {}", pkt.dts, pkt.pts);
                 if let Some(pp) = prev_pts {
                     assert!(pkt.pts > pp, "Non-monotonic video PTS: {} <= {}", pkt.pts, pp);
@@ -1297,6 +1303,7 @@ mod tests {
             }
         }
         for pkt in &enc.flush().unwrap() {
+            emitted_video_pkts += 1;
             assert!(pkt.dts <= pkt.pts, "Flushed DTS {} > PTS {}", pkt.dts, pkt.pts);
             if let Some(pp) = prev_pts {
                 assert!(pkt.pts > pp, "Non-monotonic flushed video PTS: {} <= {}", pkt.pts, pp);
@@ -1309,6 +1316,11 @@ mod tests {
             mkv_muxer.write_packet(pkt, 0).unwrap();
             mp4_muxer.write_packet(pkt, 0).unwrap();
         }
+        assert_eq!(
+            emitted_video_pkts,
+            video_pts_schedule.len(),
+            "Async NVENC pipeline (delay=4) + flush must emit every submitted frame with zero loss"
+        );
 
         // Write QPC-anchored 48 kHz audio spanning the exact same real duration.
         let target_audio_samples = ((last_vpts + 1) * AUDIO_SAMPLE_RATE as i64) / 60;
@@ -1446,13 +1458,14 @@ mod tests {
             }
             let gpu_frame = enc.acquire_gpu_frame().unwrap();
             scaler
-                .scale_to_nv12(
+                .prepare_encoder_frame(
                     &gpu,
                     &hw_device,
                     &src_tex,
                     None,
                     gpu_frame.texture(),
                     gpu_frame.array_index(),
+                    enc.uses_bgra_input(),
                 )
                 .unwrap();
             for pkt in &enc.encode_frame(gpu_frame, f, f == 0).unwrap() {

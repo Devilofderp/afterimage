@@ -56,6 +56,7 @@ pub struct FfEncoderConfig {
     pub qp_or_cq: u32,
     pub target_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
+    pub prefer_bgra_input: i32,
 }
 
 #[repr(C)]
@@ -116,6 +117,7 @@ extern "C" {
         err_buf_len: usize,
     ) -> *mut FfEncoder;
     pub fn ff_encoder_destroy(enc: *mut FfEncoder);
+    pub fn ff_encoder_uses_bgra_input(enc: *const FfEncoder) -> i32;
 
     pub fn ff_encoder_acquire_frame(
         enc: *mut FfEncoder,

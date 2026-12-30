@@ -117,6 +117,11 @@ pub fn default_thumbnails_dir() -> PathBuf {
     default_data_dir().join("thumbnails")
 }
 
+/// Resolves the background engine log file path (`%LOCALAPPDATA%\Afterimage\engine.log`).
+pub fn default_engine_log_path() -> PathBuf {
+    default_data_dir().join("engine.log")
+}
+
 /// Subfolder for full session recordings inside the chosen recordings base directory.
 pub fn sessions_dir(base: &Path) -> PathBuf {
     base.join("Sessions")

@@ -10,12 +10,12 @@
         Background="{StaticResource BgDeepBrush}">
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="196" />
+            <ColumnDefinition x:Name="SidebarColumn" Width="196" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
         <!-- LEFT SIDEBAR RAIL -->
-        <Border Grid.Column="0" Background="{StaticResource BgSidebarBrush}"
+        <Border x:Name="SidebarBorder" Grid.Column="0" Background="{StaticResource BgSidebarBrush}"
                 BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,1,0">
             <DockPanel LastChildFill="True">
                 <!-- Brand Header -->
@@ -110,7 +110,7 @@
         </Border>
 
         <!-- RIGHT CONTENT AREA -->
-        <Grid Grid.Column="1" Margin="14,10,14,12">
+        <Grid x:Name="RightContentGrid" Grid.Column="1" Margin="14,10,14,12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -118,7 +118,7 @@
             </Grid.RowDefinitions>
 
             <!-- COMPACT TOP STATUS & CLIP BAR -->
-            <Border Grid.Row="0" Background="{StaticResource BgSurfaceBrush}"
+            <Border x:Name="TopStatusBarBorder" Grid.Row="0" Background="{StaticResource BgSurfaceBrush}"
                     BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                     CornerRadius="6" Padding="10,6" Margin="0,0,0,10">
                 <DockPanel LastChildFill="False">

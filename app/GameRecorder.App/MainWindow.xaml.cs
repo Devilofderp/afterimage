@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -21,6 +22,12 @@ public partial class MainWindow : Window
     private bool _showingOfflineAlert;
     private int _consecutiveConnFailures;
     private int _pollTick;
+    private bool _isViewerFullscreen;
+    private WindowStyle _savedWindowStyle = WindowStyle.SingleBorderWindow;
+    private ResizeMode _savedResizeMode = ResizeMode.CanResize;
+    private WindowState _savedWindowState = WindowState.Normal;
+    private Rect _savedWindowBounds;
+    private bool _savedAlertWasVisible;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -35,6 +42,12 @@ public partial class MainWindow : Window
 
         LibraryViewHost.OpenInViewerRequested += OnOpenInViewerRequested;
         ViewerViewHost.ClipExported += async () => await LibraryViewHost.RefreshAsync(true);
+        ViewerViewHost.FullscreenToggleRequested += SetViewerFullscreen;
+        ViewerViewHost.EscapePressed += () =>
+        {
+            if (_isViewerFullscreen)
+                SetViewerFullscreen(false);
+        };
         SettingsViewHost.ConfigSaved += async _ => await RefreshStatusOnceAsync();
 
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
@@ -43,6 +56,7 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => EnableDarkTitleBar();
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
+        PreviewKeyDown += MainWindow_PreviewKeyDown;
         Activated += (_, _) => UpdateLibraryFocusState();
         Deactivated += (_, _) => UpdateLibraryFocusState();
         StateChanged += (_, _) => UpdateLibraryFocusState();
@@ -69,10 +83,78 @@ public partial class MainWindow : Window
 
     public void PrepareForAppExit()
     {
+        if (_isViewerFullscreen)
+            SetViewerFullscreen(false);
         _isShuttingDown = true;
         _statusTimer.Stop();
         try { _lifecycleCts.Cancel(); } catch { }
         ViewerViewHost.StopPlayback();
+    }
+
+    private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && _isViewerFullscreen)
+        {
+            SetViewerFullscreen(false);
+            e.Handled = true;
+        }
+    }
+
+    public void SetViewerFullscreen(bool enable)
+    {
+        if (_isViewerFullscreen == enable) return;
+        _isViewerFullscreen = enable;
+
+        if (enable)
+        {
+            _savedWindowStyle = WindowStyle;
+            _savedResizeMode = ResizeMode;
+            _savedWindowState = WindowState;
+            _savedWindowBounds = WindowState == WindowState.Normal
+                ? new Rect(Left, Top, Width, Height)
+                : RestoreBounds;
+            _savedAlertWasVisible = AlertBanner.Visibility == Visibility.Visible;
+
+            SidebarColumn.Width = new GridLength(0);
+            SidebarBorder.Visibility = Visibility.Collapsed;
+            TopStatusBarBorder.Visibility = Visibility.Collapsed;
+            AlertBanner.Visibility = Visibility.Collapsed;
+            RightContentGrid.Margin = new Thickness(0);
+            ViewerViewHost.SetFullscreenMode(true);
+
+            // Step Maximized -> Normal -> WindowStyle=None -> Maximized so Windows covers the taskbar cleanly.
+            if (WindowState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+            }
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            WindowState = WindowState.Maximized;
+        }
+        else
+        {
+            SidebarColumn.Width = new GridLength(196);
+            SidebarBorder.Visibility = Visibility.Visible;
+            TopStatusBarBorder.Visibility = Visibility.Visible;
+            AlertBanner.Visibility = _savedAlertWasVisible ? Visibility.Visible : Visibility.Collapsed;
+            RightContentGrid.Margin = new Thickness(14, 10, 14, 12);
+            ViewerViewHost.SetFullscreenMode(false);
+
+            WindowState = WindowState.Normal;
+            WindowStyle = _savedWindowStyle;
+            ResizeMode = _savedResizeMode;
+            if (_savedWindowBounds.Width > 100 && _savedWindowBounds.Height > 100)
+            {
+                Left = _savedWindowBounds.Left;
+                Top = _savedWindowBounds.Top;
+                Width = _savedWindowBounds.Width;
+                Height = _savedWindowBounds.Height;
+            }
+            if (_savedWindowState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Maximized;
+            }
+        }
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -111,6 +193,8 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (_isViewerFullscreen)
+            SetViewerFullscreen(false);
         _isShuttingDown = true;
         _statusTimer.Stop();
         LibraryViewHost.SetWindowFocused(false);
@@ -248,6 +332,11 @@ public partial class MainWindow : Window
     private void ShowAlert(string message)
     {
         AlertBannerText.Text = message;
+        if (_isViewerFullscreen)
+        {
+            _savedAlertWasVisible = true;
+            return;
+        }
         AlertBanner.Visibility = Visibility.Visible;
     }
 
@@ -266,7 +355,11 @@ public partial class MainWindow : Window
     public async Task SwitchPageAsync(string pageTag)
     {
         if (pageTag != "viewer")
+        {
+            if (_isViewerFullscreen)
+                SetViewerFullscreen(false);
             ViewerViewHost.StopPlayback();
+        }
 
         LibraryViewHost.Visibility = pageTag == "library" ? Visibility.Visible : Visibility.Collapsed;
         ViewerViewHost.Visibility = pageTag == "viewer" ? Visibility.Visible : Visibility.Collapsed;

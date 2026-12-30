@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
 using GameRecorder.App.Interop;
+using GameRecorder.App.Services;
 
 namespace GameRecorder.App.Controls;
 
@@ -14,6 +15,11 @@ public sealed class MpvVideoHost : HwndHost
     private const int WsChild = 0x40000000;
     private const int WsVisible = 0x10000000;
     private const int WsClipChildren = 0x02000000;
+    private const int SsNotify = 0x00000100;
+    private const int WmLButtonDown = 0x0201;
+    private const int WmLButtonUp = 0x0202;
+    private const int WmKeyDown = 0x0100;
+    private const int VkEscape = 0x1B;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateWindowExW(
@@ -33,14 +39,24 @@ public sealed class MpvVideoHost : HwndHost
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyWindow(IntPtr hwnd);
 
+    [DllImport("user32.dll")]
+    private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+
     private IntPtr _childHwnd;
     private IntPtr _mpv;
     private string? _pendingFile;
     private bool _isReady;
+    private bool _filterHooked;
+    private bool _mouseDownInVideo;
+    private int _mouseDownX;
+    private int _mouseDownY;
     private double _masterVolumePercent = 100.0;
     private bool _masterMuted;
     private double _singleTrackGain = 1.0;
     private bool _allTracksMuted;
+
+    public event Action? VideoClicked;
+    public event Action? EscapePressed;
 
     public string? InitError { get; private set; }
     public bool IsReady => _isReady && _mpv != IntPtr.Zero;
@@ -63,7 +79,7 @@ public sealed class MpvVideoHost : HwndHost
             0,
             "static",
             "",
-            WsChild | WsVisible | WsClipChildren,
+            WsChild | WsVisible | WsClipChildren | SsNotify,
             0,
             0,
             Math.Max(1, (int)ActualWidth),
@@ -74,7 +90,67 @@ public sealed class MpvVideoHost : HwndHost
             IntPtr.Zero);
 
         InitMpvOnHwnd();
+        if (!_filterHooked)
+        {
+            ComponentDispatcher.ThreadFilterMessage += OnThreadFilterMessage;
+            _filterHooked = true;
+        }
         return new HandleRef(this, _childHwnd);
+    }
+
+    private bool IsVideoHwnd(IntPtr hwnd) =>
+        _childHwnd != IntPtr.Zero && hwnd != IntPtr.Zero && (hwnd == _childHwnd || IsChild(_childHwnd, hwnd));
+
+    private static (int X, int Y) UnpackMouseCoords(IntPtr lParam)
+    {
+        long raw = lParam.ToInt64();
+        int x = unchecked((short)(raw & 0xFFFF));
+        int y = unchecked((short)((raw >> 16) & 0xFFFF));
+        return (x, y);
+    }
+
+    private void OnThreadFilterMessage(ref MSG msg, ref bool handled)
+    {
+        if (handled || _childHwnd == IntPtr.Zero) return;
+
+        switch (msg.message)
+        {
+            case WmLButtonDown:
+                if (IsVideoHwnd(msg.hwnd))
+                {
+                    var (x, y) = UnpackMouseCoords(msg.lParam);
+                    _mouseDownInVideo = true;
+                    _mouseDownX = x;
+                    _mouseDownY = y;
+                }
+                else
+                {
+                    _mouseDownInVideo = false;
+                }
+                break;
+
+            case WmLButtonUp:
+                if (_mouseDownInVideo)
+                {
+                    _mouseDownInVideo = false;
+                    if (IsVideoHwnd(msg.hwnd))
+                    {
+                        var (x, y) = UnpackMouseCoords(msg.lParam);
+                        if (ViewerTrimMath.IsClickWithinThreshold(_mouseDownX, _mouseDownY, x, y, maxMovementPx: 6))
+                        {
+                            VideoClicked?.Invoke();
+                        }
+                    }
+                }
+                break;
+
+            case WmKeyDown:
+                if ((int)msg.wParam == VkEscape && IsVideoHwnd(msg.hwnd))
+                {
+                    EscapePressed?.Invoke();
+                }
+                break;
+        }
     }
 
     private void InitMpvOnHwnd()
@@ -106,6 +182,8 @@ public sealed class MpvVideoHost : HwndHost
         MpvNative.SetOptionString(_mpv, "hr-seek", "yes");
         MpvNative.SetOptionString(_mpv, "osc", "no");
         MpvNative.SetOptionString(_mpv, "osd-level", "0");
+        MpvNative.SetOptionString(_mpv, "input-vo-keyboard", "no");
+        MpvNative.SetOptionString(_mpv, "input-default-bindings", "no");
         MpvNative.SetOptionString(_mpv, "background-color", "#090A0E");
         MpvNative.SetOptionString(
             _mpv,
@@ -298,6 +376,12 @@ public sealed class MpvVideoHost : HwndHost
 
     protected override void DestroyWindowCore(HandleRef hwnd)
     {
+        if (_filterHooked)
+        {
+            ComponentDispatcher.ThreadFilterMessage -= OnThreadFilterMessage;
+            _filterHooked = false;
+        }
+        _mouseDownInVideo = false;
         if (_mpv != IntPtr.Zero)
         {
             MpvNative.TerminateDestroy(_mpv);

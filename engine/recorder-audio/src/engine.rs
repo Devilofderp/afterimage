@@ -213,12 +213,18 @@ impl AudioEngine {
                 let apps_bg = enabled_apps.clone();
                 let self_pid = std::process::id();
 
-                // Perform immediate synchronous refresh so initial game/app/desktop captures start right away.
-                refresh_dynamic_captures(&cap_bg, &cfg_bg, &apps_bg, origin_qpc, self_pid);
-
                 thread::Builder::new()
                     .name("audio-session-watcher".to_string())
                     .spawn(move || {
+                        // Run initial discovery immediately on the background thread so
+                        // CapturePipeline::start_with_audio doesn't stall past `origin_qpc`.
+                        refresh_dynamic_captures(
+                            &cap_bg,
+                            &cfg_bg,
+                            &apps_bg,
+                            origin_qpc,
+                            self_pid,
+                        );
                         while !stop_bg.load(Ordering::Acquire) {
                             for _ in 0..7 {
                                 if stop_bg.load(Ordering::Acquire) {
@@ -508,7 +514,21 @@ fn refresh_dynamic_captures(
 ) {
     let active_pids = active_audio_session_pids();
     let tree = snapshot_process_tree();
-    let desired_game_pid = captures.lock().desired_game_pid;
+    let (desired_game_pid, existing_game_pid, existing_app_pids, existing_desktop_pids) = {
+        let st = captures.lock();
+        let app_sets: Vec<Vec<u32>> = st
+            .app_captures
+            .iter()
+            .map(|m| m.keys().copied().collect())
+            .collect();
+        let desk_set: Vec<u32> = st.desktop_captures.keys().copied().collect();
+        (
+            st.desired_game_pid,
+            st.game_capture.as_ref().map(|h| h.pid()),
+            app_sets,
+            desk_set,
+        )
+    };
     let app_exes: Vec<String> = enabled_apps.iter().map(|a| a.executable.clone()).collect();
 
     let assignment = classify_split_app_pids(
@@ -520,46 +540,114 @@ fn refresh_dynamic_captures(
         self_pid,
     );
 
-    let mut st = captures.lock();
-
-    // Sync Game capture
-    if cfg.record_game {
-        let current_gp = st.game_capture.as_ref().map(|h| h.pid());
-        if current_gp != assignment.game_pid {
-            st.game_capture = assignment
-                .game_pid
-                .map(|pid| ProcessLoopbackHandle::spawn(pid, origin_qpc));
-        }
+    // Spawn any newly needed WASAPI loopback threads OUTSIDE `captures.lock()` so the 60 FPS
+    // video/audio mixer thread is never blocked on OS thread creation.
+    let new_game_handle = if cfg.record_game && existing_game_pid != assignment.game_pid {
+        assignment
+            .game_pid
+            .map(|pid| ProcessLoopbackHandle::spawn(pid, origin_qpc))
     } else {
-        st.game_capture = None;
-    }
+        None
+    };
 
-    // Sync each enabled App Source capture bucket
+    let mut new_app_handles: Vec<(usize, u32, ProcessLoopbackHandle)> = Vec::new();
     for (idx, pids) in assignment.app_pids.iter().enumerate() {
-        if let Some(bucket) = st.app_captures.get_mut(idx) {
-            bucket.retain(|pid, _| pids.contains(pid));
-            for &pid in pids {
-                bucket
-                    .entry(pid)
-                    .or_insert_with(|| ProcessLoopbackHandle::spawn(pid, origin_qpc));
+        let existing = existing_app_pids.get(idx);
+        for &pid in pids {
+            if !existing.is_some_and(|v| v.contains(&pid)) {
+                new_app_handles.push((idx, pid, ProcessLoopbackHandle::spawn(pid, origin_qpc)));
             }
         }
     }
 
-    // Sync remaining Desktop captures
+    let mut new_desktop_handles: Vec<(u32, ProcessLoopbackHandle)> = Vec::new();
     if cfg.record_desktop {
-        st.desktop_captures
-            .retain(|pid, _| assignment.desktop_pids.contains(pid));
         for &pid in &assignment.desktop_pids {
-            st.desktop_captures
-                .entry(pid)
-                .or_insert_with(|| ProcessLoopbackHandle::spawn(pid, origin_qpc));
+            if !existing_desktop_pids.contains(&pid) {
+                new_desktop_handles.push((pid, ProcessLoopbackHandle::spawn(pid, origin_qpc)));
+            }
         }
-    } else {
-        st.desktop_captures.clear();
     }
 
-    st.last_split_assignment = assignment;
+    // Swap handles inside a microsecond lock and collect removed handles to drop/join AFTER unlocking!
+    let mut dropped_handles: Vec<ProcessLoopbackHandle> = Vec::new();
+    {
+        let mut st = captures.lock();
+
+        if cfg.record_game {
+            let current_gp = st.game_capture.as_ref().map(|h| h.pid());
+            if current_gp != assignment.game_pid {
+                if let Some(old) = st.game_capture.take() {
+                    dropped_handles.push(old);
+                }
+                st.game_capture = new_game_handle;
+            } else if let Some(unused) = new_game_handle {
+                dropped_handles.push(unused);
+            }
+        } else {
+            if let Some(old) = st.game_capture.take() {
+                dropped_handles.push(old);
+            }
+            if let Some(unused) = new_game_handle {
+                dropped_handles.push(unused);
+            }
+        }
+
+        for (idx, pids) in assignment.app_pids.iter().enumerate() {
+            if let Some(bucket) = st.app_captures.get_mut(idx) {
+                let stale: Vec<u32> = bucket
+                    .keys()
+                    .copied()
+                    .filter(|pid| !pids.contains(pid))
+                    .collect();
+                for pid in stale {
+                    if let Some(old) = bucket.remove(&pid) {
+                        dropped_handles.push(old);
+                    }
+                }
+            }
+        }
+        for (idx, pid, handle) in new_app_handles {
+            if let Some(bucket) = st.app_captures.get_mut(idx) {
+                if let Some(old) = bucket.insert(pid, handle) {
+                    dropped_handles.push(old);
+                }
+            } else {
+                dropped_handles.push(handle);
+            }
+        }
+
+        if cfg.record_desktop {
+            let stale: Vec<u32> = st
+                .desktop_captures
+                .keys()
+                .copied()
+                .filter(|pid| !assignment.desktop_pids.contains(pid))
+                .collect();
+            for pid in stale {
+                if let Some(old) = st.desktop_captures.remove(&pid) {
+                    dropped_handles.push(old);
+                }
+            }
+            for (pid, handle) in new_desktop_handles {
+                if let Some(old) = st.desktop_captures.insert(pid, handle) {
+                    dropped_handles.push(old);
+                }
+            }
+        } else {
+            for (_, old) in st.desktop_captures.drain() {
+                dropped_handles.push(old);
+            }
+            for (_, unused) in new_desktop_handles {
+                dropped_handles.push(unused);
+            }
+        }
+
+        st.last_split_assignment = assignment;
+    }
+
+    // Drop and join stopped WASAPI capture threads completely outside `captures.lock()`.
+    drop(dropped_handles);
 }
 
 /// Manages 1..=8 independent AAC encoders matching the configured track titles.

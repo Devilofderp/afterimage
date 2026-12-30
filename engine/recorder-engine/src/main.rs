@@ -9,9 +9,9 @@ use recorder_capture::{
     OnScreenKeyboardWindow, RawInputKeyTracker,
 };
 use recorder_core::{
-    clips_dir, default_database_path, default_thumbnails_dir, enumerate_monitors,
-    enumerate_windows, format_clip_filename, migrate_legacy_data_dir_if_needed, sessions_dir,
-    KeyboardOverlayStyle, RecorderConfig,
+    clips_dir, default_database_path, default_engine_log_path, default_thumbnails_dir,
+    enumerate_monitors, enumerate_windows, format_clip_filename, migrate_legacy_data_dir_if_needed,
+    sessions_dir, KeyboardOverlayStyle, RecorderConfig,
 };
 use recorder_engine::{
     enforce_storage_cleanup, ensure_storage_writable, is_start_with_windows_enabled,
@@ -37,12 +37,60 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::HSTRING;
 
+const ENGINE_LOG_MAX_STARTUP_BYTES: u64 = 5 * 1024 * 1024;
+
+struct SharedLogFile(Arc<Mutex<std::fs::File>>);
+
+impl std::io::Write for SharedLogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut f = self.0.lock();
+        f.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut f = self.0.lock();
+        f.flush()
+    }
+}
+
+fn open_bounded_engine_log(path: &Path, max_startup_bytes: u64) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let truncate = std::fs::metadata(path)
+        .map(|m| m.len() > max_startup_bytes)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    opts.open(path)
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    let log_path = default_engine_log_path();
+    match open_bounded_engine_log(&log_path, ENGINE_LOG_MAX_STARTUP_BYTES) {
+        Ok(file) => {
+            let shared = Arc::new(Mutex::new(file));
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(move || SharedLogFile(Arc::clone(&shared)))
+                .try_init();
+            tracing::info!("=== Afterimage engine started (log={}) ===", log_path.display());
+        }
+        Err(_) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .try_init();
+        }
+    }
 }
 
 struct ClipCompletedMsg {
@@ -1121,5 +1169,39 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn engine_log_truncates_on_startup_only_when_above_limit() {
+        use std::io::Write;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("afterimage_log_test_{}", nanos));
+        let log_path = tmp_dir.join("engine.log");
+
+        // Small file <= limit should append cleanly.
+        {
+            let mut f = open_bounded_engine_log(&log_path, 1024).unwrap();
+            writeln!(f, "line1").unwrap();
+        }
+        {
+            let mut f = open_bounded_engine_log(&log_path, 1024).unwrap();
+            writeln!(f, "line2").unwrap();
+        }
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("line1") && content.contains("line2"));
+
+        // Oversized file > limit should truncate on startup.
+        std::fs::write(&log_path, vec![b'X'; 2048]).unwrap();
+        {
+            let mut f = open_bounded_engine_log(&log_path, 1024).unwrap();
+            writeln!(f, "fresh").unwrap();
+        }
+        let after = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(after.trim(), "fresh");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

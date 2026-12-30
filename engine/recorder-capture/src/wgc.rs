@@ -162,10 +162,23 @@ fn create_dedicated_wgc_device(
         .cast()
         .context("Failed to cast dedicated WGC ID3D11Device to IDXGIDevice")?;
     unsafe {
+        let mut granted: Option<i32> = None;
+        let mut last_err = None;
         for prio in [7i32, 5, 2] {
-            if wgc_dxgi.SetGPUThreadPriority(prio).is_ok() {
-                break;
+            match wgc_dxgi.SetGPUThreadPriority(prio) {
+                Ok(()) => {
+                    granted = Some(prio);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
             }
+        }
+        match granted {
+            Some(p) => tracing::info!("Dedicated WGC D3D11 SetGPUThreadPriority({}) succeeded", p),
+            None => tracing::info!(
+                "Dedicated WGC D3D11 SetGPUThreadPriority unavailable (non-elevated): {:?}",
+                last_err
+            ),
         }
     }
     let inspectable = unsafe {

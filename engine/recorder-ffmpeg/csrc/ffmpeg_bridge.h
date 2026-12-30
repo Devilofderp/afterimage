@@ -36,6 +36,7 @@ typedef struct FfEncoderConfig {
     uint32_t qp_or_cq;            /* CQP QP or CQ-VBR CQ */
     uint32_t target_bitrate_kbps; /* VBR/CBR target */
     uint32_t max_bitrate_kbps;    /* VBR/CQ-VBR peak (0 = unlimited) */
+    int32_t prefer_bgra_input;    /* 1 = prefer D3D11 BGRA direct input for NVENC silicon CSC */
 } FfEncoderConfig;
 
 typedef struct FfPacketMeta {
@@ -87,6 +88,9 @@ FfEncoder *ff_encoder_open(
     size_t err_buf_len
 );
 void ff_encoder_destroy(FfEncoder *enc);
+
+/* Returns 1 if the opened encoder's D3D11 surfaces are BGRA (DXGI_FORMAT_B8G8R8A8_UNORM), 0 for NV12. */
+int32_t ff_encoder_uses_bgra_input(const FfEncoder *enc);
 
 /* Acquires a pooled D3D11 NV12 frame texture for zero-copy VideoProcessorBlt output. */
 FfHwFrame *ff_encoder_acquire_frame(
