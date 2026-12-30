@@ -13,9 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 use windows_core::PCWSTR;
 
@@ -33,6 +33,8 @@ const CMD_CLIP_120: usize = 1013;
 const CMD_CLIP_300: usize = 1014;
 const CMD_TOGGLE_DESKTOP: usize = 1020;
 const CMD_TOGGLE_OVERLAYS: usize = 1021;
+const CMD_TOGGLE_KB_OVERLAY: usize = 1022;
+const CMD_TOGGLE_KB_ON_SCREEN: usize = 1023;
 const CMD_EXIT_APP: usize = 1099;
 
 #[derive(Debug, Clone)]
@@ -42,6 +44,8 @@ pub enum TrayCommand {
     SaveClip(u32),
     ToggleDesktopMode,
     ToggleOverlays,
+    ToggleKeyboardOverlay,
+    ToggleKeyboardOnScreen,
     ExitApp,
 }
 
@@ -53,13 +57,15 @@ pub enum TrayIconState {
     Clipping,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TrayVisualState {
     pub is_recording: bool,
     pub icon_state: TrayIconState,
     pub tooltip: String,
     pub desktop_fallback_enabled: bool,
     pub include_overlays: bool,
+    pub kb_overlay_enabled: bool,
+    pub kb_show_on_screen: bool,
 }
 
 struct SharedTrayState {
@@ -179,16 +185,19 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         .map(|s| s.visual.lock().clone())
         .unwrap_or_default();
 
-    let add_item = |id: usize, label: &str, checked: Option<bool>| {
+    let add_item = |id: usize, label: &str, checked: Option<bool>, enabled: bool| {
         let wide = to_wide_null(label);
         let mut flags = MF_STRING;
         if let Some(c) = checked {
             flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
         }
+        if !enabled {
+            flags |= MF_GRAYED;
+        }
         let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
     };
 
-    add_item(CMD_OPEN_UI, "Open Afterimage", None);
+    add_item(CMD_OPEN_UI, "Open Afterimage", None, true);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add_item(
         CMD_TOGGLE_RECORD,
@@ -198,25 +207,40 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
             "Start Desktop Recording"
         },
         None,
+        true,
     );
-    add_item(CMD_CLIP_15, "Save Clip (15s)", None);
-    add_item(CMD_CLIP_30, "Save Clip (30s)", None);
-    add_item(CMD_CLIP_60, "Save Clip (1m)", None);
-    add_item(CMD_CLIP_120, "Save Clip (2m)", None);
-    add_item(CMD_CLIP_300, "Save Clip (5m)", None);
+    add_item(CMD_CLIP_15, "Save Clip (15s)", None, true);
+    add_item(CMD_CLIP_30, "Save Clip (30s)", None, true);
+    add_item(CMD_CLIP_60, "Save Clip (1m)", None, true);
+    add_item(CMD_CLIP_120, "Save Clip (2m)", None, true);
+    add_item(CMD_CLIP_300, "Save Clip (5m)", None, true);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add_item(
         CMD_TOGGLE_DESKTOP,
         "Auto Desktop Fallback",
         Some(vis.desktop_fallback_enabled),
+        true,
     );
     add_item(
         CMD_TOGGLE_OVERLAYS,
         "Include Third-Party Overlays",
         Some(vis.include_overlays),
+        true,
+    );
+    add_item(
+        CMD_TOGGLE_KB_OVERLAY,
+        "Keyboard & Mouse Overlay",
+        Some(vis.kb_overlay_enabled),
+        true,
+    );
+    add_item(
+        CMD_TOGGLE_KB_ON_SCREEN,
+        "    Show Overlay in Game",
+        Some(vis.kb_overlay_enabled && vis.kb_show_on_screen),
+        vis.kb_overlay_enabled,
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add_item(CMD_EXIT_APP, "Exit Afterimage", None);
+    add_item(CMD_EXIT_APP, "Exit Afterimage", None, true);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -287,6 +311,8 @@ unsafe extern "system" fn tray_wnd_proc(
                 CMD_CLIP_300 => Some(TrayCommand::SaveClip(300)),
                 CMD_TOGGLE_DESKTOP => Some(TrayCommand::ToggleDesktopMode),
                 CMD_TOGGLE_OVERLAYS => Some(TrayCommand::ToggleOverlays),
+                CMD_TOGGLE_KB_OVERLAY => Some(TrayCommand::ToggleKeyboardOverlay),
+                CMD_TOGGLE_KB_ON_SCREEN => Some(TrayCommand::ToggleKeyboardOnScreen),
                 CMD_EXIT_APP => Some(TrayCommand::ExitApp),
                 _ => None,
             };
@@ -330,6 +356,8 @@ impl TrayController {
                     tooltip: "Afterimage — Ready".to_string(),
                     desktop_fallback_enabled: false,
                     include_overlays: false,
+                    kb_overlay_enabled: false,
+                    kb_show_on_screen: false,
                 }),
                 balloon: Mutex::new(None),
                 tx: Mutex::new(None),

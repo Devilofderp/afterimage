@@ -13,10 +13,10 @@ pub use d3d11::{compute_letterbox_rect, enumerate_gpu_adapters, GpuContext, GpuS
 pub use dxgi_dupl::{DxgiDuplSession, DxgiGpuFrame};
 pub use keyboard_overlay::{
     current_pressed_key_mask, overlay_canvas_dimensions, render_keyboard_overlay_bgra,
-    set_synthetic_key_mask_for_test, GpuOverlayCompositor, OnScreenKeyboardWindow,
-    RawInputKeyTracker, KEY_BIT_A, KEY_BIT_CTRL, KEY_BIT_D, KEY_BIT_E, KEY_BIT_F, KEY_BIT_LMB,
-    KEY_BIT_MMB, KEY_BIT_Q, KEY_BIT_R, KEY_BIT_RMB, KEY_BIT_S, KEY_BIT_SHIFT, KEY_BIT_SPACE,
-    KEY_BIT_TAB, KEY_BIT_W,
+    set_synthetic_key_mask_for_test, should_burn_in_overlay, should_show_on_screen_overlay,
+    GpuOverlayCompositor, OnScreenKeyboardWindow, RawInputKeyTracker, KEY_BIT_A, KEY_BIT_CTRL,
+    KEY_BIT_D, KEY_BIT_E, KEY_BIT_F, KEY_BIT_LMB, KEY_BIT_MMB, KEY_BIT_Q, KEY_BIT_R, KEY_BIT_RMB,
+    KEY_BIT_S, KEY_BIT_SHIFT, KEY_BIT_SPACE, KEY_BIT_TAB, KEY_BIT_W,
 };
 pub use async_encoder::{AsyncVideoEncoder, ASYNC_ENCODER_QUEUE_CAPACITY};
 pub use async_muxer::{

@@ -4,7 +4,9 @@ use crate::async_muxer::{
 };
 pub use crate::async_muxer::CompletedSegment;
 use crate::d3d11::{GpuContext, GpuScaler};
-use crate::keyboard_overlay::{current_pressed_key_mask, GpuOverlayCompositor};
+use crate::keyboard_overlay::{
+    current_pressed_key_mask, should_burn_in_overlay, GpuOverlayCompositor,
+};
 use crate::metrics::{MetricsTracker, SessionMetricsReport, TickStageBreakdown};
 use crate::source::{ActiveSource, CaptureSourceSpec};
 use crate::wgc::WgcSessionDiagnostics;
@@ -511,6 +513,14 @@ impl CapturePipeline {
     }
 
     pub fn set_keyboard_overlay_config(&mut self, cfg: KeyboardOverlayConfig) {
+        if cfg.burn_into_recording && self.overlay_compositor.is_none() {
+            self.overlay_compositor = GpuOverlayCompositor::new(
+                &self.gpu,
+                self.video_cfg.width,
+                self.video_cfg.height,
+            )
+            .ok();
+        }
         self.keyboard_overlay_cfg = cfg;
     }
 
@@ -738,8 +748,8 @@ impl CapturePipeline {
 
         let t_scale = Instant::now();
         let handoff_slot = self.video_encoder.acquire_handoff_slot()?;
-        let should_burn_keys = self.keyboard_overlay_cfg.burn_into_recording
-            && (!self.keyboard_overlay_cfg.disable_in_desktop_mode || self.active_source_is_game);
+        let should_burn_keys =
+            should_burn_in_overlay(&self.keyboard_overlay_cfg, self.active_source_is_game);
 
         if should_burn_keys {
             if self.overlay_compositor.is_none() {
@@ -1555,5 +1565,256 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn async_pipeline_burns_keyboard_overlay_when_master_enabled_and_hides_when_off() {
+        use crate::keyboard_overlay::{
+            set_synthetic_key_mask_for_test, KEY_BIT_D, KEY_BIT_LMB, KEY_BIT_W,
+        };
+        use crate::wgc::ensure_winrt_initialized;
+        use recorder_core::{CaptureMethod, KeyboardOverlayStyle, OverlayIncludeStrategy};
+        use recorder_ffmpeg::generate_thumbnail_bmp_at_fraction;
+        use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+        use std::sync::Arc;
+        use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+            PAINTSTRUCT,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+            PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow,
+            TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_CLOSE,
+            WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+            WS_VISIBLE,
+        };
+        use windows_core::PCWSTR;
+
+        ensure_winrt_initialized();
+        unsafe extern "system" fn blue_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    // Solid pure blue RGB(20, 40, 220) -> COLORREF 0x00BBGGRR
+                    let brush = CreateSolidBrush(COLORREF(0x00DC_2814));
+                    FillRect(hdc, &rc, brush);
+                    let _ = DeleteObject(brush.into());
+                    let _ = EndPaint(hwnd, &mut ps);
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let ready = Arc::new(AtomicIsize::new(0));
+        let ready_bg = Arc::clone(&ready);
+        let wnd_thread = std::thread::spawn(move || unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            let cls: Vec<u16> = "AfterimageKbBurnInTestWnd\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(blue_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let title: Vec<u16> = "Afterimage KB Overlay Burn-In Test\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP | WS_VISIBLE,
+                160,
+                120,
+                640,
+                360,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            ready_bg.store(hwnd.0 as isize, Ordering::Release);
+            let mut msg = MSG::default();
+            while !stop_bg.load(Ordering::Acquire) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        stop_bg.store(true, Ordering::Release);
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+
+        while ready.load(Ordering::Acquire) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let hwnd_raw = ready.load(Ordering::Acquire);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "afterimage_kb_burnin_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mkv_on = tmp_dir.join("kb_on.mkv");
+        let mkv_off = tmp_dir.join("kb_off.mkv");
+        let bmp_on = tmp_dir.join("kb_on.bmp");
+        let bmp_off = tmp_dir.join("kb_off.bmp");
+
+        let spec = CaptureSourceSpec::Window {
+            hwnd_raw,
+            label: "KbTestGame".to_string(),
+            include_overlays: false,
+            strategy: OverlayIncludeStrategy::Auto,
+        };
+        let vcfg = VideoQualityConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            codec: VideoCodec::Hevc,
+            encoder_backend: EncoderBackend::Auto,
+            rate_control: RateControl::Cqp { qp: 18 },
+            capture_method: CaptureMethod::Wgc,
+            capture_cursor: false,
+            keyframe_interval_secs: 1,
+            ..Default::default()
+        };
+
+        set_synthetic_key_mask_for_test(KEY_BIT_W | KEY_BIT_D | KEY_BIT_LMB);
+
+        // 1) Master ON: overlay MUST visibly burn into bottom-left region of recorded frame.
+        {
+            let mut pipe =
+                CapturePipeline::start(vcfg.clone(), &spec, &mkv_on, true, Duration::from_secs(3))
+                    .unwrap();
+            pipe.set_active_source_is_game(true);
+            pipe.set_keyboard_overlay_config(KeyboardOverlayConfig {
+                burn_into_recording: true,
+                show_on_screen: false,
+                disable_in_desktop_mode: true,
+                style: KeyboardOverlayStyle::ObsidianCrimson,
+                position_x_pct: 0.03,
+                position_y_pct: 0.72,
+                scale: 1.0,
+                opacity: 0.95,
+            });
+            pipe.record_for(Duration::from_millis(400)).unwrap();
+            let summary = pipe.finish().unwrap();
+            assert!(
+                summary.metrics.dropped_frames <= 1,
+                "Expected <= 1 dropped startup frame in debug build, got {}",
+                summary.metrics.dropped_frames
+            );
+        }
+
+        // 2) Master OFF (even with show_on_screen=true): overlay MUST NOT burn into recorded frame.
+        {
+            let mut pipe =
+                CapturePipeline::start(vcfg, &spec, &mkv_off, true, Duration::from_secs(3))
+                    .unwrap();
+            pipe.set_active_source_is_game(true);
+            pipe.set_keyboard_overlay_config(KeyboardOverlayConfig {
+                burn_into_recording: false,
+                show_on_screen: true,
+                disable_in_desktop_mode: false,
+                style: KeyboardOverlayStyle::ObsidianCrimson,
+                position_x_pct: 0.03,
+                position_y_pct: 0.72,
+                scale: 1.0,
+                opacity: 0.95,
+            });
+            pipe.record_for(Duration::from_millis(400)).unwrap();
+            let _ = pipe.finish().unwrap();
+        }
+
+        set_synthetic_key_mask_for_test(0);
+        stop.store(true, Ordering::Release);
+        let _ = wnd_thread.join();
+
+        generate_thumbnail_bmp_at_fraction(&mkv_on, &bmp_on, 320, 180, 0.5, 0.0).unwrap();
+        generate_thumbnail_bmp_at_fraction(&mkv_off, &bmp_off, 320, 180, 0.5, 0.0).unwrap();
+
+        let count_crimson_and_dark_in_overlay_roi = |bmp_path: &Path| -> (usize, usize) {
+            let bytes = std::fs::read(bmp_path).unwrap();
+            let w = 320usize;
+            let mut crimson = 0usize;
+            let mut non_blue = 0usize;
+            // Bottom-left quadrant where overlay sits (x: 8..130, y: 120..176).
+            for y in 120..176 {
+                for x in 8..130 {
+                    let off = 54 + y * (w * 3) + x * 3;
+                    let b = bytes[off];
+                    let _g = bytes[off + 1];
+                    let r = bytes[off + 2];
+                    if r > 150 && b < 90 {
+                        crimson += 1;
+                    }
+                    if b < 120 {
+                        non_blue += 1;
+                    }
+                }
+            }
+            (crimson, non_blue)
+        };
+
+        let (on_crimson, on_non_blue) = count_crimson_and_dark_in_overlay_roi(&bmp_on);
+        let (off_crimson, off_non_blue) = count_crimson_and_dark_in_overlay_roi(&bmp_off);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert!(
+            on_crimson >= 25 && on_non_blue >= 400,
+            "Expected visible Keyboard & Mouse overlay with crimson pressed keys when Master ON, got crimson={} non_blue={}",
+            on_crimson,
+            on_non_blue
+        );
+        assert_eq!(
+            off_crimson, 0,
+            "Expected 0 crimson overlay pixels when Master OFF, got {}",
+            off_crimson
+        );
+        assert!(
+            off_non_blue < 40,
+            "Expected pure blue frame when Master OFF, got non_blue={}",
+            off_non_blue
+        );
     }
 }

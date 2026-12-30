@@ -540,13 +540,18 @@
                     <StackPanel>
                         <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
                             <StackPanel>
-                                <TextBlock Text="Anti-Cheat-Safe Raw Input Keyboard Overlay (Never Logs or Saves Keys)" FontSize="14.5" FontWeight="Bold" Margin="0,0,0,12" />
-                                <CheckBox x:Name="KbShowOnScreenCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
-                                          Content="Show on screen (excluded from capture so it never doubles)" />
-                                <CheckBox x:Name="KbBurnInCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
-                                          Content="Burn into recording (drawn directly in the GPU pipeline)" />
-                                <CheckBox x:Name="KbHideDesktopCheck" Style="{StaticResource SwitchCheckBoxStyle}"
-                                          Content="Hide automatically during desktop mode (protects typed passwords)" />
+                                <TextBlock Text="Anti-Cheat-Safe Raw Input Keyboard &amp; Mouse Overlay (Never Logs or Saves Keys)" FontSize="14.5" FontWeight="Bold" Margin="0,0,0,12" />
+                                <CheckBox x:Name="KbEnableMasterCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
+                                          Content="Enable Keyboard &amp; Mouse Overlay (burns into recordings)"
+                                          Checked="KbEnableMasterCheck_Changed" Unchecked="KbEnableMasterCheck_Changed" />
+                                <StackPanel x:Name="KbSubOptionsPanel" Margin="28,2,0,0">
+                                    <CheckBox x:Name="KbShowOnScreenCheck" Style="{StaticResource SwitchCheckBoxStyle}" Margin="0,0,0,10"
+                                              IsEnabled="{Binding IsChecked, ElementName=KbEnableMasterCheck}"
+                                              Content="Show in game on screen (excluded from capture so it never doubles)" />
+                                    <CheckBox x:Name="KbHideDesktopCheck" Style="{StaticResource SwitchCheckBoxStyle}"
+                                              IsEnabled="{Binding IsChecked, ElementName=KbEnableMasterCheck}"
+                                              Content="Hide automatically during desktop capture (protects typed passwords)" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 

@@ -900,9 +900,14 @@ fn main() -> Result<()> {
     let mut auto = AutoRecorder::new(cfg, db);
     let mut last_hud_key_mask = u64::MAX;
     let mut last_hud_game_active = false;
+    let mut last_hud_master = false;
     let mut last_hud_show = false;
     let mut last_hud_style = auto.config().keyboard_overlay.style;
     let mut last_hud_disable_desk = auto.config().keyboard_overlay.disable_in_desktop_mode;
+    let mut last_hud_pos_x = auto.config().keyboard_overlay.position_x_pct.to_bits();
+    let mut last_hud_pos_y = auto.config().keyboard_overlay.position_y_pct.to_bits();
+    let mut last_hud_scale = auto.config().keyboard_overlay.scale.to_bits();
+    let mut last_hud_opacity = auto.config().keyboard_overlay.opacity.to_bits();
     let (clip_done_tx, clip_done_rx): (Sender<ClipCompletedMsg>, Receiver<ClipCompletedMsg>) =
         mpsc::channel();
     let (thumb_done_tx, thumb_done_rx): (Sender<(PathBuf, PathBuf)>, Receiver<(PathBuf, PathBuf)>) =
@@ -919,8 +924,7 @@ fn main() -> Result<()> {
 
     let mut should_exit = false;
     let mut last_status_pub = Instant::now() - Duration::from_secs(1);
-    let mut last_tray_icon = TrayIconState::Idle;
-    let mut last_tray_tooltip = String::new();
+    let mut last_tray_state: Option<TrayVisualState> = None;
     let mut clip_flash_until: Option<Instant> = None;
 
     while !should_exit {
@@ -1020,6 +1024,20 @@ fn main() -> Result<()> {
                     let _ = c.save_default();
                     auto.update_config(c);
                 }
+                TrayCommand::ToggleKeyboardOverlay => {
+                    let mut c = auto.config().clone();
+                    c.keyboard_overlay.burn_into_recording = !c.keyboard_overlay.burn_into_recording;
+                    let _ = c.save_default();
+                    auto.update_config(c);
+                }
+                TrayCommand::ToggleKeyboardOnScreen => {
+                    let mut c = auto.config().clone();
+                    if c.keyboard_overlay.burn_into_recording {
+                        c.keyboard_overlay.show_on_screen = !c.keyboard_overlay.show_on_screen;
+                        let _ = c.save_default();
+                        auto.update_config(c);
+                    }
+                }
                 TrayCommand::ExitApp => {
                     signal_desktop_app_shutdown();
                     should_exit = true;
@@ -1050,17 +1068,31 @@ fn main() -> Result<()> {
             let kcfg = &auto.config().keyboard_overlay;
             let key_mask = current_pressed_key_mask();
             let is_game = matches!(auto.current_target(), recorder_engine::DesiredTarget::Game(_));
+            let pos_x = kcfg.position_x_pct.to_bits();
+            let pos_y = kcfg.position_y_pct.to_bits();
+            let scale = kcfg.scale.to_bits();
+            let opacity = kcfg.opacity.to_bits();
             if key_mask != last_hud_key_mask
                 || is_game != last_hud_game_active
+                || kcfg.burn_into_recording != last_hud_master
                 || kcfg.show_on_screen != last_hud_show
                 || kcfg.style != last_hud_style
                 || kcfg.disable_in_desktop_mode != last_hud_disable_desk
+                || pos_x != last_hud_pos_x
+                || pos_y != last_hud_pos_y
+                || scale != last_hud_scale
+                || opacity != last_hud_opacity
             {
                 last_hud_key_mask = key_mask;
                 last_hud_game_active = is_game;
+                last_hud_master = kcfg.burn_into_recording;
                 last_hud_show = kcfg.show_on_screen;
                 last_hud_style = kcfg.style;
                 last_hud_disable_desk = kcfg.disable_in_desktop_mode;
+                last_hud_pos_x = pos_x;
+                last_hud_pos_y = pos_y;
+                last_hud_scale = scale;
+                last_hud_opacity = opacity;
                 keyboard_hud.update(kcfg, is_game);
             }
         }
@@ -1094,16 +1126,18 @@ fn main() -> Result<()> {
             } else {
                 "Afterimage — Ready".to_string()
             };
-            if icon_state != last_tray_icon || tooltip != last_tray_tooltip {
-                last_tray_icon = icon_state;
-                last_tray_tooltip = tooltip.clone();
-                tray.update_state(TrayVisualState {
-                    is_recording: is_rec,
-                    icon_state,
-                    tooltip,
-                    desktop_fallback_enabled: snap.desktop_fallback_enabled,
-                    include_overlays: snap.include_third_party_overlays,
-                });
+            let next_tray_state = TrayVisualState {
+                is_recording: is_rec,
+                icon_state,
+                tooltip,
+                desktop_fallback_enabled: snap.desktop_fallback_enabled,
+                include_overlays: snap.include_third_party_overlays,
+                kb_overlay_enabled: snap.keyboard_burn_in,
+                kb_show_on_screen: snap.keyboard_on_screen,
+            };
+            if last_tray_state.as_ref() != Some(&next_tray_state) {
+                tray.update_state(next_tray_state.clone());
+                last_tray_state = Some(next_tray_state);
             }
             *fast_status.lock() = serde_json::to_value(snap).ok();
         }

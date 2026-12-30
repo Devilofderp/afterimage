@@ -298,10 +298,11 @@ public partial class SettingsView : UserControl
             _neverList.Clear();
             foreach (var n in c.Detection.NeverRecord) _neverList.Add(n);
 
-            // Keyboard Overlay
+            // Keyboard Overlay (Master switch -> BurnIntoRecording; sub-toggles preserved when Master OFF)
+            KbEnableMasterCheck.IsChecked = c.KeyboardOverlay.BurnIntoRecording;
             KbShowOnScreenCheck.IsChecked = c.KeyboardOverlay.ShowOnScreen;
-            KbBurnInCheck.IsChecked = c.KeyboardOverlay.BurnIntoRecording;
             KbHideDesktopCheck.IsChecked = c.KeyboardOverlay.DisableInDesktopMode;
+            UpdateKbSubToggleStates();
             StyleObsidianRadio.IsChecked = c.KeyboardOverlay.Style == "obsidian_crimson";
             StyleGlassRadio.IsChecked = c.KeyboardOverlay.Style == "minimal_glass";
             StyleCompactRadio.IsChecked = c.KeyboardOverlay.Style == "compact_keys";
@@ -442,9 +443,9 @@ public partial class SettingsView : UserControl
         c.Detection.AlwaysRecord = _alwaysList.ToList();
         c.Detection.NeverRecord = _neverList.ToList();
 
-        // Keyboard Overlay
+        // Keyboard Overlay (Master ON/OFF -> BurnIntoRecording; preserve sub-toggle selections)
+        c.KeyboardOverlay.BurnIntoRecording = KbEnableMasterCheck.IsChecked == true;
         c.KeyboardOverlay.ShowOnScreen = KbShowOnScreenCheck.IsChecked == true;
-        c.KeyboardOverlay.BurnIntoRecording = KbBurnInCheck.IsChecked == true;
         c.KeyboardOverlay.DisableInDesktopMode = KbHideDesktopCheck.IsChecked == true;
         c.KeyboardOverlay.Style = StyleGlassRadio.IsChecked == true
             ? "minimal_glass"
@@ -557,6 +558,15 @@ public partial class SettingsView : UserControl
         if (DesktopGainText != null && DesktopGainSlider != null)
             DesktopGainText.Text = $"{DesktopGainSlider.Value * 100:F0}%";
     }
+
+    private void UpdateKbSubToggleStates()
+    {
+        if (KbSubOptionsPanel == null || KbEnableMasterCheck == null) return;
+        bool masterOn = KeyboardOverlayPolicy.AreSubOptionsEnabled(KbEnableMasterCheck.IsChecked == true);
+        KbSubOptionsPanel.Opacity = masterOn ? 1.0 : 0.48;
+    }
+
+    private void KbEnableMasterCheck_Changed(object sender, RoutedEventArgs e) => UpdateKbSubToggleStates();
 
     private void UpdateKbLabels()
     {

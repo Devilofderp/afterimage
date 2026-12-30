@@ -570,6 +570,22 @@ struct SharedHudState {
 
 static SHARED_HUD: OnceLock<Arc<Mutex<SharedHudState>>> = OnceLock::new();
 
+/// Returns true when the Keyboard & Mouse overlay should be burned into recorded frames.
+/// Master switch (`burn_into_recording`) gates all overlay output; `disable_in_desktop_mode`
+/// hides it automatically during desktop capture to protect typed passwords.
+#[inline]
+pub fn should_burn_in_overlay(cfg: &KeyboardOverlayConfig, is_game_active: bool) -> bool {
+    cfg.burn_into_recording && (!cfg.disable_in_desktop_mode || is_game_active)
+}
+
+/// Returns true when the click-through on-screen overlay (`WDA_EXCLUDEFROMCAPTURE`) should be shown.
+/// Master switch (`burn_into_recording`) OFF always hides the on-screen overlay while preserving
+/// the user's `show_on_screen` and `disable_in_desktop_mode` sub-toggle choices.
+#[inline]
+pub fn should_show_on_screen_overlay(cfg: &KeyboardOverlayConfig, is_game_active: bool) -> bool {
+    cfg.burn_into_recording && cfg.show_on_screen && (!cfg.disable_in_desktop_mode || is_game_active)
+}
+
 unsafe fn update_layered_hud(hwnd: HWND) {
     let Some(shared) = SHARED_HUD.get() else {
         return;
@@ -579,7 +595,7 @@ unsafe fn update_layered_hud(hwnd: HWND) {
         (st.cfg.clone(), st.is_game_active)
     };
 
-    let visible = cfg.show_on_screen && (!cfg.disable_in_desktop_mode || is_game_active);
+    let visible = should_show_on_screen_overlay(&cfg, is_game_active);
     if !visible {
         let _ = ShowWindow(hwnd, SW_HIDE);
         return;
@@ -1096,5 +1112,40 @@ mod tests {
                 style
             );
         }
+    }
+
+    #[test]
+    fn master_switch_gates_both_burn_in_and_on_screen_visibility() {
+        let mut cfg = KeyboardOverlayConfig {
+            burn_into_recording: false, // Master OFF
+            show_on_screen: true,       // Sub-toggle preserved ON
+            disable_in_desktop_mode: false,
+            ..Default::default()
+        };
+
+        // Master OFF suppresses BOTH burn-in and on-screen visibility regardless of sub-toggles or source.
+        assert!(!should_burn_in_overlay(&cfg, true));
+        assert!(!should_burn_in_overlay(&cfg, false));
+        assert!(!should_show_on_screen_overlay(&cfg, true));
+        assert!(!should_show_on_screen_overlay(&cfg, false));
+
+        // Master ON enables burn-in and honors show_on_screen + disable_in_desktop_mode.
+        cfg.burn_into_recording = true;
+        cfg.disable_in_desktop_mode = true;
+        assert!(should_burn_in_overlay(&cfg, true));
+        assert!(!should_burn_in_overlay(&cfg, false));
+        assert!(should_show_on_screen_overlay(&cfg, true));
+        assert!(!should_show_on_screen_overlay(&cfg, false));
+
+        // With show_on_screen OFF and Master ON: burns into recording, does not show on screen.
+        cfg.show_on_screen = false;
+        assert!(should_burn_in_overlay(&cfg, true));
+        assert!(!should_show_on_screen_overlay(&cfg, true));
+
+        // With disable_in_desktop_mode OFF and Master ON: active on both game and desktop.
+        cfg.disable_in_desktop_mode = false;
+        cfg.show_on_screen = true;
+        assert!(should_burn_in_overlay(&cfg, false));
+        assert!(should_show_on_screen_overlay(&cfg, false));
     }
 }
