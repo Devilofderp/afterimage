@@ -95,9 +95,11 @@
                                     BorderThickness="1" CornerRadius="6" ClipToBounds="True">
                                 <StackPanel>
                                     <!-- 16:9 Thumbnail -->
-                                    <Grid Height="136" Background="#07080B" Cursor="Hand"
+                                    <Grid Height="136" Background="#07080B" Cursor="Hand" ClipToBounds="True"
                                           MouseLeftButtonUp="Card_OpenViewer">
-                                        <Image Source="{Binding ThumbnailImage}" Stretch="UniformToFill" />
+                                        <Image Source="{Binding ThumbnailImage}" Stretch="UniformToFill"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               RenderOptions.BitmapScalingMode="HighQuality" />
                                         <TextBlock Text="VIDEO" FontSize="11" FontWeight="SemiBold"
                                                    Foreground="#282E3E" HorizontalAlignment="Center" VerticalAlignment="Center">
                                             <TextBlock.Style>

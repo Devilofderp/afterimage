@@ -21,7 +21,8 @@ use recorder_engine::{
     TrayController, TrayIconState, TrayVisualState, MIN_REQUIRED_FREE_BYTES,
 };
 use recorder_ffmpeg::{
-    export_trimmed_mp4, generate_thumbnail_bmp, probe_media_file, FfmpegHwDevice,
+    export_trimmed_mp4, generate_clip_thumbnail_bmp, generate_thumbnail_bmp, probe_media_file,
+    FfmpegHwDevice,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -59,23 +60,38 @@ struct ExportJobState {
     error: Option<String>,
 }
 
-fn hash_path_for_thumb(path: &Path) -> String {
+fn hash_path_for_thumb(path: &Path, kind: RecordingKind) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.to_string_lossy().to_ascii_lowercase().hash(&mut h);
-    format!("thumb_{:016x}.bmp", h.finish())
+    match kind {
+        RecordingKind::Clip => format!("thumb_clip_mid_v2_{:016x}.bmp", h.finish()),
+        RecordingKind::Session => format!("thumb_{:016x}.bmp", h.finish()),
+    }
 }
 
-fn spawn_thumbnail_job(media_path: PathBuf, thumb_dir: PathBuf, tx_done: Sender<(PathBuf, PathBuf)>) {
+fn generate_thumb_for_kind(media_path: &Path, out: &Path, kind: RecordingKind) -> Result<()> {
+    match kind {
+        RecordingKind::Clip => generate_clip_thumbnail_bmp(media_path, out, 320, 180),
+        RecordingKind::Session => generate_thumbnail_bmp(media_path, out, 320, 180),
+    }
+}
+
+fn spawn_thumbnail_job(
+    media_path: PathBuf,
+    kind: RecordingKind,
+    thumb_dir: PathBuf,
+    tx_done: Sender<(PathBuf, PathBuf)>,
+) {
     let _ = std::thread::Builder::new()
         .name("thumb-gen".to_string())
         .spawn(move || {
-            let out = thumb_dir.join(hash_path_for_thumb(&media_path));
+            let out = thumb_dir.join(hash_path_for_thumb(&media_path, kind));
             if out.exists() {
                 let _ = tx_done.send((media_path, out));
                 return;
             }
-            if generate_thumbnail_bmp(&media_path, &out, 320, 180).is_ok() && out.exists() {
+            if generate_thumb_for_kind(&media_path, &out, kind).is_ok() && out.exists() {
                 let _ = tx_done.send((media_path, out));
             }
         });
@@ -297,8 +313,8 @@ fn trigger_save_clip(
                 Ok(info) => {
                     let now = Local::now().to_rfc3339();
                     let thumb_dir = default_thumbnails_dir();
-                    let thumb_out = thumb_dir.join(hash_path_for_thumb(&info.path));
-                    let thumb = if generate_thumbnail_bmp(&info.path, &thumb_out, 320, 180).is_ok()
+                    let thumb_out = thumb_dir.join(hash_path_for_thumb(&info.path, RecordingKind::Clip));
+                    let thumb = if generate_clip_thumbnail_bmp(&info.path, &thumb_out, 320, 180).is_ok()
                     {
                         Some(thumb_out)
                     } else {
@@ -447,14 +463,21 @@ fn handle_ipc_call(
                 Ok(recs) => {
                     let thumb_dir = default_thumbnails_dir();
                     for rec in &recs {
-                        let missing_thumb = rec
-                            .thumbnail_path
-                            .as_ref()
-                            .map(|p| !Path::new(p).exists())
-                            .unwrap_or(true);
-                        if missing_thumb && thumbs_in_flight.insert(rec.file_path.clone()) {
+                        let expected_name = hash_path_for_thumb(Path::new(&rec.file_path), rec.kind);
+                        let needs_thumb = match rec.thumbnail_path.as_ref() {
+                            Some(p) => {
+                                let p_path = Path::new(p);
+                                !p_path.exists()
+                                    || (rec.kind == RecordingKind::Clip
+                                        && p_path.file_name().and_then(|n| n.to_str())
+                                            != Some(expected_name.as_str()))
+                            }
+                            None => true,
+                        };
+                        if needs_thumb && thumbs_in_flight.insert(rec.file_path.clone()) {
                             spawn_thumbnail_job(
                                 PathBuf::from(&rec.file_path),
+                                rec.kind,
                                 thumb_dir.clone(),
                                 thumb_done_tx.clone(),
                             );
@@ -679,8 +702,8 @@ fn handle_ipc_call(
                                         .unwrap_or(0);
                                     let info = probe_media_file(&out_path).ok();
                                     let thumb_dir = default_thumbnails_dir();
-                                    let thumb_out = thumb_dir.join(hash_path_for_thumb(&out_path));
-                                    let thumb = if generate_thumbnail_bmp(&out_path, &thumb_out, 320, 180).is_ok() {
+                                    let thumb_out = thumb_dir.join(hash_path_for_thumb(&out_path, RecordingKind::Clip));
+                                    let thumb = if generate_clip_thumbnail_bmp(&out_path, &thumb_out, 320, 180).is_ok() {
                                         Some(thumb_out)
                                     } else {
                                         None

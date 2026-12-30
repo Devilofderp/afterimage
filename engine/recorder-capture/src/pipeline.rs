@@ -1357,4 +1357,142 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn clip_thumbnail_extracts_midpoint_frame_not_start_frame() {
+        use recorder_ffmpeg::{generate_clip_thumbnail_bmp, generate_thumbnail_bmp_at_fraction};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, ID3D11RenderTargetView, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Ok(gpu) = GpuContext::new() else {
+            return;
+        };
+        let Ok(hw_device) = FfmpegHwDevice::from_d3d11_device(&gpu.device) else {
+            return;
+        };
+
+        let width = 320u32;
+        let height = 180u32;
+        let video_cfg = VideoQualityConfig {
+            width,
+            height,
+            fps: 30,
+            codec: VideoCodec::H264,
+            encoder_backend: EncoderBackend::Auto,
+            rate_control: RateControl::Cqp { qp: 20 },
+            keyframe_interval_secs: 1,
+            ..Default::default()
+        };
+        let Ok(mut enc) = FfmpegHwEncoder::open(&hw_device, &video_cfg) else {
+            return;
+        };
+        let mut scaler = GpuScaler::new(width, height, 30);
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut src_tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            gpu.device
+                .CreateTexture2D(&desc, None, Some(&mut src_tex))
+                .unwrap();
+        }
+        let src_tex = src_tex.unwrap();
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe {
+            gpu.device
+                .CreateRenderTargetView(&src_tex, None, Some(&mut rtv))
+                .unwrap();
+        }
+        let rtv = rtv.unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "afterimage_clip_mid_thumb_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mp4_path = tmp_dir.join("two_color_clip.mp4");
+        let start_bmp = tmp_dir.join("start.bmp");
+        let mid_bmp = tmp_dir.join("midpoint.bmp");
+
+        let mut muxer = enc.open_mp4_muxer(&mp4_path).unwrap();
+        // 3.0s @ 30fps = 90 frames: first 1.2s (frames 0..36) solid BLUE, rest (frames 36..90) solid RED.
+        for f in 0..90i64 {
+            let color = if f < 36 {
+                [0.05f32, 0.15, 0.95, 1.0] // Blue
+            } else {
+                [0.95f32, 0.10, 0.05, 1.0] // Red
+            };
+            {
+                let _lock = hw_device.lock();
+                unsafe {
+                    gpu.context.ClearRenderTargetView(&rtv, &color);
+                }
+            }
+            let gpu_frame = enc.acquire_gpu_frame().unwrap();
+            scaler
+                .scale_to_nv12(
+                    &gpu,
+                    &hw_device,
+                    &src_tex,
+                    None,
+                    gpu_frame.texture(),
+                    gpu_frame.array_index(),
+                )
+                .unwrap();
+            for pkt in &enc.encode_frame(gpu_frame, f, f == 0).unwrap() {
+                muxer.write_packet(pkt, 0).unwrap();
+            }
+        }
+        for pkt in &enc.flush().unwrap() {
+            muxer.write_packet(pkt, 0).unwrap();
+        }
+        muxer.finish().unwrap();
+
+        generate_thumbnail_bmp_at_fraction(&mp4_path, &start_bmp, 64, 36, 0.05, 0.0).unwrap();
+        generate_clip_thumbnail_bmp(&mp4_path, &mid_bmp, 64, 36).unwrap();
+
+        let read_center_bgr = |bmp_path: &Path| -> (u8, u8, u8) {
+            let bytes = std::fs::read(bmp_path).unwrap();
+            assert!(bytes.len() >= 54 + 64 * 36 * 3);
+            let y = 18usize;
+            let x = 32usize;
+            let off = 54 + y * (64 * 3) + x * 3;
+            (bytes[off], bytes[off + 1], bytes[off + 2])
+        };
+
+        let (sb, _sg, sr) = read_center_bgr(&start_bmp);
+        let (mb, _mg, mr) = read_center_bgr(&mid_bmp);
+        assert!(
+            sb > 170 && sr < 70,
+            "Expected start thumbnail to be blue, got BGR=({},{},{})",
+            sb,
+            _sg,
+            sr
+        );
+        assert!(
+            mr > 170 && mb < 70,
+            "Expected clip midpoint (50%) thumbnail to be red, got BGR=({},{},{})",
+            mb,
+            _mg,
+            mr
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

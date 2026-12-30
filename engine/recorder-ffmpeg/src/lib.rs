@@ -955,11 +955,13 @@ pub fn probe_media_file(path: &Path) -> Result<MediaFileInfo> {
     })
 }
 
-pub fn generate_thumbnail_bmp(
+pub fn generate_thumbnail_bmp_at_fraction(
     input_media: &Path,
     output_bmp: &Path,
     width: u32,
     height: u32,
+    seek_fraction: f64,
+    max_seek_secs: f64,
 ) -> Result<()> {
     init_logging_once();
     if let Some(parent) = output_bmp.parent() {
@@ -977,11 +979,13 @@ pub fn generate_thumbnail_bmp(
     let c_out = CString::new(out_str)?;
     let mut err_buf = [0 as c_char; 512];
     let ret = unsafe {
-        ffi::ff_generate_thumbnail_bmp(
+        ffi::ff_generate_thumbnail_bmp_ex(
             c_in.as_ptr(),
             c_out.as_ptr(),
             width,
             height,
+            seek_fraction,
+            max_seek_secs,
             err_buf.as_mut_ptr(),
             err_buf.len(),
         )
@@ -990,6 +994,26 @@ pub fn generate_thumbnail_bmp(
         return Err(anyhow!("{}", read_err_buf(&err_buf)));
     }
     Ok(())
+}
+
+pub fn generate_thumbnail_bmp(
+    input_media: &Path,
+    output_bmp: &Path,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    generate_thumbnail_bmp_at_fraction(input_media, output_bmp, width, height, 1.0 / 6.0, 3.0)
+}
+
+/// Extracts a clip video-frame thumbnail from halfway through the clip (50% of duration),
+/// falling back cleanly to near-start when duration is unknown or very short.
+pub fn generate_clip_thumbnail_bmp(
+    input_media: &Path,
+    output_bmp: &Path,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    generate_thumbnail_bmp_at_fraction(input_media, output_bmp, width, height, 0.5, 0.0)
 }
 
 /// Frame-accurate trim + multi-track audio mix export into a Discord-compatible H.264/AAC MP4 (`+faststart`).

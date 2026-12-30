@@ -252,6 +252,19 @@ int32_t ff_generate_thumbnail_bmp(
     size_t err_buf_len
 );
 
+/* Extracts a scaled BMP thumbnail seeking to `seek_fraction` (0.0..1.0) of duration,
+ * optionally capped at `max_seek_secs` (<= 0.0 means uncapped, e.g. exact 50% midpoint for clips). */
+int32_t ff_generate_thumbnail_bmp_ex(
+    const char *input_path_utf8,
+    const char *output_bmp_utf8,
+    uint32_t thumb_width,
+    uint32_t thumb_height,
+    double seek_fraction,
+    double max_seek_secs,
+    char *err_buf,
+    size_t err_buf_len
+);
+
 typedef void (*FfExportProgressCallback)(float percent, void *user_data);
 
 int32_t ff_export_trimmed_mp4(

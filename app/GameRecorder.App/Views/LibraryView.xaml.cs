@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -11,21 +14,43 @@ namespace GameRecorder.App.Views;
 
 public partial class LibraryView : UserControl
 {
+    private readonly GameArtworkService _artwork = GameArtworkService.Shared;
+    private readonly ConcurrentDictionary<string, (long Ticks, ImageSource Image)> _bitmapCache = new(StringComparer.OrdinalIgnoreCase);
     private EngineClient? _client;
     private List<RecordingEntryDto> _allEntries = new();
+    private List<RecordingCardVm> _visibleCards = new();
     private string _outputFolder = "";
     private bool _suppressFilterEvents;
+    private int _renderGeneration;
 
     public event Action<RecordingEntryDto>? OpenInViewerRequested;
 
-    public sealed class RecordingCardVm
+    public sealed class RecordingCardVm : INotifyPropertyChanged
     {
+        private ImageSource? _thumbnailImage;
+
         public required RecordingEntryDto Entry { get; init; }
         public string DisplayGameName => RecordingOrdering.NormalizeGameName(Entry.GameName);
-        public ImageSource? ThumbnailImage { get; init; }
+        public ImageSource? ThumbnailImage
+        {
+            get => _thumbnailImage;
+            set
+            {
+                if (!ReferenceEquals(_thumbnailImage, value))
+                {
+                    _thumbnailImage = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
         public Brush KindBadgeBrush { get; init; } = Brushes.Crimson;
         public Visibility PinnedVisibility { get; init; } = Visibility.Collapsed;
         public string PinButtonText => Entry.Pinned ? "Unpin" : "Pin";
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 
     public LibraryView()
@@ -91,33 +116,104 @@ public partial class LibraryView : UserControl
 
         var clipBrush = (Brush)FindResource("CrimsonBrush");
         var sessBrush = new SolidColorBrush(Color.FromRgb(45, 56, 78));
+        int gen = Interlocked.Increment(ref _renderGeneration);
 
-        var cards = sorted
-            .Select(e => new RecordingCardVm
+        var gamesToResolve = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cards = new List<RecordingCardVm>(sorted.Count);
+
+        foreach (var e in sorted)
+        {
+            ImageSource? img = null;
+            if (GameArtworkService.ShouldUseGameCoverArtwork(e))
+            {
+                var cachedCover = _artwork.TryGetCachedArtworkPath(e.GameName);
+                if (cachedCover != null)
+                {
+                    img = LoadBitmapCached(cachedCover, decodePixelWidth: 504);
+                }
+                else
+                {
+                    gamesToResolve.Add(e.GameName);
+                }
+            }
+
+            // Clips always use their midpoint video-frame thumbnail; Sessions fall back to video-frame thumbnail until/unless cover resolves.
+            img ??= LoadBitmapCached(e.ValidThumbnailPath, decodePixelWidth: 320);
+
+            cards.Add(new RecordingCardVm
             {
                 Entry = e,
-                ThumbnailImage = LoadBitmapSafe(e.ValidThumbnailPath),
+                ThumbnailImage = img,
                 KindBadgeBrush = e.IsClip ? clipBrush : sessBrush,
                 PinnedVisibility = e.Pinned ? Visibility.Visible : Visibility.Collapsed,
-            })
-            .ToList();
+            });
+        }
 
+        _visibleCards = cards;
         RecordingsList.ItemsSource = cards;
         EmptyStateCard.Visibility = cards.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         CountSummaryText.Text = $"{cards.Count} item{(cards.Count == 1 ? "" : "s")}";
+
+        if (gamesToResolve.Count > 0)
+        {
+            _ = ResolveSessionCoversInBackgroundAsync(gamesToResolve, gen);
+        }
     }
 
-    private static ImageSource? LoadBitmapSafe(string? path)
+    private async Task ResolveSessionCoversInBackgroundAsync(HashSet<string> gameNames, int expectedGeneration)
+    {
+        var tasks = gameNames.Select(async gameName =>
+        {
+            var artPath = await _artwork.ResolveArtworkAsync(gameName).ConfigureAwait(false);
+            if (artPath == null || Volatile.Read(ref _renderGeneration) != expectedGeneration)
+                return;
+
+            var bmp = LoadBitmapCached(artPath, decodePixelWidth: 504);
+            if (bmp == null)
+                return;
+
+            var targetNorm = GameArtworkService.NormalizeTitle(gameName);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (Volatile.Read(ref _renderGeneration) != expectedGeneration)
+                    return;
+
+                foreach (var card in _visibleCards)
+                {
+                    if (GameArtworkService.ShouldUseGameCoverArtwork(card.Entry) &&
+                        string.Equals(GameArtworkService.NormalizeTitle(card.Entry.GameName), targetNorm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        card.ThumbnailImage = bmp;
+                    }
+                }
+            });
+        });
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private ImageSource? LoadBitmapCached(string? path, int decodePixelWidth)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
         try
         {
+            var ticks = File.GetLastWriteTimeUtc(path).Ticks;
+            var cacheKey = $"{path}|{decodePixelWidth}";
+            if (_bitmapCache.TryGetValue(cacheKey, out var cached) && cached.Ticks == ticks)
+                return cached.Image;
+
+            if (_bitmapCache.Count > 256)
+                _bitmapCache.Clear();
+
             var bmp = new BitmapImage();
             bmp.BeginInit();
             bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.DecodePixelWidth = decodePixelWidth;
             bmp.UriSource = new Uri(path, UriKind.Absolute);
             bmp.EndInit();
             bmp.Freeze();
+
+            _bitmapCache[cacheKey] = (ticks, bmp);
             return bmp;
         }
         catch

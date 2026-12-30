@@ -238,11 +238,23 @@ extern "C" {
         err_buf_len: usize,
     ) -> i32;
 
+    #[allow(dead_code)]
     pub fn ff_generate_thumbnail_bmp(
         input_path_utf8: *const c_char,
         output_bmp_utf8: *const c_char,
         thumb_width: u32,
         thumb_height: u32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
+
+    pub fn ff_generate_thumbnail_bmp_ex(
+        input_path_utf8: *const c_char,
+        output_bmp_utf8: *const c_char,
+        thumb_width: u32,
+        thumb_height: u32,
+        seek_fraction: f64,
+        max_seek_secs: f64,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> i32;
