@@ -117,11 +117,30 @@ impl GpuContext {
     }
 
     pub fn new_for_adapter(preferred_adapter_name: Option<&str>) -> Result<Self> {
+        let chosen_adapter = preferred_adapter_name.and_then(find_adapter_by_name);
+        Self::new_on_dxgi_adapter(chosen_adapter.as_ref())
+    }
+
+    /// Creates a separate independent `ID3D11Device` on the exact same GPU adapter as `self`
+    /// so dedicated capture/encoder stages never contend on `ID3D11Multithread` locks.
+    pub fn new_sibling_on_same_adapter(&self) -> Result<Self> {
+        let dxgi_device: IDXGIDevice = self
+            .device
+            .cast()
+            .context("Failed to cast ID3D11Device to IDXGIDevice")?;
+        let adapter = unsafe {
+            dxgi_device
+                .GetAdapter()
+                .context("IDXGIDevice::GetAdapter failed for sibling device")?
+        };
+        Self::new_on_dxgi_adapter(Some(&adapter))
+    }
+
+    fn new_on_dxgi_adapter(chosen_adapter: Option<&IDXGIAdapter>) -> Result<Self> {
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
 
-        let chosen_adapter = preferred_adapter_name.and_then(find_adapter_by_name);
         let driver_type = if chosen_adapter.is_some() {
             D3D_DRIVER_TYPE_UNKNOWN
         } else {
@@ -130,7 +149,7 @@ impl GpuContext {
 
         unsafe {
             D3D11CreateDevice(
-                chosen_adapter.as_ref(),
+                chosen_adapter,
                 driver_type,
                 windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,

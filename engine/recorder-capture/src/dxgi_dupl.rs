@@ -1,20 +1,18 @@
 use crate::d3d11::GpuContext;
+use crate::shared_ring::{CrossDeviceFrameRing, SampledGpuFrame};
 use anyhow::{anyhow, Context, Result};
-use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use recorder_ffmpeg::FfmpegHwDevice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -25,24 +23,12 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::Interface;
 
-const RING_SLOTS: usize = 4;
-
-/// Published GPU frame owned by a private 4-slot cross-device shared VRAM ring buffer
-/// (zero CPU copies and zero lock contention with the NVENC / VideoProcessor D3D11 device).
-#[derive(Clone)]
-pub struct DxgiGpuFrame {
-    pub texture: ID3D11Texture2D,
-    pub width: u32,
-    pub height: u32,
-    pub seq: u64,
-    pub arrived_at: Instant,
-}
-
-unsafe impl Send for DxgiGpuFrame {}
+/// Published GPU frame synchronized into a plain consumer-device D3D11 texture via
+/// an 8-slot `IDXGIKeyedMutex` cross-device ring.
+pub type DxgiGpuFrame = SampledGpuFrame;
 
 struct SharedState {
-    latest: Mutex<Option<DxgiGpuFrame>>,
-    frame_seq: AtomicU64,
+    ring: CrossDeviceFrameRing,
     closed: AtomicBool,
 }
 
@@ -55,12 +41,9 @@ unsafe impl Send for SendD3dContext {}
 struct SendDuplication(IDXGIOutputDuplication);
 unsafe impl Send for SendDuplication {}
 
-struct SharedRingSlot {
-    dupl_tex: ID3D11Texture2D,
-    consumer_tex: ID3D11Texture2D,
-}
-
-fn create_dedicated_dupl_device(consumer_device: &ID3D11Device) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIAdapter)> {
+fn create_dedicated_dupl_device(
+    consumer_device: &ID3D11Device,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIAdapter)> {
     let dxgi_device: IDXGIDevice = consumer_device
         .cast()
         .context("Failed to cast consumer ID3D11Device to IDXGIDevice")?;
@@ -141,64 +124,10 @@ fn find_dxgi_output1_for_monitor(device: &ID3D11Device, hmonitor: HMONITOR) -> R
     })
 }
 
-fn create_shared_ring(
-    dupl_device: &ID3D11Device,
-    consumer_device: &ID3D11Device,
-    width: u32,
-    height: u32,
-) -> Result<Vec<SharedRingSlot>> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width.max(2),
-        Height: height.max(2),
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
-    };
-
-    let mut slots = Vec::with_capacity(RING_SLOTS);
-    for _ in 0..RING_SLOTS {
-        let mut dupl_tex: Option<ID3D11Texture2D> = None;
-        unsafe {
-            dupl_device
-                .CreateTexture2D(&desc, None, Some(&mut dupl_tex))
-                .context("CreateTexture2D failed for DXGI shared ring")?;
-        }
-        let dupl_tex = dupl_tex.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
-        let dxgi_res: IDXGIResource = dupl_tex
-            .cast()
-            .context("Failed to cast shared ring texture to IDXGIResource")?;
-        let shared_handle = unsafe {
-            dxgi_res
-                .GetSharedHandle()
-                .context("IDXGIResource::GetSharedHandle failed")?
-        };
-        let mut consumer_tex: Option<ID3D11Texture2D> = None;
-        unsafe {
-            consumer_device
-                .OpenSharedResource::<ID3D11Texture2D>(shared_handle, &mut consumer_tex)
-                .context("ID3D11Device::OpenSharedResource failed on consumer GPU")?;
-        }
-        let consumer_tex =
-            consumer_tex.ok_or_else(|| anyhow!("OpenSharedResource returned null texture"))?;
-        slots.push(SharedRingSlot {
-            dupl_tex,
-            consumer_tex,
-        });
-    }
-    Ok(slots)
-}
-
 /// Zero-copy GPU Desktop Duplication capture (`IDXGIOutput1::DuplicateOutput`) running on its own
-/// dedicated `ID3D11Device` and publishing frames into a 4-slot shared VRAM texture ring so
-/// `AcquireNextFrame` never contends with `VideoProcessorBlt` or NVENC.
+/// dedicated `ID3D11Device` and publishing frames into an 8-slot `IDXGIKeyedMutex`-synchronized
+/// VRAM texture ring so `AcquireNextFrame` never contends with `VideoProcessorBlt` or NVENC and
+/// consumer GPU reads are strictly WDDM hardware-ordered after producer copies.
 pub struct DxgiDuplSession {
     state: Arc<SharedState>,
     stop: Arc<AtomicBool>,
@@ -217,8 +146,7 @@ impl DxgiDuplSession {
         drop(output1);
 
         let state = Arc::new(SharedState {
-            latest: Mutex::new(None),
-            frame_seq: AtomicU64::new(0),
+            ring: CrossDeviceFrameRing::new(true),
             closed: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -241,8 +169,7 @@ impl DxgiDuplSession {
                 let consumer_device = consumer_dev_send.0;
                 let mut pending_dupl = Some(initial_dupl_send.0);
                 let hmon = HMONITOR(hmon_raw as *mut _);
-                let mut ring: Option<(u32, u32, Vec<SharedRingSlot>)> = None;
-                let mut ring_idx: usize = 0;
+                let mut last_present_time: i64 = 0;
 
                 while !stop_bg.load(Ordering::Acquire) {
                     let dupl: IDXGIOutputDuplication = match pending_dupl.take() {
@@ -268,78 +195,45 @@ impl DxgiDuplSession {
                         let hr = unsafe { dupl.AcquireNextFrame(8, &mut frame_info, &mut resource) };
                         match hr {
                             Ok(()) => {
-                                let should_copy = !got_initial
-                                    || frame_info.LastPresentTime != 0
-                                    || frame_info.AccumulatedFrames > 0
-                                    || frame_info.TotalMetadataBufferSize > 0
-                                    || frame_info.LastMouseUpdateTime != 0;
+                                let present_ok = frame_info.LastPresentTime == 0
+                                    || frame_info.LastPresentTime >= last_present_time;
+                                let should_copy = present_ok
+                                    && (!got_initial
+                                        || frame_info.LastPresentTime != 0
+                                        || frame_info.AccumulatedFrames > 0
+                                        || frame_info.TotalMetadataBufferSize > 0
+                                        || frame_info.LastMouseUpdateTime != 0);
 
-                                let mut published: Option<DxgiGpuFrame> = None;
                                 if should_copy {
                                     if let Some(res) = resource {
                                         if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
                                             let mut desc = D3D11_TEXTURE2D_DESC::default();
                                             unsafe { src_tex.GetDesc(&mut desc) };
                                             if desc.Width > 0 && desc.Height > 0 {
-                                                let need_alloc = match &ring {
-                                                    Some((w, h, _)) => {
-                                                        *w != desc.Width || *h != desc.Height
-                                                    }
-                                                    None => true,
-                                                };
-                                                if need_alloc {
-                                                    match create_shared_ring(
+                                                if state_bg
+                                                    .ring
+                                                    .publish_from_source(
                                                         &dupl_device,
+                                                        &dupl_context,
                                                         &consumer_device,
+                                                        &src_tex,
                                                         desc.Width,
                                                         desc.Height,
-                                                    ) {
-                                                        Ok(slots) => {
-                                                            ring = Some((
-                                                                desc.Width,
-                                                                desc.Height,
-                                                                slots,
-                                                            ));
-                                                            ring_idx = 0;
-                                                        }
-                                                        Err(e) => {
-                                                            tracing::warn!(
-                                                                "DXGI shared ring alloc failed: {}",
-                                                                e
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                                if let Some((w, h, ref slots)) = ring {
-                                                    let slot = &slots[ring_idx];
-                                                    ring_idx = (ring_idx + 1) % slots.len();
-                                                    unsafe {
-                                                        dupl_context
-                                                            .CopyResource(&slot.dupl_tex, &src_tex);
-                                                        // Submit copy to GPU queue before consumer reads the shared texture.
-                                                        dupl_context.Flush();
-                                                    }
-                                                    let seq = state_bg
-                                                        .frame_seq
-                                                        .fetch_add(1, Ordering::AcqRel)
-                                                        + 1;
+                                                    )
+                                                    .is_some()
+                                                {
                                                     got_initial = true;
-                                                    published = Some(DxgiGpuFrame {
-                                                        texture: slot.consumer_tex.clone(),
-                                                        width: w,
-                                                        height: h,
-                                                        seq,
-                                                        arrived_at: Instant::now(),
-                                                    });
+                                                    if frame_info.LastPresentTime > last_present_time
+                                                    {
+                                                        last_present_time =
+                                                            frame_info.LastPresentTime;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                                 let _ = unsafe { dupl.ReleaseFrame() };
-                                if let Some(frame) = published {
-                                    *state_bg.latest.lock() = Some(frame);
-                                }
                             }
                             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                                 continue;
@@ -371,19 +265,24 @@ impl DxgiDuplSession {
     }
 
     pub fn has_frame(&self) -> bool {
-        self.state.frame_seq.load(Ordering::Acquire) > 0
+        self.state.ring.has_frame()
     }
 
     pub fn frame_count(&self) -> u64 {
-        self.state.frame_seq.load(Ordering::Acquire)
+        self.state.ring.frame_count()
     }
 
     pub fn is_closed(&self) -> bool {
         self.state.closed.load(Ordering::Acquire)
     }
 
-    pub fn latest_frame(&self) -> Option<DxgiGpuFrame> {
-        self.state.latest.lock().clone()
+    /// Samples the latest synchronized Desktop Duplication frame into a plain consumer-device D3D11 texture.
+    pub fn sample_frame(
+        &self,
+        gpu: &GpuContext,
+        hw_device: &FfmpegHwDevice,
+    ) -> Option<DxgiGpuFrame> {
+        self.state.ring.sample_latest(gpu, hw_device)
     }
 }
 
@@ -393,6 +292,6 @@ impl Drop for DxgiDuplSession {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        *self.state.latest.lock() = None;
+        self.state.ring.clear();
     }
 }

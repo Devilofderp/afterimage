@@ -542,25 +542,33 @@ mod tests {
         let seg1_path = PathBuf::from("test_seg1.mkv");
         let seg1_id = writer.open_segment_sync(seg1_path.clone()).unwrap();
 
-        let fps = 60u32;
-        let qpc_freq = qpc_frequency();
-        let origin_qpc = qpc_now();
-        let mut clock = QpcFrameClock::new(fps, qpc_freq, origin_qpc);
-
-        // Raise Windows timer resolution to 1 ms for this test (matching HighResPacer in production)
-        // so OS scheduler timer quantization (15.6 ms default) does not introduce false skipped slots.
+        // Raise Windows timer resolution to 1 ms and test thread priority (matching production
+        // `afterimage-capture`) BEFORE anchoring `origin_qpc` so parallel test load doesn't skew OS sleep.
         unsafe {
             windows::Win32::Media::timeBeginPeriod(1);
+            let _ = windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+            );
         }
         struct PeriodReset;
         impl Drop for PeriodReset {
             fn drop(&mut self) {
                 unsafe {
+                    let _ = windows::Win32::System::Threading::SetThreadPriority(
+                        windows::Win32::System::Threading::GetCurrentThread(),
+                        windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+                    );
                     windows::Win32::Media::timeEndPeriod(1);
                 }
             }
         }
         let _period_reset = PeriodReset;
+
+        let fps = 60u32;
+        let qpc_freq = qpc_frequency();
+        let origin_qpc = qpc_now();
+        let mut clock = QpcFrameClock::new(fps, qpc_freq, origin_qpc);
 
         let total_frames = 310u64; // ~5.17s -> crosses 2.0s boundary on seg1 (124) AND seg2 (124)
         let mut max_enqueue_ms = 0.0f64;

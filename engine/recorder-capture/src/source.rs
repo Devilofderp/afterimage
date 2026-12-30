@@ -65,6 +65,7 @@ impl MonitorBackend {
             hide_capture_border,
             include_secondary_windows: false,
             target_fps,
+            min_update_interval_100ns: 0,
         };
         if method != CaptureMethod::Wgc {
             match DxgiDuplSession::for_monitor(gpu, monitor.hmonitor()) {
@@ -103,14 +104,18 @@ impl MonitorBackend {
         }
     }
 
-    fn latest_frame(&self) -> Option<(ID3D11Texture2D, u32, u32, u64)> {
+    fn sample_frame(
+        &self,
+        gpu: &GpuContext,
+        hw_device: &FfmpegHwDevice,
+    ) -> Option<(ID3D11Texture2D, u32, u32, u64)> {
         match self {
             Self::Dxgi(s) => s
-                .latest_frame()
+                .sample_frame(gpu, hw_device)
                 .map(|f| (f.texture, f.width, f.height, f.seq)),
             Self::Wgc(s) => s
-                .latest_frame()
-                .map(|f| (f.texture, f.content_width, f.content_height, f.seq)),
+                .sample_frame(gpu, hw_device)
+                .map(|f| (f.texture, f.width, f.height, f.seq)),
         }
     }
 }
@@ -183,6 +188,7 @@ impl ActiveSource {
                         hide_capture_border,
                         include_secondary_windows: *include_overlays,
                         target_fps,
+                        min_update_interval_100ns: 0,
                     };
                     let window_fallback = WgcCaptureSession::for_window(gpu, hwnd, win_opts).ok();
                     return Ok(Self {
@@ -216,6 +222,7 @@ impl ActiveSource {
                         hide_capture_border,
                         include_secondary_windows: true,
                         target_fps,
+                        min_update_interval_100ns: 0,
                     };
                     let window_fallback = WgcCaptureSession::for_window(gpu, hwnd, win_opts).ok();
                     return Ok(Self {
@@ -245,6 +252,7 @@ impl ActiveSource {
                         hide_capture_border,
                         include_secondary_windows: true,
                         target_fps,
+                        min_update_interval_100ns: 0,
                     };
                     let window_fallback = WgcCaptureSession::for_window(gpu, hwnd, win_opts).ok();
                     return Ok(Self {
@@ -265,6 +273,7 @@ impl ActiveSource {
                     hide_capture_border,
                     include_secondary_windows: *include_overlays,
                     target_fps,
+                    min_update_interval_100ns: 0,
                 };
                 let session = WgcCaptureSession::for_window(gpu, hwnd, opts)?;
                 Ok(Self {
@@ -378,12 +387,12 @@ impl ActiveSource {
     ) -> Option<FrameSample> {
         match &self.kind {
             SourceKind::SingleWindow { session, .. } => {
-                let frame = session.latest_frame()?;
+                let frame = session.sample_frame(gpu, hw_device)?;
                 let crop = Some(Rect {
                     left: 0,
                     top: 0,
-                    right: frame.content_width as i32,
-                    bottom: frame.content_height as i32,
+                    right: frame.width as i32,
+                    bottom: frame.height as i32,
                 });
                 Some(FrameSample {
                     texture: frame.texture,
@@ -392,7 +401,7 @@ impl ActiveSource {
                 })
             }
             SourceKind::SingleMonitor { session } => {
-                let (texture, w, h, seq) = session.latest_frame()?;
+                let (texture, w, h, seq) = session.sample_frame(gpu, hw_device)?;
                 let crop = Some(Rect {
                     left: 0,
                     top: 0,
@@ -419,7 +428,7 @@ impl ActiveSource {
                 };
                 if use_monitor {
                     if let (Some((texture, _mw, _mh, seq)), Ok(win_rect)) = (
-                        monitor_session.latest_frame(),
+                        monitor_session.sample_frame(gpu, hw_device),
                         get_window_extended_bounds(*hwnd),
                     ) {
                         let clipped = win_rect.intersect(monitor.bounds);
@@ -438,12 +447,12 @@ impl ActiveSource {
                         }
                     }
                 }
-                let wframe = window_fallback.as_ref()?.latest_frame()?;
+                let wframe = window_fallback.as_ref()?.sample_frame(gpu, hw_device)?;
                 let crop = Some(Rect {
                     left: 0,
                     top: 0,
-                    right: wframe.content_width as i32,
-                    bottom: wframe.content_height as i32,
+                    right: wframe.width as i32,
+                    bottom: wframe.height as i32,
                 });
                 Some(FrameSample {
                     texture: wframe.texture,
@@ -454,14 +463,12 @@ impl ActiveSource {
             SourceKind::AllMonitors { sessions, canvas } => {
                 let mut any_frame = false;
                 let mut total_seq = 0u64;
-                {
-                    let _lock = hw_device.lock();
-                    for (mon, sess) in sessions {
-                        if let Some((tex, cw, ch, seq)) = sess.latest_frame() {
-                            canvas.blit_monitor(gpu, mon.bounds, &tex, cw, ch);
-                            total_seq = total_seq.wrapping_add(seq);
-                            any_frame = true;
-                        }
+                for (mon, sess) in sessions {
+                    if let Some((tex, cw, ch, seq)) = sess.sample_frame(gpu, hw_device) {
+                        let _lock = hw_device.lock();
+                        canvas.blit_monitor(gpu, mon.bounds, &tex, cw, ch);
+                        total_seq = total_seq.wrapping_add(seq);
+                        any_frame = true;
                     }
                 }
                 if !any_frame {

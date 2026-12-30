@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    CreateMutexW, GetCurrentProcess, OpenEventW, SetEvent, SetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE,
 };
 use windows_core::HSTRING;
 
@@ -857,6 +858,11 @@ fn handle_ipc_call(
 fn main() -> Result<()> {
     init_tracing();
     ensure_winrt_initialized();
+    unsafe {
+        if SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS).is_ok() {
+            tracing::info!("Process priority set to ABOVE_NORMAL_PRIORITY_CLASS");
+        }
+    }
 
     // Ensure only one background recorder engine runs per user session.
     let mutex_name = HSTRING::from("Local\\AfterimageEngineSingleton_v1");

@@ -31,6 +31,10 @@ struct FfEncoder {
     int uses_bgra;
 };
 
+struct FfHwFramePool {
+    AVBufferRef *hw_frames_ref;
+};
+
 struct FfAudioEncoder {
     AVCodecContext *codec_ctx;
     AVFrame *scratch_frame;
@@ -179,17 +183,21 @@ static int configure_encoder_options(
         if (cfg->preset_name && cfg->preset_name[0] != '\0') {
             av_opt_set(ctx->priv_data, "preset", cfg->preset_name, 0);
         }
-        av_opt_set(ctx->priv_data, "tune", "hq", 0);
+        const char *tune = (cfg->tune_name && cfg->tune_name[0] != '\0') ? cfg->tune_name : "hq";
+        uint32_t surfaces = cfg->surfaces > 0 ? cfg->surfaces : 24;
+        uint32_t delay = cfg->delay > 0 ? cfg->delay : 6;
+        av_opt_set(ctx->priv_data, "tune", tune, 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
         /* Keep encoding strictly on dedicated NVENC silicon:
          * - spatial-aq=0 avoids CUDA 3D/Compute shaders competing behind a 99%-saturated game 3D queue.
          * - multipass=disabled removes the extra pass + sync barrier per frame.
-         * - surfaces=20 + delay=4 gives a 4-frame (~67ms) async hardware pipeline so avcodec_send_frame /
-         *   avcodec_receive_packet never lockstep-block on NvEncLockBitstream during GPU spikes. */
+         * - surfaces + delay give an async hardware pipeline so NvEncLockBitstream never lockstep-stalls. */
         av_opt_set(ctx->priv_data, "spatial-aq", "0", 0);
         av_opt_set(ctx->priv_data, "multipass", "disabled", 0);
-        av_opt_set(ctx->priv_data, "surfaces", "20", 0);
-        av_opt_set(ctx->priv_data, "delay", "4", 0);
+        snprintf(num_buf, sizeof(num_buf), "%u", surfaces);
+        av_opt_set(ctx->priv_data, "surfaces", num_buf, 0);
+        snprintf(num_buf, sizeof(num_buf), "%u", delay);
+        av_opt_set(ctx->priv_data, "delay", num_buf, 0);
         if (is_h264) {
             av_opt_set(ctx->priv_data, "profile", "high", 0);
         } else if (is_hevc) {
@@ -475,15 +483,15 @@ int32_t ff_probe_encoder(
     return 0;
 }
 
-FfHwFrame *ff_encoder_acquire_frame(
-    FfEncoder *enc,
+static FfHwFrame *acquire_frame_from_ref(
+    AVBufferRef *hw_frames_ref,
     void **out_d3d11_texture2d,
     uint32_t *out_array_index,
     char *err_buf,
     size_t err_buf_len
 ) {
-    if (!enc || !enc->hw_frames_ref) {
-        write_err(err_buf, err_buf_len, "Invalid encoder in ff_encoder_acquire_frame", 0);
+    if (!hw_frames_ref) {
+        write_err(err_buf, err_buf_len, "Invalid hw_frames_ref in acquire_frame", 0);
         return NULL;
     }
 
@@ -493,7 +501,7 @@ FfHwFrame *ff_encoder_acquire_frame(
         return NULL;
     }
 
-    int ret = av_hwframe_get_buffer(enc->hw_frames_ref, frame, 0);
+    int ret = av_hwframe_get_buffer(hw_frames_ref, frame, 0);
     if (ret < 0) {
         write_err(err_buf, err_buf_len, "av_hwframe_get_buffer failed", ret);
         av_frame_free(&frame);
@@ -520,6 +528,78 @@ FfHwFrame *ff_encoder_acquire_frame(
         *out_array_index = (uint32_t)(intptr_t)frame->data[1];
     }
     return wrapped;
+}
+
+FfHwFramePool *ff_encoder_create_frame_pool(
+    const FfEncoder *enc,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!enc || !enc->hw_frames_ref) {
+        write_err(err_buf, err_buf_len, "Invalid encoder in ff_encoder_create_frame_pool", 0);
+        return NULL;
+    }
+    AVBufferRef *ref = av_buffer_ref(enc->hw_frames_ref);
+    if (!ref) {
+        write_err(err_buf, err_buf_len, "av_buffer_ref failed for frame pool", 0);
+        return NULL;
+    }
+    FfHwFramePool *pool = (FfHwFramePool *)calloc(1, sizeof(FfHwFramePool));
+    if (!pool) {
+        av_buffer_unref(&ref);
+        write_err(err_buf, err_buf_len, "out of memory allocating FfHwFramePool", 0);
+        return NULL;
+    }
+    pool->hw_frames_ref = ref;
+    return pool;
+}
+
+void ff_frame_pool_destroy(FfHwFramePool *pool) {
+    if (!pool) {
+        return;
+    }
+    av_buffer_unref(&pool->hw_frames_ref);
+    free(pool);
+}
+
+FfHwFrame *ff_frame_pool_acquire_frame(
+    FfHwFramePool *pool,
+    void **out_d3d11_texture2d,
+    uint32_t *out_array_index,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!pool) {
+        write_err(err_buf, err_buf_len, "Invalid pool in ff_frame_pool_acquire_frame", 0);
+        return NULL;
+    }
+    return acquire_frame_from_ref(
+        pool->hw_frames_ref,
+        out_d3d11_texture2d,
+        out_array_index,
+        err_buf,
+        err_buf_len
+    );
+}
+
+FfHwFrame *ff_encoder_acquire_frame(
+    FfEncoder *enc,
+    void **out_d3d11_texture2d,
+    uint32_t *out_array_index,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!enc) {
+        write_err(err_buf, err_buf_len, "Invalid encoder in ff_encoder_acquire_frame", 0);
+        return NULL;
+    }
+    return acquire_frame_from_ref(
+        enc->hw_frames_ref,
+        out_d3d11_texture2d,
+        out_array_index,
+        err_buf,
+        err_buf_len
+    );
 }
 
 void ff_hw_frame_discard(FfHwFrame *frame) {

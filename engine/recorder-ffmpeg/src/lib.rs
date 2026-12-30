@@ -168,11 +168,68 @@ impl Drop for HwDeviceLockGuard<'_> {
     }
 }
 
-/// Pooled D3D11 NV12 surface acquired from FFmpeg's hardware frames context.
+/// Pooled D3D11 NV12/BGRA surface acquired from FFmpeg's hardware frames context.
 pub struct AcquiredGpuFrame {
     raw: *mut ffi::FfHwFrame,
     texture: ID3D11Texture2D,
     array_index: u32,
+}
+
+unsafe impl Send for AcquiredGpuFrame {}
+
+/// Thread-safe handle to an encoder's D3D11VA hardware frame pool so the capture thread
+/// can acquire pooled GPU surfaces while a dedicated video encoder thread owns `FfmpegHwEncoder`.
+pub struct FfmpegHwFramePool {
+    raw: *mut ffi::FfHwFramePool,
+    uses_bgra_input: bool,
+}
+
+unsafe impl Send for FfmpegHwFramePool {}
+unsafe impl Sync for FfmpegHwFramePool {}
+
+impl FfmpegHwFramePool {
+    pub fn uses_bgra_input(&self) -> bool {
+        self.uses_bgra_input
+    }
+
+    pub fn acquire_gpu_frame(&self) -> Result<AcquiredGpuFrame> {
+        let mut tex_ptr: *mut c_void = std::ptr::null_mut();
+        let mut array_idx: u32 = 0;
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_frame_pool_acquire_frame(
+                self.raw,
+                &mut tex_ptr,
+                &mut array_idx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() || tex_ptr.is_null() {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        let texture = unsafe {
+            let borrowed = ID3D11Texture2D::from_raw_borrowed(&tex_ptr)
+                .ok_or_else(|| anyhow!("Acquired D3D11 texture pointer was null"))?;
+            borrowed.clone()
+        };
+        Ok(AcquiredGpuFrame {
+            raw,
+            texture,
+            array_index: array_idx,
+        })
+    }
+}
+
+impl Drop for FfmpegHwFramePool {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::ff_frame_pool_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
 }
 
 impl AcquiredGpuFrame {
@@ -267,15 +324,47 @@ pub struct FfmpegHwEncoder {
 
 unsafe impl Send for FfmpegHwEncoder {}
 
+/// Low-level NVENC tuning parameters for hardware encoder creation and benchmarking.
+#[derive(Debug, Clone)]
+pub struct HwEncoderTuning {
+    pub prefer_bgra_for_nvenc: bool,
+    pub preset_override: Option<String>,
+    pub tune_name: String,
+    pub surfaces: u32,
+    pub delay: u32,
+}
+
+impl Default for HwEncoderTuning {
+    fn default() -> Self {
+        Self {
+            prefer_bgra_for_nvenc: true,
+            preset_override: None,
+            tune_name: "hq".to_string(),
+            surfaces: 24,
+            delay: 6,
+        }
+    }
+}
+
 impl FfmpegHwEncoder {
     pub fn open(hw_device: &FfmpegHwDevice, video: &VideoQualityConfig) -> Result<Self> {
-        Self::open_with_bgra_preference(hw_device, video, true)
+        Self::open_with_tuning(hw_device, video, &HwEncoderTuning::default())
     }
 
     pub fn open_with_bgra_preference(
         hw_device: &FfmpegHwDevice,
         video: &VideoQualityConfig,
         prefer_bgra_for_nvenc: bool,
+    ) -> Result<Self> {
+        let mut tuning = HwEncoderTuning::default();
+        tuning.prefer_bgra_for_nvenc = prefer_bgra_for_nvenc;
+        Self::open_with_tuning(hw_device, video, &tuning)
+    }
+
+    pub fn open_with_tuning(
+        hw_device: &FfmpegHwDevice,
+        video: &VideoQualityConfig,
+        tuning: &HwEncoderTuning,
     ) -> Result<Self> {
         video.validate()?;
         let resolved = video.effective_codec();
@@ -305,8 +394,13 @@ impl FfmpegHwEncoder {
             Err(e) => return Err(e),
         };
 
+        let preset_str = tuning
+            .preset_override
+            .as_deref()
+            .unwrap_or_else(|| video.preset.nvenc_preset_name());
         let c_name = CString::new(encoder_name)?;
-        let c_preset = CString::new(video.preset.nvenc_preset_name())?;
+        let c_preset = CString::new(preset_str)?;
+        let c_tune = CString::new(tuning.tune_name.as_str())?;
 
         let (rc_mode, qp_or_cq, target_bitrate_kbps, max_bitrate_kbps) = match video.rate_control {
             RateControl::Cqp { qp } => (ffi::FfRateControlMode::Cqp, qp, 0, 0),
@@ -329,7 +423,7 @@ impl FfmpegHwEncoder {
         };
 
         let gop_size = (video.fps.saturating_mul(video.keyframe_interval_secs.max(1))).max(1);
-        let prefer_bgra = if prefer_bgra_for_nvenc && backend == EncoderBackend::Nvenc {
+        let prefer_bgra = if tuning.prefer_bgra_for_nvenc && backend == EncoderBackend::Nvenc {
             1
         } else {
             0
@@ -346,6 +440,9 @@ impl FfmpegHwEncoder {
             target_bitrate_kbps,
             max_bitrate_kbps,
             prefer_bgra_input: prefer_bgra,
+            tune_name: c_tune.as_ptr(),
+            surfaces: tuning.surfaces,
+            delay: tuning.delay,
         };
 
         let mut err_buf = [0 as c_char; 512];
@@ -358,14 +455,17 @@ impl FfmpegHwEncoder {
 
         let uses_bgra_input = unsafe { ffi::ff_encoder_uses_bgra_input(raw) != 0 };
         tracing::info!(
-            "Opened hardware encoder: {} ({}x{} @ {}fps, preset={}, rc={:?}, input={}, spatial_aq=0, multipass=disabled, surfaces=20, delay=4)",
+            "Opened hardware encoder: {} ({}x{} @ {}fps, preset={}, tune={}, rc={:?}, input={}, spatial_aq=0, multipass=disabled, surfaces={}, delay={})",
             encoder_name,
             video.width,
             video.height,
             video.fps,
-            video.preset.nvenc_preset_name(),
+            preset_str,
+            tuning.tune_name,
             video.rate_control,
-            if uses_bgra_input { "D3D11_BGRA" } else { "D3D11_NV12" }
+            if uses_bgra_input { "D3D11_BGRA" } else { "D3D11_NV12" },
+            tuning.surfaces,
+            tuning.delay,
         );
 
         Ok(Self {
@@ -374,6 +474,20 @@ impl FfmpegHwEncoder {
             codec: effective_codec,
             encoder_name: encoder_name.to_string(),
             uses_bgra_input,
+        })
+    }
+
+    pub fn create_frame_pool(&self) -> Result<FfmpegHwFramePool> {
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            ffi::ff_encoder_create_frame_pool(self.raw, err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if raw.is_null() {
+            return Err(anyhow!("{}", read_err_buf(&err_buf)));
+        }
+        Ok(FfmpegHwFramePool {
+            raw,
+            uses_bgra_input: self.uses_bgra_input,
         })
     }
 

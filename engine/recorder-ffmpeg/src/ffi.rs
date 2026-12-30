@@ -11,6 +11,11 @@ pub struct FfEncoder {
 }
 
 #[repr(C)]
+pub struct FfHwFramePool {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 pub struct FfAudioEncoder {
     _private: [u8; 0],
 }
@@ -57,6 +62,9 @@ pub struct FfEncoderConfig {
     pub target_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
     pub prefer_bgra_input: i32,
+    pub tune_name: *const c_char,
+    pub surfaces: u32,
+    pub delay: u32,
 }
 
 #[repr(C)]
@@ -118,6 +126,20 @@ extern "C" {
     ) -> *mut FfEncoder;
     pub fn ff_encoder_destroy(enc: *mut FfEncoder);
     pub fn ff_encoder_uses_bgra_input(enc: *const FfEncoder) -> i32;
+
+    pub fn ff_encoder_create_frame_pool(
+        enc: *const FfEncoder,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut FfHwFramePool;
+    pub fn ff_frame_pool_destroy(pool: *mut FfHwFramePool);
+    pub fn ff_frame_pool_acquire_frame(
+        pool: *mut FfHwFramePool,
+        out_d3d11_texture2d: *mut *mut c_void,
+        out_array_index: *mut u32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut FfHwFrame;
 
     pub fn ff_encoder_acquire_frame(
         enc: *mut FfEncoder,

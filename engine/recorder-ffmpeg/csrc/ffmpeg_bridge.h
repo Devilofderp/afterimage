@@ -12,6 +12,7 @@ extern "C" {
 
 typedef struct FfHwDevice FfHwDevice;
 typedef struct FfEncoder FfEncoder;
+typedef struct FfHwFramePool FfHwFramePool;
 typedef struct FfAudioEncoder FfAudioEncoder;
 typedef struct FfHwFrame FfHwFrame;
 typedef struct FfPacket FfPacket;
@@ -37,6 +38,9 @@ typedef struct FfEncoderConfig {
     uint32_t target_bitrate_kbps; /* VBR/CBR target */
     uint32_t max_bitrate_kbps;    /* VBR/CQ-VBR peak (0 = unlimited) */
     int32_t prefer_bgra_input;    /* 1 = prefer D3D11 BGRA direct input for NVENC silicon CSC */
+    const char *tune_name;        /* NULL/empty = default ("hq"); e.g. "hq", "ll" */
+    uint32_t surfaces;            /* 0 = default (24) */
+    uint32_t delay;               /* 0 = default (6) */
 } FfEncoderConfig;
 
 typedef struct FfPacketMeta {
@@ -91,6 +95,22 @@ void ff_encoder_destroy(FfEncoder *enc);
 
 /* Returns 1 if the opened encoder's D3D11 surfaces are BGRA (DXGI_FORMAT_B8G8R8A8_UNORM), 0 for NV12. */
 int32_t ff_encoder_uses_bgra_input(const FfEncoder *enc);
+
+/* Creates a thread-safe ref-counted handle to the encoder's D3D11VA hardware frame pool
+ * so a capture thread can acquire/fill GPU textures while a dedicated encoder thread encodes. */
+FfHwFramePool *ff_encoder_create_frame_pool(
+    const FfEncoder *enc,
+    char *err_buf,
+    size_t err_buf_len
+);
+void ff_frame_pool_destroy(FfHwFramePool *pool);
+FfHwFrame *ff_frame_pool_acquire_frame(
+    FfHwFramePool *pool,
+    void **out_d3d11_texture2d,
+    uint32_t *out_array_index,
+    char *err_buf,
+    size_t err_buf_len
+);
 
 /* Acquires a pooled D3D11 NV12 frame texture for zero-copy VideoProcessorBlt output. */
 FfHwFrame *ff_encoder_acquire_frame(

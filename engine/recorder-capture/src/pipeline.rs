@@ -1,3 +1,4 @@
+use crate::async_encoder::AsyncVideoEncoder;
 use crate::async_muxer::{
     AsyncMuxerWriter, SegmentFinishMeta, DEFAULT_MUXER_QUEUE_CAPACITY,
 };
@@ -17,7 +18,7 @@ use recorder_core::{
     AudioConfig, KeyboardOverlayConfig, VideoQualityConfig,
 };
 use recorder_ffmpeg::{
-    EncodedPacket, FfmpegAudioEncoder, FfmpegHwDevice, FfmpegHwEncoder, MuxerTemplate, VideoEncoder,
+    EncodedPacket, FfmpegAudioEncoder, FfmpegHwDevice, FfmpegHwEncoder, MkvMuxer, MuxerTemplate,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -326,13 +327,14 @@ fn source_game_pid(spec: &CaptureSourceSpec) -> Option<u32> {
     }
 }
 
-/// Steady-clock zero-copy GPU capture -> D3D11 scaling -> NVENC + 5-track WASAPI AAC -> MKV pipeline
+/// Steady-clock zero-copy GPU capture -> D3D11 scaling -> async NVENC + 5-track WASAPI AAC -> MKV pipeline
 /// with seamless single-encoder hot-swapping between window and desktop sources.
 pub struct CapturePipeline {
     active_source: ActiveSource,
     overlay_compositor: Option<GpuOverlayCompositor>,
     scaler: GpuScaler,
-    encoder: FfmpegHwEncoder,
+    video_encoder: AsyncVideoEncoder,
+    clip_muxer_template: MuxerTemplate,
     hw_device: FfmpegHwDevice,
     gpu: GpuContext,
     video_cfg: VideoQualityConfig,
@@ -347,6 +349,7 @@ pub struct CapturePipeline {
     active_segment_audio_start_pts: i64,
     active_segment_first_keyframe: Option<bool>,
     pending_splits: VecDeque<PendingSplit>,
+    pending_audio_for_split: VecDeque<(u32, EncodedPacket)>,
     completed_segments: Vec<CompletedSegment>,
     next_pts: i64,
     has_submitted_first_frame: bool,
@@ -402,7 +405,11 @@ impl CapturePipeline {
         video_cfg.validate()?;
         let gpu = GpuContext::new_for_adapter(video_cfg.gpu_adapter.as_deref())?;
         let hw_device = FfmpegHwDevice::from_d3d11_device(&gpu.device)?;
-        let encoder = FfmpegHwEncoder::open(&hw_device, &video_cfg)?;
+        // Dedicated sibling D3D11 device for the async video encoder thread so NVENC never
+        // lock-contends with `afterimage-capture` on `ID3D11Multithread` during 99% game bursts.
+        let enc_gpu = gpu.new_sibling_on_same_adapter()?;
+        let enc_hw_device = FfmpegHwDevice::from_d3d11_device(&enc_gpu.device)?;
+        let encoder = FfmpegHwEncoder::open(&enc_hw_device, &video_cfg)?;
         let scaler = GpuScaler::new(video_cfg.width, video_cfg.height, video_cfg.fps);
 
         let active_source = ActiveSource::open(
@@ -443,6 +450,9 @@ impl CapturePipeline {
         };
 
         let muxer_template = Self::create_muxer_template(&encoder, audio_encoders.as_ref())?;
+        let clip_muxer_template = Self::create_muxer_template(&encoder, audio_encoders.as_ref())?;
+        let video_encoder =
+            AsyncVideoEncoder::start(&gpu, enc_gpu, enc_hw_device, encoder, &video_cfg)?;
         let mut mux_writer =
             AsyncMuxerWriter::start(muxer_template, DEFAULT_MUXER_QUEUE_CAPACITY)?;
 
@@ -467,7 +477,8 @@ impl CapturePipeline {
             active_source,
             overlay_compositor: None,
             scaler,
-            encoder,
+            video_encoder,
+            clip_muxer_template,
             hw_device,
             gpu,
             capture_cursor: video_cfg.capture_cursor,
@@ -481,6 +492,7 @@ impl CapturePipeline {
             active_segment_audio_start_pts: 0,
             active_segment_first_keyframe: None,
             pending_splits: VecDeque::new(),
+            pending_audio_for_split: VecDeque::new(),
             completed_segments: Vec::new(),
             next_pts: 0,
             has_submitted_first_frame: false,
@@ -523,8 +535,9 @@ impl CapturePipeline {
         self.observer = observer;
     }
 
-    pub fn video_encoder(&self) -> &FfmpegHwEncoder {
-        &self.encoder
+    /// Opens an MP4 clip muxer from the immutable `MuxerTemplate` without touching the active encoder thread.
+    pub fn open_clip_mp4_muxer(&self, output_mp4_path: &Path) -> Result<MkvMuxer> {
+        self.clip_muxer_template.open_mp4_muxer(output_mp4_path)
     }
 
     pub fn audio_encoder_refs(&self) -> Vec<&FfmpegAudioEncoder> {
@@ -585,7 +598,7 @@ impl CapturePipeline {
     }
 
     pub fn encoder_name(&self) -> &str {
-        self.encoder.encoder_name()
+        self.video_encoder.encoder_name()
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -700,9 +713,10 @@ impl CapturePipeline {
         })
     }
 
-    /// Executes a single QPC-anchored capture -> scale -> encode -> audio mix/encode -> async mux tick.
+    /// Executes a single QPC-anchored capture -> scale/overlay -> async handoff -> packet drain -> audio tick.
     pub fn step_frame(&mut self, force_keyframe: bool) -> Result<()> {
         self.mux_writer.check_error()?;
+        self.video_encoder.check_error()?;
         let (pts, skipped_slots) = self.pacer.wait_next_tick();
         let work_start = Instant::now();
 
@@ -723,8 +737,7 @@ impl CapturePipeline {
         self.last_source_frame_seq = sample.frame_seq;
 
         let t_scale = Instant::now();
-        let gpu_frame = self.encoder.acquire_gpu_frame()?;
-        let uses_bgra = self.encoder.uses_bgra_input();
+        let handoff_slot = self.video_encoder.acquire_handoff_slot()?;
         let should_burn_keys = self.keyboard_overlay_cfg.burn_into_recording
             && (!self.keyboard_overlay_cfg.disable_in_desktop_mode || self.active_source_is_game);
 
@@ -739,61 +752,63 @@ impl CapturePipeline {
             }
             if let Some(comp) = self.overlay_compositor.as_mut() {
                 let comp_tex = comp.composite_texture().clone();
+                self.scaler.copy_or_scale_to_bgra(
+                    &self.gpu,
+                    &self.hw_device,
+                    &sample.texture,
+                    sample.crop,
+                    &comp_tex,
+                    0,
+                )?;
                 {
                     let _lock = self.hw_device.lock();
-                    self.scaler
-                        .scale_to_bgra(&self.gpu, &sample.texture, sample.crop, &comp_tex)?;
                     comp.draw_overlay_onto_composite(
                         &self.gpu,
                         &self.keyboard_overlay_cfg,
                         current_pressed_key_mask(),
                     )?;
+                    unsafe {
+                        self.gpu.context.CopyResource(&handoff_slot.texture, &comp_tex);
+                    }
                 }
-                self.scaler.prepare_encoder_frame(
-                    &self.gpu,
-                    &self.hw_device,
-                    &comp_tex,
-                    None,
-                    gpu_frame.texture(),
-                    gpu_frame.array_index(),
-                    uses_bgra,
-                )?;
             } else {
-                self.scaler.prepare_encoder_frame(
+                self.scaler.copy_or_scale_to_bgra(
                     &self.gpu,
                     &self.hw_device,
                     &sample.texture,
                     sample.crop,
-                    gpu_frame.texture(),
-                    gpu_frame.array_index(),
-                    uses_bgra,
+                    &handoff_slot.texture,
+                    0,
                 )?;
             }
         } else {
-            self.scaler.prepare_encoder_frame(
+            self.scaler.copy_or_scale_to_bgra(
                 &self.gpu,
                 &self.hw_device,
                 &sample.texture,
                 sample.crop,
-                gpu_frame.texture(),
-                gpu_frame.array_index(),
-                uses_bgra,
+                &handoff_slot.texture,
+                0,
             )?;
         }
-        let scale_ms = t_scale.elapsed().as_secs_f64() * 1000.0;
 
         let is_first_frame = !self.has_submitted_first_frame;
         self.has_submitted_first_frame = true;
         self.next_pts = pts + 1;
 
-        let t_encode = Instant::now();
-        let packets =
-            self.encoder
-                .encode_frame(gpu_frame, pts, force_keyframe || is_first_frame)?;
-        let encode_ms = t_encode.elapsed().as_secs_f64() * 1000.0;
+        self.video_encoder
+            .submit_handoff_slot(handoff_slot, pts, force_keyframe || is_first_frame)?;
+        let scale_ms = t_scale.elapsed().as_secs_f64() * 1000.0;
 
+        // Drain any already-encoded video packets from the async encoder thread without blocking.
         let t_mux = Instant::now();
-        self.route_video_packets(packets)?;
+        let mut encode_ms = 0.0f64;
+        for batch in self.video_encoder.drain_ready_batches() {
+            encode_ms = encode_ms.max(batch.encode_ms);
+            if !batch.packets.is_empty() {
+                self.route_video_packets(batch.packets)?;
+            }
+        }
         let mux_ms = t_mux.elapsed().as_secs_f64() * 1000.0;
 
         let t_audio = Instant::now();
@@ -810,7 +825,7 @@ impl CapturePipeline {
         };
         if work_ms > 12.0 || skipped_slots > 0 {
             tracing::warn!(
-                "Capture tick spike pts={} skipped={} total={:.2}ms (sample={:.2}ms scale={:.2}ms encode={:.2}ms mux={:.2}ms audio={:.2}ms)",
+                "Capture tick spike pts={} skipped={} total={:.2}ms (sample={:.2}ms scale={:.2}ms bg_encode={:.2}ms mux={:.2}ms audio={:.2}ms)",
                 pts,
                 skipped_slots,
                 work_ms,
@@ -901,8 +916,14 @@ impl CapturePipeline {
                         tracing::warn!(
                             "Split at PTS {} did not land on a keyframe (encoder={})",
                             pkt.pts,
-                            self.encoder.encoder_name()
+                            self.video_encoder.encoder_name()
                         );
+                    }
+                    // Release any audio packets held across the async encoder latency window for this split.
+                    if !self.pending_audio_for_split.is_empty() {
+                        let held: Vec<(u32, EncodedPacket)> =
+                            self.pending_audio_for_split.drain(..).collect();
+                        self.route_audio_packets(held)?;
                     }
                 } else {
                     break;
@@ -931,7 +952,18 @@ impl CapturePipeline {
     }
 
     fn route_audio_packets(&mut self, packets: Vec<(u32, EncodedPacket)>) -> Result<()> {
+        let split_audio_cutoff = self
+            .pending_splits
+            .front()
+            .map(|s| self.video_pts_to_audio_samples(s.trigger_pts) - 2048);
+
         for (track_idx, pkt) in packets {
+            if let Some(cutoff) = split_audio_cutoff {
+                if pkt.pts >= cutoff {
+                    self.pending_audio_for_split.push_back((track_idx, pkt));
+                    continue;
+                }
+            }
             if pkt.pts > self.last_audio_pts_samples {
                 self.last_audio_pts_samples = pkt.pts;
             }
@@ -1004,11 +1036,20 @@ impl CapturePipeline {
         )
     }
 
-    /// Flushes remaining delayed video & audio packets and waits for the async disk-writer
-    /// thread to finalize and close all open MKVs cleanly.
+    /// Flushes remaining queued/delayed video & audio packets and waits for the async encoder
+    /// and disk-writer threads to finalize and close all open MKVs cleanly.
     pub fn finish(mut self) -> Result<PipelineSummary> {
-        let flushed_video = self.encoder.flush()?;
-        self.route_video_packets(flushed_video)?;
+        let encoder_name = self.video_encoder.encoder_name().to_string();
+        let flushed_batches = self.video_encoder.flush_and_join()?;
+        for batch in flushed_batches {
+            if !batch.packets.is_empty() {
+                self.route_video_packets(batch.packets)?;
+            }
+        }
+        if !self.pending_audio_for_split.is_empty() {
+            let held: Vec<(u32, EncodedPacket)> = self.pending_audio_for_split.drain(..).collect();
+            self.route_audio_packets(held)?;
+        }
 
         if self.audio_engine.is_some() && self.audio_encoders.is_some() {
             // Wait briefly for the 60 ms audio safety window to catch up to the final video frame.
@@ -1062,10 +1103,17 @@ impl CapturePipeline {
         self.completed_segments.extend(writer_segments);
 
         let metrics = self.metrics.finish();
+        let repeat_pct = if metrics.total_ticks > 0 {
+            (metrics.repeated_frames as f64 / metrics.total_ticks as f64) * 100.0
+        } else {
+            0.0
+        };
         tracing::info!(
-            "Capture session finished: dur={:.2}s ticks={} dropped={} avg={:.2}ms p99={:.2}ms max={:.2}ms | stages max(sample={:.2} scale={:.2} encode={:.2} mux={:.2} audio={:.2} ms)",
+            "Capture session finished: dur={:.2}s ticks={} repeated_frames={} ({:.1}%) dropped={} avg={:.2}ms p99={:.2}ms max={:.2}ms | stages max(sample={:.2} scale={:.2} encode={:.2} mux={:.2} audio={:.2} ms)",
             metrics.elapsed_secs,
             metrics.total_ticks,
+            metrics.repeated_frames,
+            repeat_pct,
             metrics.dropped_frames,
             metrics.avg_frame_work_ms,
             metrics.p99_frame_work_ms,
@@ -1078,7 +1126,7 @@ impl CapturePipeline {
         );
         Ok(PipelineSummary {
             adapter_name: self.gpu.adapter_name.clone(),
-            encoder_name: self.encoder.encoder_name().to_string(),
+            encoder_name,
             width: self.video_cfg.width,
             height: self.video_cfg.height,
             fps: self.video_cfg.fps,
@@ -1093,7 +1141,7 @@ impl CapturePipeline {
 mod tests {
     use super::*;
     use recorder_core::{EncoderBackend, RateControl, VideoCodec};
-    use recorder_ffmpeg::{export_trimmed_mp4, probe_media_file};
+    use recorder_ffmpeg::{export_trimmed_mp4, probe_media_file, VideoEncoder};
 
     #[test]
     fn qpc_frame_clock_no_drift_and_no_slowmo_catchup_under_stalls() {

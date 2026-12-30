@@ -349,17 +349,7 @@ pub fn prepare_clip_write(
 ) -> Result<(MkvMuxer, ClipSnapshot, f64)> {
     let t0 = Instant::now();
     let snap = replay.snapshot_clip(duration_secs)?;
-    let audio_refs = pipeline.audio_encoder_refs();
-    let audio_titles = pipeline.audio_track_titles();
-    let muxer = if audio_refs.is_empty() {
-        pipeline.video_encoder().open_mp4_muxer(output_mp4_path)?
-    } else {
-        pipeline.video_encoder().open_mp4_muxer_with_audio(
-            output_mp4_path,
-            &audio_refs,
-            &audio_titles,
-        )?
-    };
+    let muxer = pipeline.open_clip_mp4_muxer(output_mp4_path)?;
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok((muxer, snap, snapshot_ms))
 }
