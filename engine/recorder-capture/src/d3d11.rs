@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use recorder_core::{GpuAdapterInfo, Rect};
 use recorder_ffmpeg::FfmpegHwDevice;
+use std::collections::HashMap;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
@@ -163,6 +164,15 @@ impl GpuContext {
         let dxgi_device: IDXGIDevice = device
             .cast()
             .context("Failed to cast ID3D11Device to IDXGIDevice")?;
+        // Elevate WDDM GPU scheduling priority so lightweight capture/scaling work is not
+        // queued behind a 99%-saturated 3D game frame queue.
+        unsafe {
+            for prio in [7i32, 5, 2] {
+                if dxgi_device.SetGPUThreadPriority(prio).is_ok() {
+                    break;
+                }
+            }
+        }
         let inspectable = unsafe {
             CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
                 .context("CreateDirect3D11DeviceFromDXGIDevice failed")?
@@ -258,6 +268,8 @@ pub struct GpuScaler {
     cached_in_dims: (u32, u32),
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     processor: Option<ID3D11VideoProcessor>,
+    input_view_cache: HashMap<usize, (ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    output_view_cache: HashMap<(usize, u32), (ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     bgra_cached_in_dims: (u32, u32),
     bgra_enumerator: Option<ID3D11VideoProcessorEnumerator>,
     bgra_processor: Option<ID3D11VideoProcessor>,
@@ -273,11 +285,18 @@ impl GpuScaler {
             cached_in_dims: (0, 0),
             enumerator: None,
             processor: None,
+            input_view_cache: HashMap::new(),
+            output_view_cache: HashMap::new(),
             bgra_cached_in_dims: (0, 0),
             bgra_enumerator: None,
             bgra_processor: None,
             fallback_copy_tex: None,
         }
+    }
+
+    /// Releases cached input views (called when hot-swapping capture sources so old ring textures drop promptly).
+    pub fn clear_input_view_cache(&mut self) {
+        self.input_view_cache.clear();
     }
 
     fn ensure_processor(&mut self, gpu: &GpuContext, in_w: u32, in_h: u32) -> Result<()> {
@@ -356,6 +375,8 @@ impl GpuScaler {
         }
 
         self.cached_in_dims = (in_w, in_h);
+        self.input_view_cache.clear();
+        self.output_view_cache.clear();
         self.enumerator = Some(enumerator);
         self.processor = Some(processor);
         Ok(())
@@ -639,75 +660,125 @@ impl GpuScaler {
         let enumerator = self.enumerator.as_ref().unwrap().clone();
         let processor = self.processor.as_ref().unwrap().clone();
 
-        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
-
-        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
-        let direct_res = unsafe {
-            gpu.video_device.CreateVideoProcessorInputView(
-                src_tex,
-                &enumerator,
-                &in_view_desc,
-                Some(&mut in_view),
-            )
-        };
-        if direct_res.is_err() || in_view.is_none() {
-            // GPU-only copy fallback if a driver rejects binding a WGC shared surface directly.
-            let copy_tex = self.get_or_create_fallback_copy(gpu, tex_w, tex_h)?;
-            unsafe {
-                gpu.context.CopyResource(&copy_tex, src_tex);
-                gpu.video_device
-                    .CreateVideoProcessorInputView(
-                        &copy_tex,
-                        &enumerator,
-                        &in_view_desc,
-                        Some(&mut in_view),
-                    )
-                    .context("CreateVideoProcessorInputView failed on fallback GPU texture")?;
-            }
-        }
-        let in_view = in_view.ok_or_else(|| anyhow!("VideoProcessorInputView was null"))?;
-
-        let out_view_desc = if dst_array_index == 0 {
-            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
+        let src_key = src_tex.as_raw() as usize;
+        let in_view = if let Some((cached_tex, cached_view)) = self.input_view_cache.get(&src_key) {
+            if cached_tex.as_raw() == src_tex.as_raw() {
+                Some(cached_view.clone())
+            } else {
+                None
             }
         } else {
-            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2DARRAY,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2DArray: D3D11_TEX2D_ARRAY_VPOV {
-                        MipSlice: 0,
-                        FirstArraySlice: dst_array_index,
-                        ArraySize: 1,
+            None
+        };
+
+        let in_view = match in_view {
+            Some(v) => v,
+            None => {
+                let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
                     },
-                },
+                };
+
+                let mut created: Option<ID3D11VideoProcessorInputView> = None;
+                let direct_res = unsafe {
+                    gpu.video_device.CreateVideoProcessorInputView(
+                        src_tex,
+                        &enumerator,
+                        &in_view_desc,
+                        Some(&mut created),
+                    )
+                };
+                if direct_res.is_ok() && created.is_some() {
+                    let view = created.unwrap();
+                    if self.input_view_cache.len() >= 16 {
+                        self.input_view_cache.clear();
+                    }
+                    self.input_view_cache
+                        .insert(src_key, (src_tex.clone(), view.clone()));
+                    view
+                } else {
+                    // GPU-only copy fallback if a driver rejects binding a shared surface directly.
+                    let copy_tex = self.get_or_create_fallback_copy(gpu, tex_w, tex_h)?;
+                    unsafe {
+                        gpu.context.CopyResource(&copy_tex, src_tex);
+                        gpu.video_device
+                            .CreateVideoProcessorInputView(
+                                &copy_tex,
+                                &enumerator,
+                                &in_view_desc,
+                                Some(&mut created),
+                            )
+                            .context("CreateVideoProcessorInputView failed on fallback GPU texture")?;
+                    }
+                    created.ok_or_else(|| anyhow!("VideoProcessorInputView was null"))?
+                }
             }
         };
 
-        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-        unsafe {
-            gpu.video_device
-                .CreateVideoProcessorOutputView(
-                    dst_nv12_tex,
-                    &enumerator,
-                    &out_view_desc,
-                    Some(&mut out_view),
-                )
-                .context("CreateVideoProcessorOutputView(NV12) failed")?;
-        }
-        let out_view = out_view.ok_or_else(|| anyhow!("VideoProcessorOutputView was null"))?;
+        let dst_key = (dst_nv12_tex.as_raw() as usize, dst_array_index);
+        let out_view = if let Some((cached_tex, cached_view)) = self.output_view_cache.get(&dst_key) {
+            if cached_tex.as_raw() == dst_nv12_tex.as_raw() {
+                Some(cached_view.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let out_view = match out_view {
+            Some(v) => v,
+            None => {
+                let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    dst_nv12_tex.GetDesc(&mut dst_desc);
+                }
+                let out_view_desc = if dst_desc.ArraySize > 1 || dst_array_index > 0 {
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                            Texture2DArray: D3D11_TEX2D_ARRAY_VPOV {
+                                MipSlice: 0,
+                                FirstArraySlice: dst_array_index,
+                                ArraySize: 1,
+                            },
+                        },
+                    }
+                } else {
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                        },
+                    }
+                };
+
+                let mut created: Option<ID3D11VideoProcessorOutputView> = None;
+                unsafe {
+                    gpu.video_device
+                        .CreateVideoProcessorOutputView(
+                            dst_nv12_tex,
+                            &enumerator,
+                            &out_view_desc,
+                            Some(&mut created),
+                        )
+                        .context("CreateVideoProcessorOutputView(NV12) failed")?;
+                }
+                let view = created.ok_or_else(|| anyhow!("VideoProcessorOutputView was null"))?;
+                if self.output_view_cache.len() >= 32 {
+                    self.output_view_cache.clear();
+                }
+                self.output_view_cache
+                    .insert(dst_key, (dst_nv12_tex.clone(), view.clone()));
+                view
+            }
+        };
 
         let src_win = RECT {
             left: crop.left,

@@ -874,7 +874,11 @@ impl AutoRecorder {
                 .as_ref()
                 .map(|m| m.len())
                 .unwrap_or(seg.bytes_written);
-            let duration_secs = seg.packets_written as f64 / fps;
+            let duration_secs = if seg.duration_secs > 0.0 {
+                seg.duration_secs
+            } else {
+                seg.packets_written as f64 / fps
+            };
             let path_key = seg.path.to_string_lossy().to_ascii_lowercase();
             let started_at = self
                 .segment_start_times

@@ -46,14 +46,127 @@ impl Drop for TimerPeriodGuard {
     }
 }
 
+/// Result of a single QPC-anchored frame pacing decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickDecision {
+    /// Presentation timestamp in `1/fps` ticks strictly anchored to `origin_qpc`.
+    pub pts: i64,
+    /// Target QPC counter to sleep until before sampling/encoding (equal to `now_qpc` when already due).
+    pub wait_until_qpc: i64,
+    /// Number of missed `1/fps` frame slots skipped because the previous tick overran wall-clock time.
+    pub skipped_slots: u64,
+}
+
+/// Pure QPC-anchored video frame slot clock (separated from OS sleep primitives for deterministic testing).
+///
+/// Maps monotonic Windows QPC time onto the `1/fps` presentation grid anchored to `origin_qpc`:
+/// - On time (`now < target_qpc(last_slot + 1)`): sleeps to exact grid `last_slot + 1` (jitter-free CFR).
+/// - Overrun (`now >= target_qpc(last_slot + 1)`): snaps `last_slot` forward to the real QPC wall-clock
+///   slot `floor((now - origin_qpc) * fps / qpc_freq)` (clamped `>= last_slot + 1`) so video never
+///   compresses time (no speed-up), never burst-spins past real time (no slow-motion catch-up), and
+///   never accumulates drift against QPC-anchored audio tracks.
+#[derive(Debug, Clone)]
+pub struct QpcFrameClock {
+    fps: u32,
+    qpc_freq: i64,
+    origin_qpc: i64,
+    has_emitted: bool,
+    last_slot: i64,
+    dropped_slots: u64,
+}
+
+impl QpcFrameClock {
+    pub fn new(fps: u32, qpc_freq: i64, origin_qpc: i64) -> Self {
+        Self {
+            fps: fps.max(1),
+            qpc_freq: qpc_freq.max(1),
+            origin_qpc,
+            has_emitted: false,
+            last_slot: 0,
+            dropped_slots: 0,
+        }
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    pub fn dropped_slots(&self) -> u64 {
+        self.dropped_slots
+    }
+
+    pub fn last_slot(&self) -> i64 {
+        self.last_slot
+    }
+
+    #[inline]
+    pub fn slot_to_qpc(&self, slot: i64) -> i64 {
+        self.origin_qpc
+            + ((slot as i128 * self.qpc_freq as i128) / self.fps as i128) as i64
+    }
+
+    #[inline]
+    pub fn qpc_to_slot(&self, now_qpc: i64) -> i64 {
+        let delta = now_qpc.saturating_sub(self.origin_qpc).max(0) as i128;
+        ((delta * self.fps as i128) / self.qpc_freq as i128) as i64
+    }
+
+    pub fn plan_next_tick(&mut self, now_qpc: i64) -> TickDecision {
+        if !self.has_emitted {
+            let wall_slot = self.qpc_to_slot(now_qpc);
+            let skipped = wall_slot.max(0) as u64;
+            self.has_emitted = true;
+            self.last_slot = wall_slot;
+            self.dropped_slots = self.dropped_slots.saturating_add(skipped);
+            return TickDecision {
+                pts: wall_slot,
+                wait_until_qpc: now_qpc,
+                skipped_slots: skipped,
+            };
+        }
+
+        let next_slot = self.last_slot + 1;
+        let target_qpc = self.slot_to_qpc(next_slot);
+        if now_qpc < target_qpc {
+            self.last_slot = next_slot;
+            TickDecision {
+                pts: next_slot,
+                wait_until_qpc: target_qpc,
+                skipped_slots: 0,
+            }
+        } else {
+            let wall_slot = self.qpc_to_slot(now_qpc).max(next_slot);
+            let skipped = (wall_slot - next_slot) as u64;
+            self.last_slot = wall_slot;
+            self.dropped_slots = self.dropped_slots.saturating_add(skipped);
+            TickDecision {
+                pts: wall_slot,
+                wait_until_qpc: now_qpc,
+                skipped_slots: skipped,
+            }
+        }
+    }
+
+    /// Reconciles `pts` after sleeping in case the OS scheduler woke the thread >= 1 frame late.
+    pub fn reconcile_after_wait(&mut self, planned_pts: i64, woke_qpc: i64) -> (i64, u64) {
+        let woke_slot = self.qpc_to_slot(woke_qpc);
+        if woke_slot > planned_pts {
+            let extra_skipped = (woke_slot - planned_pts) as u64;
+            self.last_slot = woke_slot;
+            self.dropped_slots = self.dropped_slots.saturating_add(extra_skipped);
+            (woke_slot, extra_skipped)
+        } else {
+            (planned_pts, 0)
+        }
+    }
+}
+
 /// Steady high-resolution pacer anchored directly to the shared Windows QPC clock.
 struct HighResPacer {
     _period_guard: TimerPeriodGuard,
     timer: Option<HANDLE>,
-    fps: u32,
     qpc_freq: i64,
-    origin_qpc: i64,
-    tick_index: u64,
+    clock: QpcFrameClock,
 }
 
 impl HighResPacer {
@@ -68,24 +181,24 @@ impl HighResPacer {
             )
             .ok()
         };
+        let qpc_freq = qpc_frequency();
         Self {
             _period_guard: guard,
             timer,
-            fps: fps.max(1),
-            qpc_freq: qpc_frequency(),
-            origin_qpc,
-            tick_index: 0,
+            qpc_freq,
+            clock: QpcFrameClock::new(fps, qpc_freq, origin_qpc),
         }
     }
 
-    fn wait_next_tick(&mut self) {
-        self.tick_index += 1;
-        let target_qpc = self.origin_qpc
-            + ((self.tick_index as i128 * self.qpc_freq as i128) / self.fps as i128) as i64;
+    /// Waits (if ahead of wall-clock) and returns `(qpc_anchored_pts, skipped_slots)`.
+    fn wait_next_tick(&mut self) -> (i64, u64) {
         let now = qpc_now();
-        if now >= target_qpc {
-            return;
+        let decision = self.clock.plan_next_tick(now);
+        if decision.wait_until_qpc <= now {
+            return (decision.pts, decision.skipped_slots);
         }
+
+        let target_qpc = decision.wait_until_qpc;
         let wait_secs = (target_qpc - now) as f64 / self.qpc_freq as f64;
         let wait_ns = (wait_secs * 1_000_000_000.0) as u64;
         if let Some(handle) = self.timer {
@@ -103,6 +216,10 @@ impl HighResPacer {
         while qpc_now() < target_qpc {
             std::hint::spin_loop();
         }
+
+        let woke = qpc_now();
+        let (final_pts, extra_skipped) = self.clock.reconcile_after_wait(decision.pts, woke);
+        (final_pts, decision.skipped_slots + extra_skipped)
     }
 }
 
@@ -132,6 +249,7 @@ struct DrainingMuxer {
     muxer: MkvMuxer,
     source_label: String,
     video_start_pts: i64,
+    video_end_pts: i64,
     audio_start_pts: i64,
     audio_end_pts: i64,
     first_packet_is_keyframe: bool,
@@ -146,6 +264,8 @@ pub struct CompletedSegment {
     pub audio_track_count: u32,
     pub bytes_written: u64,
     pub start_pts: i64,
+    pub end_pts: i64,
+    pub duration_secs: f64,
     pub first_packet_is_keyframe: bool,
 }
 
@@ -219,23 +339,26 @@ fn source_game_pid(spec: &CaptureSourceSpec) -> Option<u32> {
 /// Steady-clock zero-copy GPU capture -> D3D11 scaling -> NVENC + 5-track WASAPI AAC -> MKV pipeline
 /// with seamless single-encoder hot-swapping between window and desktop sources.
 pub struct CapturePipeline {
-    gpu: GpuContext,
-    hw_device: FfmpegHwDevice,
-    encoder: FfmpegHwEncoder,
+    active_source: ActiveSource,
+    overlay_compositor: Option<GpuOverlayCompositor>,
     scaler: GpuScaler,
+    encoder: FfmpegHwEncoder,
+    hw_device: FfmpegHwDevice,
+    gpu: GpuContext,
     video_cfg: VideoQualityConfig,
     capture_cursor: bool,
     hide_capture_border: bool,
-    active_source: ActiveSource,
     active_muxer: Option<MkvMuxer>,
     draining_muxers: VecDeque<DrainingMuxer>,
     active_segment_label: String,
     active_segment_start_pts: i64,
+    active_segment_last_pts: Option<i64>,
     active_segment_audio_start_pts: i64,
     active_segment_first_keyframe: Option<bool>,
     pending_splits: VecDeque<PendingSplit>,
     completed_segments: Vec<CompletedSegment>,
     next_pts: i64,
+    has_submitted_first_frame: bool,
     last_source_frame_seq: u64,
     origin_qpc: i64,
     pacer: HighResPacer,
@@ -246,7 +369,6 @@ pub struct CapturePipeline {
     observer: Option<Box<dyn PacketObserver>>,
     keyboard_overlay_cfg: KeyboardOverlayConfig,
     active_source_is_game: bool,
-    overlay_compositor: Option<GpuOverlayCompositor>,
 }
 
 impl CapturePipeline {
@@ -298,6 +420,7 @@ impl CapturePipeline {
             video_cfg.capture_cursor,
             hide_capture_border,
             video_cfg.capture_method,
+            video_cfg.fps,
         )?;
 
         let wait_start = Instant::now();
@@ -347,24 +470,28 @@ impl CapturePipeline {
 
         let pacer = HighResPacer::new(video_cfg.fps, origin_qpc);
         let metrics = MetricsTracker::start();
+        let active_source_label = active_source.label().to_string();
 
         Ok(Self {
-            gpu,
-            hw_device,
-            encoder,
+            active_source,
+            overlay_compositor: None,
             scaler,
+            encoder,
+            hw_device,
+            gpu,
             capture_cursor: video_cfg.capture_cursor,
             hide_capture_border,
-            active_segment_label: active_source.label().to_string(),
-            active_source,
+            active_segment_label: active_source_label,
             active_muxer,
             draining_muxers: VecDeque::new(),
             active_segment_start_pts: 0,
+            active_segment_last_pts: None,
             active_segment_audio_start_pts: 0,
             active_segment_first_keyframe: None,
             pending_splits: VecDeque::new(),
             completed_segments: Vec::new(),
             next_pts: 0,
+            has_submitted_first_frame: false,
             last_source_frame_seq: 0,
             origin_qpc,
             pacer,
@@ -376,7 +503,6 @@ impl CapturePipeline {
             observer: None,
             keyboard_overlay_cfg: KeyboardOverlayConfig::default(),
             active_source_is_game: matches!(initial_source, CaptureSourceSpec::Window { .. }),
-            overlay_compositor: None,
         })
     }
 
@@ -532,6 +658,7 @@ impl CapturePipeline {
             self.capture_cursor,
             self.hide_capture_border,
             self.video_cfg.capture_method,
+            self.video_cfg.fps,
         )
         .with_context(|| format!("Failed to open new source '{}'", new_spec.label()))?;
 
@@ -556,6 +683,7 @@ impl CapturePipeline {
         self.active_source_is_game = matches!(new_spec, CaptureSourceSpec::Window { .. });
 
         // Swap the active source now that a real GPU frame is ready, then drop old source cleanly.
+        self.scaler.clear_input_view_cache();
         let old_source = std::mem::replace(&mut self.active_source, new_source);
         drop(old_source);
         self.last_source_frame_seq = 0;
@@ -579,11 +707,9 @@ impl CapturePipeline {
         })
     }
 
-    /// Executes a single steady-clock capture -> scale -> encode -> audio mix/encode -> mux tick.
+    /// Executes a single QPC-anchored capture -> scale -> encode -> audio mix/encode -> mux tick.
     pub fn step_frame(&mut self, force_keyframe: bool) -> Result<()> {
-        if self.next_pts > 0 {
-            self.pacer.wait_next_tick();
-        }
+        let (pts, skipped_slots) = self.pacer.wait_next_tick();
         let work_start = Instant::now();
 
         let sample = self
@@ -596,7 +722,8 @@ impl CapturePipeline {
                 )
             })?;
 
-        let is_repeat = sample.frame_seq == self.last_source_frame_seq && self.next_pts > 0;
+        let is_repeat =
+            sample.frame_seq == self.last_source_frame_seq && self.has_submitted_first_frame;
         self.last_source_frame_seq = sample.frame_seq;
 
         let gpu_frame = self.encoder.acquire_gpu_frame()?;
@@ -653,10 +780,10 @@ impl CapturePipeline {
             )?;
         }
 
-        let pts = self.next_pts;
-        self.next_pts += 1;
+        let is_first_frame = !self.has_submitted_first_frame;
+        self.has_submitted_first_frame = true;
+        self.next_pts = pts + 1;
 
-        let is_first_frame = pts == 0;
         let packets =
             self.encoder
                 .encode_frame(gpu_frame, pts, force_keyframe || is_first_frame)?;
@@ -665,7 +792,7 @@ impl CapturePipeline {
         self.drain_and_route_audio()?;
 
         let work_ms = work_start.elapsed().as_secs_f64() * 1000.0;
-        self.metrics.record_tick(work_ms, is_repeat);
+        self.metrics.record_tick(work_ms, is_repeat, skipped_slots);
         Ok(())
     }
 
@@ -701,6 +828,11 @@ impl CapturePipeline {
 
                     // Move old muxer into draining queue if audio still has ~60 ms in flight, else finish immediately.
                     if let Some(old_muxer) = self.active_muxer.take() {
+                        let old_end_pts = self
+                            .active_segment_last_pts
+                            .map(|p| p + 1)
+                            .unwrap_or(pkt.pts)
+                            .max(self.active_segment_start_pts);
                         if self.audio_encoders.is_some()
                             && self.last_audio_pts_samples < audio_split_pts
                         {
@@ -708,6 +840,7 @@ impl CapturePipeline {
                                 muxer: old_muxer,
                                 source_label: self.active_segment_label.clone(),
                                 video_start_pts: self.active_segment_start_pts,
+                                video_end_pts: old_end_pts,
                                 audio_start_pts: self.active_segment_audio_start_pts,
                                 audio_end_pts: audio_split_pts,
                                 first_packet_is_keyframe: self
@@ -719,6 +852,7 @@ impl CapturePipeline {
                                 old_muxer,
                                 self.active_segment_label.clone(),
                                 self.active_segment_start_pts,
+                                old_end_pts,
                                 self.active_segment_first_keyframe.unwrap_or(false),
                             )?;
                         }
@@ -734,6 +868,7 @@ impl CapturePipeline {
                     };
                     self.active_segment_label = split.source_label;
                     self.active_segment_start_pts = pkt.pts;
+                    self.active_segment_last_pts = None;
                     self.active_segment_audio_start_pts = audio_split_pts;
                     self.active_segment_first_keyframe = Some(pkt.is_keyframe);
                     if !pkt.is_keyframe {
@@ -758,6 +893,10 @@ impl CapturePipeline {
 
             if let Some(muxer) = self.active_muxer.as_mut() {
                 muxer.write_packet(&pkt, self.active_segment_start_pts)?;
+                self.active_segment_last_pts = Some(
+                    self.active_segment_last_pts
+                        .map_or(pkt.pts, |prev| prev.max(pkt.pts)),
+                );
             }
         }
         Ok(())
@@ -807,6 +946,7 @@ impl CapturePipeline {
                     dm.muxer,
                     dm.source_label,
                     dm.video_start_pts,
+                    dm.video_end_pts,
                     dm.first_packet_is_keyframe,
                 )?;
             } else {
@@ -821,8 +961,16 @@ impl CapturePipeline {
         muxer: MkvMuxer,
         source_label: String,
         start_pts: i64,
+        end_pts: i64,
         first_packet_is_keyframe: bool,
     ) -> Result<()> {
+        let fps = self.video_cfg.fps.max(1) as f64;
+        let span_ticks = (end_pts - start_pts).max(0);
+        let duration_secs = if span_ticks > 0 {
+            span_ticks as f64 / fps
+        } else {
+            muxer.packets_written() as f64 / fps
+        };
         let seg = CompletedSegment {
             path: muxer.path().to_path_buf(),
             source_label,
@@ -831,6 +979,8 @@ impl CapturePipeline {
             audio_track_count: muxer.audio_track_count(),
             bytes_written: muxer.bytes_written(),
             start_pts,
+            end_pts,
+            duration_secs,
             first_packet_is_keyframe,
         };
         muxer.finish()?;
@@ -874,14 +1024,20 @@ impl CapturePipeline {
                 dm.muxer,
                 dm.source_label,
                 dm.video_start_pts,
+                dm.video_end_pts,
                 dm.first_packet_is_keyframe,
             )?;
         }
         if let Some(muxer) = self.active_muxer.take() {
             let label = self.active_segment_label.clone();
             let start_pts = self.active_segment_start_pts;
+            let end_pts = self
+                .active_segment_last_pts
+                .map(|p| p + 1)
+                .unwrap_or(self.next_pts)
+                .max(start_pts);
             let kf = self.active_segment_first_keyframe.unwrap_or(false);
-            self.finish_muxer(muxer, label, start_pts, kf)?;
+            self.finish_muxer(muxer, label, start_pts, end_pts, kf)?;
         }
 
         let audio_tracks = self.audio_track_count();
@@ -895,5 +1051,279 @@ impl CapturePipeline {
             segments: self.completed_segments,
             metrics: self.metrics.finish(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recorder_core::{EncoderBackend, RateControl, VideoCodec};
+    use recorder_ffmpeg::{export_trimmed_mp4, probe_media_file};
+
+    #[test]
+    fn qpc_frame_clock_no_drift_and_no_slowmo_catchup_under_stalls() {
+        let freq: i64 = 10_000_000; // 10 MHz (standard Windows QPC frequency)
+        let origin: i64 = 50_000_000;
+        let fps: u32 = 60;
+        let mut clock = QpcFrameClock::new(fps, freq, origin);
+
+        let ms_to_qpc = |ms: f64| -> i64 { (ms * (freq as f64) / 1000.0).round() as i64 };
+
+        // Simulated frame work durations (ms):
+        // - 30 smooth frames (3 ms)
+        // - Heavy Overwatch stalls: 25, 42, 85, 150, 60 ms
+        // - Sustained 40 FPS overload: 120 frames taking 25 ms each (= 3.0 s real time)
+        // - Instant GPU load drop (killcam/menu): 120 fast ticks taking 3 ms each (= 2.0 s real time)
+        let mut work_ms_schedule = Vec::new();
+        work_ms_schedule.extend(std::iter::repeat(3.0).take(30));
+        work_ms_schedule.extend([25.0, 42.0, 85.0, 150.0, 60.0]);
+        work_ms_schedule.extend(std::iter::repeat(25.0).take(120));
+        work_ms_schedule.extend(std::iter::repeat(3.0).take(120));
+
+        let mut now_qpc = origin;
+        let mut emitted: Vec<(i64, i64, bool)> = Vec::new(); // (pts, capture_qpc, slept)
+
+        for (idx, work_ms) in work_ms_schedule.iter().enumerate() {
+            let decision = clock.plan_next_tick(now_qpc);
+            let slept = decision.wait_until_qpc > now_qpc;
+            if slept {
+                now_qpc = decision.wait_until_qpc;
+            }
+            let (pts, _) = clock.reconcile_after_wait(decision.pts, now_qpc);
+
+            if let Some(&(prev_pts, _, _)) = emitted.last() {
+                assert!(
+                    pts > prev_pts,
+                    "PTS must be strictly monotonic at frame {}: {} <= {}",
+                    idx,
+                    pts,
+                    prev_pts
+                );
+            }
+
+            // Verify every frame's stamped PTS stays within 1 frame of real wall-clock QPC!
+            let wall_secs = (now_qpc - origin) as f64 / freq as f64;
+            let pts_secs = pts as f64 / fps as f64;
+            assert!(
+                (wall_secs - pts_secs).abs() <= (1.0 / fps as f64) + 1e-6,
+                "Frame {} drifted from QPC clock: wall={:.4}s pts={:.4}s",
+                idx,
+                wall_secs,
+                pts_secs
+            );
+
+            emitted.push((pts, now_qpc, slept));
+            now_qpc += ms_to_qpc(*work_ms);
+        }
+
+        // Verify zero cumulative drift at end of session.
+        let last_pts = emitted.last().unwrap().0;
+        let final_video_dur = (last_pts + 1) as f64 / fps as f64;
+        let final_wall_secs = (emitted.last().unwrap().1 - origin) as f64 / freq as f64;
+        assert!(
+            (final_video_dur - final_wall_secs).abs() <= (2.0 / fps as f64),
+            "Cumulative video drift detected: video_dur={:.4}s vs wall={:.4}s",
+            final_video_dur,
+            final_wall_secs
+        );
+
+        // Verify ZERO >60 Hz slow-motion catch-up burst when GPU load eases into the final 120 fast ticks!
+        let recovery_start = emitted.len() - 120;
+        let recovery_slice = &emitted[recovery_start..];
+        // Skip the very first recovery tick (which may execute immediately after the last 25 ms stall);
+        // every subsequent fast tick MUST sleep to pace at 60 Hz!
+        for w in recovery_slice[1..].windows(2) {
+            let dt_ms = (w[1].1 - w[0].1) as f64 * 1000.0 / freq as f64;
+            assert!(
+                w[1].2,
+                "Expected pacer to sleep during recovery instead of burst-spinning (dt={:.2} ms)",
+                dt_ms
+            );
+            assert!(
+                dt_ms >= 16.0 && dt_ms <= 17.5,
+                "Recovery tick spacing should be steady 60 Hz (~16.67 ms), got {:.2} ms",
+                dt_ms
+            );
+            assert_eq!(w[1].0 - w[0].0, 1, "Recovery ticks must step PTS by +1");
+        }
+        assert!(
+            clock.dropped_slots() > 0,
+            "Expected dropped slots to be counted during 25-150 ms stalls"
+        );
+    }
+
+    #[test]
+    fn qpc_frame_clock_reconciles_late_os_timer_wakeup() {
+        let freq: i64 = 10_000_000;
+        let origin: i64 = 1_000_000;
+        let mut clock = QpcFrameClock::new(60, freq, origin);
+
+        let d0 = clock.plan_next_tick(origin);
+        assert_eq!(d0.pts, 0);
+
+        // Frame 1 planned normally while ahead of target (3 ms elapsed).
+        let d1 = clock.plan_next_tick(origin + 30_000);
+        assert_eq!(d1.pts, 1);
+        assert!(d1.wait_until_qpc > origin + 30_000);
+
+        // Simulate OS scheduler preempting the sleep so we wake up at 100 ms (slot 6) instead of 16.7 ms!
+        let (reconciled_pts, extra_skipped) = clock.reconcile_after_wait(d1.pts, origin + 1_000_000);
+        assert_eq!(reconciled_pts, 6);
+        assert_eq!(extra_skipped, 5);
+        assert_eq!(clock.last_slot(), 6);
+
+        // Next tick at 103 ms must sleep until slot 7 (116.7 ms) rather than burst-spinning.
+        let d2 = clock.plan_next_tick(origin + 1_030_000);
+        assert_eq!(d2.pts, 7);
+        assert!(d2.wait_until_qpc > origin + 1_030_000);
+    }
+
+    #[test]
+    fn nvenc_mkv_mp4_and_trimmed_export_preserve_wall_clock_duration_across_stalls() {
+        let Ok(gpu) = GpuContext::new() else {
+            return;
+        };
+        let Ok(hw_device) = FfmpegHwDevice::from_d3d11_device(&gpu.device) else {
+            return;
+        };
+
+        let video_cfg = VideoQualityConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            codec: VideoCodec::Hevc,
+            encoder_backend: EncoderBackend::Auto,
+            rate_control: RateControl::Vbr {
+                target_kbps: 8_000,
+                max_kbps: 12_000,
+            },
+            keyframe_interval_secs: 1,
+            ..Default::default()
+        };
+        let Ok(mut enc) = FfmpegHwEncoder::open(&hw_device, &video_cfg) else {
+            return;
+        };
+        let mut aenc = FfmpegAudioEncoder::open_aac(AUDIO_SAMPLE_RATE, 2, 192).unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "afterimage_stall_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mkv_path = tmp_dir.join("stalled_session.mkv");
+        let clip_mp4_path = tmp_dir.join("stalled_clip.mp4");
+        let trimmed_mp4_path = tmp_dir.join("stalled_trimmed.mp4");
+
+        let mut mkv_muxer = enc
+            .open_mkv_muxer_with_audio(&mkv_path, &[&aenc], &["Full Mix"])
+            .unwrap();
+        let mut mp4_muxer = enc
+            .open_mp4_muxer_with_audio(&clip_mp4_path, &[&aenc], &["Full Mix"])
+            .unwrap();
+
+        // Build a 3.0-second QPC-anchored PTS schedule with simulated 50 ms, 100 ms, and 150 ms stalls
+        // interleaved with normal 60 FPS ticks (total wall span = 180 ticks = 3.000 s, fewer than 180 frames).
+        let mut video_pts_schedule: Vec<i64> = Vec::new();
+        let mut p: i64 = 0;
+        while p < 180 {
+            video_pts_schedule.push(p);
+            if p == 20 {
+                p += 3; // 50 ms stall
+            } else if p == 55 {
+                p += 6; // 100 ms stall
+            } else if p == 100 {
+                p += 9; // 150 ms stall
+            } else if p == 140 {
+                p += 4; // 67 ms stall
+            } else {
+                p += 1;
+            }
+        }
+        assert!(
+            video_pts_schedule.len() < 170,
+            "Schedule should simulate dropped frames"
+        );
+        let last_vpts = *video_pts_schedule.last().unwrap();
+        let expected_secs = (last_vpts + 1) as f64 / 60.0;
+
+        let mut prev_pts: Option<i64> = None;
+        let mut prev_dts: Option<i64> = None;
+        for (i, &pts) in video_pts_schedule.iter().enumerate() {
+            let gpu_frame = enc.acquire_gpu_frame().unwrap();
+            let pkts = enc.encode_frame(gpu_frame, pts, i == 0).unwrap();
+            for pkt in &pkts {
+                assert!(pkt.dts <= pkt.pts, "DTS {} exceeded PTS {}", pkt.dts, pkt.pts);
+                if let Some(pp) = prev_pts {
+                    assert!(pkt.pts > pp, "Non-monotonic video PTS: {} <= {}", pkt.pts, pp);
+                }
+                if let Some(pd) = prev_dts {
+                    assert!(pkt.dts > pd, "Non-monotonic video DTS: {} <= {}", pkt.dts, pd);
+                }
+                prev_pts = Some(pkt.pts);
+                prev_dts = Some(pkt.dts);
+                mkv_muxer.write_packet(pkt, 0).unwrap();
+                mp4_muxer.write_packet(pkt, 0).unwrap();
+            }
+        }
+        for pkt in &enc.flush().unwrap() {
+            assert!(pkt.dts <= pkt.pts, "Flushed DTS {} > PTS {}", pkt.dts, pkt.pts);
+            if let Some(pp) = prev_pts {
+                assert!(pkt.pts > pp, "Non-monotonic flushed video PTS: {} <= {}", pkt.pts, pp);
+            }
+            if let Some(pd) = prev_dts {
+                assert!(pkt.dts > pd, "Non-monotonic flushed video DTS: {} <= {}", pkt.dts, pd);
+            }
+            prev_pts = Some(pkt.pts);
+            prev_dts = Some(pkt.dts);
+            mkv_muxer.write_packet(pkt, 0).unwrap();
+            mp4_muxer.write_packet(pkt, 0).unwrap();
+        }
+
+        // Write QPC-anchored 48 kHz audio spanning the exact same real duration.
+        let target_audio_samples = ((last_vpts + 1) * AUDIO_SAMPLE_RATE as i64) / 60;
+        let frame_sz = aenc.frame_size() as i64;
+        let silence = vec![0.0f32; (frame_sz as usize) * 2];
+        let mut sample_pos = 0i64;
+        while sample_pos + frame_sz <= target_audio_samples {
+            for apkt in &aenc.encode_interleaved_f32(&silence, sample_pos).unwrap() {
+                mkv_muxer.write_audio_packet(0, apkt, 0).unwrap();
+                mp4_muxer.write_audio_packet(0, apkt, 0).unwrap();
+            }
+            sample_pos += frame_sz;
+        }
+        for apkt in &aenc.flush().unwrap() {
+            mkv_muxer.write_audio_packet(0, apkt, 0).unwrap();
+            mp4_muxer.write_audio_packet(0, apkt, 0).unwrap();
+        }
+
+        mkv_muxer.finish().unwrap();
+        mp4_muxer.finish().unwrap();
+
+        let mkv_info = probe_media_file(&mkv_path).unwrap();
+        assert!(
+            (mkv_info.duration_secs - expected_secs).abs() <= 0.06,
+            "MKV duration drifted under stalls: got {:.3}s, expected {:.3}s",
+            mkv_info.duration_secs,
+            expected_secs
+        );
+
+        let mp4_info = probe_media_file(&clip_mp4_path).unwrap();
+        assert!(
+            (mp4_info.duration_secs - expected_secs).abs() <= 0.06,
+            "MP4 clip duration drifted under stalls: got {:.3}s, expected {:.3}s",
+            mp4_info.duration_secs,
+            expected_secs
+        );
+
+        // Verify trimmed MP4 export preserves wall-clock duration across the 100ms & 150ms stalls (0.5s..2.5s = 2.0s).
+        export_trimmed_mp4(&mkv_path, &trimmed_mp4_path, 0.5, 2.5, &[1.0], |_| {}).unwrap();
+        let trimmed_info = probe_media_file(&trimmed_mp4_path).unwrap();
+        assert!(
+            (trimmed_info.duration_secs - 2.0).abs() <= 0.08,
+            "Trimmed MP4 export compressed stalled timeline: got {:.3}s, expected ~2.000s",
+            trimmed_info.duration_secs
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

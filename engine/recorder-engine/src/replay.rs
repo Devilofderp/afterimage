@@ -97,6 +97,14 @@ impl ReplayBuffer {
     }
 
     pub fn push_video(&mut self, pkt: &EncodedPacket, source_label: &str) {
+        // When a brand-new CapturePipeline starts its timeline at PTS 0 (not a hot-swap),
+        // clear stale packets from the previous session so timestamps stay monotonic and
+        // buffered_secs / snapshot_clip never mix two unrelated sessions.
+        if let Some(prev) = self.video.back() {
+            if pkt.pts < prev.pkt.pts {
+                self.clear();
+            }
+        }
         let approx = pkt.size_bytes + PACKET_STRUCT_OVERHEAD_BYTES + source_label.len();
         self.video.push_back(BufferedVideoPacket {
             pkt: pkt.clone(),
@@ -108,6 +116,12 @@ impl ReplayBuffer {
     }
 
     pub fn push_audio(&mut self, track_idx: u32, pkt: &EncodedPacket) {
+        // Guard against audio from a freshly restarted pipeline arriving before its first video packet.
+        if let Some(prev) = self.audio.back() {
+            if pkt.pts + (AUDIO_SAMPLE_RATE as i64) < prev.pkt.pts {
+                self.clear();
+            }
+        }
         let approx = pkt.size_bytes + PACKET_STRUCT_OVERHEAD_BYTES;
         self.audio.push_back(BufferedAudioPacket {
             track_idx,
@@ -438,5 +452,123 @@ mod tests {
             buf.video.front().unwrap().pkt.is_keyframe,
             "Buffer front must always remain aligned to a keyframe after GOP eviction"
         );
+    }
+
+    #[test]
+    fn replay_buffer_clip_preserves_wall_clock_duration_and_sync_across_stalls() {
+        let mut aenc = FfmpegAudioEncoder::open_aac(AUDIO_SAMPLE_RATE, 2, 192).unwrap();
+        let silence = vec![0.0f32; aenc.frame_size() as usize * 2];
+        let mut audio_pkts = Vec::new();
+        // 10 seconds of 48 kHz audio packets.
+        for i in 0..470 {
+            let pkts = aenc
+                .encode_interleaved_f32(&silence, i * aenc.frame_size() as i64)
+                .unwrap();
+            audio_pkts.extend(pkts);
+        }
+        assert!(!audio_pkts.is_empty());
+
+        let mut buf = ReplayBuffer::new(60, 300, 64 * 1024 * 1024);
+        // Push 10.0 real seconds (600 ticks @ 60 FPS) with simulated 50-150 ms stalls so only ~540 frames exist.
+        let mut pts: i64 = 0;
+        let mut frame_idx: usize = 0;
+        while pts < 600 {
+            let mut vpkt = audio_pkts[frame_idx % audio_pkts.len()].clone();
+            vpkt.pts = pts;
+            vpkt.dts = pts;
+            vpkt.is_keyframe = pts == 0 || (pts % 120) < 10 && (frame_idx == 0 || buf.video.back().map_or(true, |b| b.pkt.pts / 120 != pts / 120));
+            vpkt.size_bytes = 8_000;
+            buf.push_video(&vpkt, "Overwatch");
+            frame_idx += 1;
+
+            if pts % 100 == 30 {
+                pts += 9; // 150 ms stall
+            } else if pts % 100 == 70 {
+                pts += 4; // 67 ms stall
+            } else {
+                pts += 1;
+            }
+        }
+        for apkt in &audio_pkts {
+            buf.push_audio(0, apkt);
+        }
+
+        let snap = buf.snapshot_clip(5).unwrap();
+        assert!(snap.video_packets.first().unwrap().is_keyframe);
+        // Verify strictly monotonic video PTS/DTS in snapshot.
+        for w in snap.video_packets.windows(2) {
+            assert!(w[1].pts > w[0].pts, "Non-monotonic clip video PTS");
+            assert!(w[1].dts > w[0].dts, "Non-monotonic clip video DTS");
+        }
+        let expected_v_dur = (snap.video_packets.last().unwrap().pts - snap.video_start_pts + 1) as f64 / 60.0;
+        assert!(
+            (snap.duration_secs - expected_v_dur).abs() < 1e-6,
+            "Clip duration should reflect QPC PTS span, not packet count"
+        );
+        assert!(
+            snap.duration_secs >= 4.9,
+            "Expected >= 4.9s clip duration, got {:.3}s",
+            snap.duration_secs
+        );
+        // Verify audio packets span the exact same wall-clock duration as the video clip.
+        let first_a_pts = snap.audio_packets.first().unwrap().1.pts;
+        let last_a_pts = snap.audio_packets.last().unwrap().1.pts;
+        let audio_span_secs = (last_a_pts - first_a_pts) as f64 / AUDIO_SAMPLE_RATE as f64;
+        assert!(
+            (audio_span_secs - snap.duration_secs).abs() <= 0.12,
+            "Clip audio span ({:.3}s) drifted from video duration ({:.3}s)",
+            audio_span_secs,
+            snap.duration_secs
+        );
+    }
+
+    #[test]
+    fn replay_buffer_resets_cleanly_when_new_session_restarts_pts() {
+        let mut aenc = FfmpegAudioEncoder::open_aac(AUDIO_SAMPLE_RATE, 2, 192).unwrap();
+        let silence = vec![0.0f32; aenc.frame_size() as usize * 2];
+        let mut base_pkt = None;
+        for i in 0..4 {
+            if let Some(pkt) = aenc
+                .encode_interleaved_f32(&silence, i * aenc.frame_size() as i64)
+                .unwrap()
+                .pop()
+            {
+                base_pkt = Some(pkt);
+                break;
+            }
+        }
+        let base_pkt = base_pkt.expect("expected AAC encoder to emit a packet");
+
+        let mut buf = ReplayBuffer::new(60, 300, 16 * 1024 * 1024);
+        // Old session ends at PTS 10000..10120.
+        for p in 10_000..10_120 {
+            let mut pkt = base_pkt.clone();
+            pkt.pts = p;
+            pkt.dts = p;
+            pkt.is_keyframe = p == 10_000;
+            buf.push_video(&pkt, "OldSession");
+        }
+        assert!(buf.stats().buffered_secs >= 1.9);
+
+        // Brand-new session starts fresh at PTS 0..120 (must auto-clear old session!).
+        for p in 0..120 {
+            let mut pkt = base_pkt.clone();
+            pkt.pts = p;
+            pkt.dts = p;
+            pkt.is_keyframe = p == 0;
+            buf.push_video(&pkt, "NewSession");
+        }
+        let st = buf.stats();
+        assert!(
+            st.buffered_secs >= 1.9 && st.buffered_secs <= 2.1,
+            "Expected ~2.0s buffered after session restart, got {:.3}s",
+            st.buffered_secs
+        );
+        let snap = buf.snapshot_clip(5).unwrap();
+        assert_eq!(snap.source_label, "NewSession");
+        assert_eq!(snap.video_start_pts, 0);
+        for w in snap.video_packets.windows(2) {
+            assert!(w[1].pts > w[0].pts);
+        }
     }
 }

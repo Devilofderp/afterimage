@@ -17,7 +17,8 @@ pub use keyboard_overlay::{
 };
 pub use metrics::{GpuSample, MetricsTracker, ProcessMetricsSnapshot, SessionMetricsReport};
 pub use pipeline::{
-    CapturePipeline, CompletedSegment, PacketObserver, PipelineSummary, SwitchResult,
+    CapturePipeline, CompletedSegment, PacketObserver, PipelineSummary, QpcFrameClock,
+    SwitchResult, TickDecision,
 };
 pub use source::{ActiveSource, CaptureSourceSpec};
 pub use wgc::{ensure_winrt_initialized, WgcCaptureOptions, WgcCaptureSession, WgcSessionDiagnostics};

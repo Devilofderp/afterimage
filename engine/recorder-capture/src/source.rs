@@ -58,11 +58,13 @@ impl MonitorBackend {
         capture_cursor: bool,
         hide_capture_border: bool,
         method: CaptureMethod,
+        target_fps: u32,
     ) -> Result<Self> {
         let wgc_opts = WgcCaptureOptions {
             capture_cursor,
             hide_capture_border,
             include_secondary_windows: false,
+            target_fps,
         };
         if method != CaptureMethod::Wgc {
             match DxgiDuplSession::for_monitor(gpu, monitor.hmonitor()) {
@@ -148,6 +150,7 @@ impl ActiveSource {
         capture_cursor: bool,
         hide_capture_border: bool,
         capture_method: CaptureMethod,
+        target_fps: u32,
     ) -> Result<Self> {
         let label = spec.label().to_string();
         match spec {
@@ -173,11 +176,13 @@ impl ActiveSource {
                         capture_cursor,
                         hide_capture_border,
                         CaptureMethod::DxgiDesktopDuplication,
+                        target_fps,
                     )?;
                     let win_opts = WgcCaptureOptions {
                         capture_cursor,
                         hide_capture_border,
                         include_secondary_windows: *include_overlays,
+                        target_fps,
                     };
                     let window_fallback = WgcCaptureSession::for_window(gpu, hwnd, win_opts).ok();
                     return Ok(Self {
@@ -204,11 +209,13 @@ impl ActiveSource {
                         capture_cursor,
                         hide_capture_border,
                         capture_method,
+                        target_fps,
                     )?;
                     let win_opts = WgcCaptureOptions {
                         capture_cursor,
                         hide_capture_border,
                         include_secondary_windows: true,
+                        target_fps,
                     };
                     let window_fallback = WgcCaptureSession::for_window(gpu, hwnd, win_opts).ok();
                     return Ok(Self {
@@ -231,11 +238,13 @@ impl ActiveSource {
                         capture_cursor,
                         hide_capture_border,
                         capture_method,
+                        target_fps,
                     )?;
                     let win_opts = WgcCaptureOptions {
                         capture_cursor,
                         hide_capture_border,
                         include_secondary_windows: true,
+                        target_fps,
                     };
                     let window_fallback = WgcCaptureSession::for_window(gpu, hwnd, win_opts).ok();
                     return Ok(Self {
@@ -255,6 +264,7 @@ impl ActiveSource {
                     capture_cursor,
                     hide_capture_border,
                     include_secondary_windows: *include_overlays,
+                    target_fps,
                 };
                 let session = WgcCaptureSession::for_window(gpu, hwnd, opts)?;
                 Ok(Self {
@@ -269,6 +279,7 @@ impl ActiveSource {
                     capture_cursor,
                     hide_capture_border,
                     capture_method,
+                    target_fps,
                 )?;
                 Ok(Self {
                     label,
@@ -289,6 +300,7 @@ impl ActiveSource {
                         capture_cursor,
                         hide_capture_border,
                         capture_method,
+                        target_fps,
                     )?;
                     sessions.push((mon.clone(), s));
                 }

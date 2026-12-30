@@ -170,10 +170,12 @@ static int configure_encoder_options(
         }
         av_opt_set(ctx->priv_data, "tune", "hq", 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
-        /* Do NOT enable zerolatency: disabling lookahead/AQ/multipass severely degrades quality. */
+        /* Keep Spatial AQ + HQ tune + quarter-res multipass (NVENC silicon) for sharp text/edges,
+         * while avoiding CUDA 3D-shader lookahead / temporal-aq stalls (not needed with max_b_frames=0)
+         * that block avcodec_send_frame behind saturated 3D game queues. */
         av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
         av_opt_set(ctx->priv_data, "aq-strength", "8", 0);
-        av_opt_set(ctx->priv_data, "temporal-aq", "1", 0);
+        av_opt_set(ctx->priv_data, "surfaces", "8", 0);
         if (is_h264) {
             av_opt_set(ctx->priv_data, "profile", "high", 0);
         } else if (is_hevc) {
@@ -190,7 +192,6 @@ static int configure_encoder_options(
             case FF_RC_CQ_VBR:
                 av_opt_set(ctx->priv_data, "rc", "vbr", 0);
                 av_opt_set(ctx->priv_data, "multipass", "qres", 0);
-                av_opt_set(ctx->priv_data, "rc-lookahead", "16", 0);
                 snprintf(num_buf, sizeof(num_buf), "%u", cfg->qp_or_cq);
                 av_opt_set(ctx->priv_data, "cq", num_buf, 0);
                 ctx->bit_rate = 0;
@@ -202,7 +203,6 @@ static int configure_encoder_options(
             case FF_RC_VBR:
                 av_opt_set(ctx->priv_data, "rc", "vbr", 0);
                 av_opt_set(ctx->priv_data, "multipass", "qres", 0);
-                av_opt_set(ctx->priv_data, "rc-lookahead", "16", 0);
                 ctx->bit_rate = (int64_t)cfg->target_bitrate_kbps * 1000;
                 ctx->rc_max_rate = (int64_t)cfg->max_bitrate_kbps * 1000;
                 ctx->rc_buffer_size = (int)(ctx->rc_max_rate * 2);
@@ -284,6 +284,8 @@ static int init_hw_frames_ctx(
     frames_ctx->sw_format = AV_PIX_FMT_NV12;
     frames_ctx->width = (int)width;
     frames_ctx->height = (int)height;
+    /* Keep initial_pool_size = 0 so D3D11VA uses ArraySize=1 NV12 surfaces (required by
+     * D3D11_BIND_RENDER_TARGET for VideoProcessorOutputView) backed by FFmpeg's reusable AVBufferPool. */
     frames_ctx->initial_pool_size = 0;
 
     AVD3D11VAFramesContext *d3d_frames = (AVD3D11VAFramesContext *)frames_ctx->hwctx;

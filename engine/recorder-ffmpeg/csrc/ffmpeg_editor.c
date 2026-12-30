@@ -135,6 +135,9 @@ static int drain_encoder_to_muxer(
             set_edit_err(err_buf, err_buf_len, "avcodec_receive_packet(export) failed", ret);
             return ret;
         }
+        if (pkt->duration <= 0) {
+            pkt->duration = 1;
+        }
         av_packet_rescale_ts(pkt, enc_ctx->time_base, out_stream->time_base);
         if (pkt->dts != AV_NOPTS_VALUE) {
             if (*has_dts && pkt->dts <= *last_dts) {
@@ -407,7 +410,8 @@ int32_t ff_export_trimmed_mp4(
     struct SwsContext *sws = NULL;
     int64_t last_vdts = 0, last_adts = 0;
     int has_vdts = 0, has_adts = 0;
-    int64_t out_vpts = 0;
+    int64_t next_vpts = 0;
+    int64_t last_written_vpts = -1;
     int video_done = 0;
     int last_reported_pct = -1;
 
@@ -457,7 +461,13 @@ int32_t ff_export_trimmed_mp4(
                             enc_vframe->data,
                             enc_vframe->linesize
                         );
-                        enc_vframe->pts = out_vpts++;
+                        int64_t target_vpts = (int64_t)llround((pts_sec - start_secs) * fps_d);
+                        if (target_vpts < next_vpts) {
+                            target_vpts = next_vpts;
+                        }
+                        enc_vframe->pts = target_vpts;
+                        last_written_vpts = target_vpts;
+                        next_vpts = target_vpts + 1;
                         if (avcodec_send_frame(venc_ctx, enc_vframe) >= 0) {
                             ret = drain_encoder_to_muxer(
                                 venc_ctx, out_fmt, out_vstream, out_pkt, &last_vdts, &has_vdts, err_buf, err_buf_len
@@ -561,7 +571,13 @@ int32_t ff_export_trimmed_mp4(
                     enc_vframe->data,
                     enc_vframe->linesize
                 );
-                enc_vframe->pts = out_vpts++;
+                int64_t target_vpts = (int64_t)llround((pts_sec - start_secs) * fps_d);
+                if (target_vpts < next_vpts) {
+                    target_vpts = next_vpts;
+                }
+                enc_vframe->pts = target_vpts;
+                last_written_vpts = target_vpts;
+                next_vpts = target_vpts + 1;
                 if (avcodec_send_frame(venc_ctx, enc_vframe) >= 0) {
                     drain_encoder_to_muxer(venc_ctx, out_fmt, out_vstream, out_pkt, &last_vdts, &has_vdts, err_buf, err_buf_len);
                 }
@@ -576,7 +592,7 @@ int32_t ff_export_trimmed_mp4(
 
     /* Encode & write the mixed audio track matched to exact video duration */
     if (aenc_ctx && out_astream && mix_buf) {
-        double exact_dur = out_vpts > 0 ? ((double)out_vpts / fps_d) : clip_dur;
+        double exact_dur = last_written_vpts >= 0 ? ((double)(last_written_vpts + 1) / fps_d) : clip_dur;
         size_t target_samples = (size_t)llround(exact_dur * (double)out_sr);
         if (target_samples > total_mix_frames) target_samples = total_mix_frames;
 

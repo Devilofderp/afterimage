@@ -36,6 +36,7 @@ pub struct SessionMetricsReport {
     pub total_ticks: u64,
     pub encoded_frames: u64,
     pub repeated_frames: u64,
+    pub dropped_frames: u64,
     pub avg_frame_work_ms: f64,
     pub p99_frame_work_ms: f64,
     pub max_frame_work_ms: f64,
@@ -56,6 +57,7 @@ pub struct MetricsTracker {
     total_ticks: u64,
     encoded_frames: u64,
     repeated_frames: u64,
+    dropped_frames: u64,
     gpu_before: Arc<Mutex<Option<GpuSample>>>,
     gpu_during: Arc<Mutex<Option<GpuSample>>>,
 }
@@ -84,17 +86,19 @@ impl MetricsTracker {
             total_ticks: 0,
             encoded_frames: 0,
             repeated_frames: 0,
+            dropped_frames: 0,
             gpu_before,
             gpu_during: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub fn record_tick(&mut self, work_ms: f64, is_repeat: bool) {
+    pub fn record_tick(&mut self, work_ms: f64, is_repeat: bool, dropped_slots: u64) {
         self.total_ticks += 1;
         self.encoded_frames += 1;
         if is_repeat {
             self.repeated_frames += 1;
         }
+        self.dropped_frames = self.dropped_frames.saturating_add(dropped_slots);
         // Keep a bounded sliding sample window so multi-hour sessions never grow unboundedly.
         if self.frame_work_ms.len() < 3600 {
             self.frame_work_ms.push(work_ms);
@@ -165,6 +169,7 @@ impl MetricsTracker {
             total_ticks: self.total_ticks,
             encoded_frames: self.encoded_frames,
             repeated_frames: self.repeated_frames,
+            dropped_frames: self.dropped_frames,
             avg_frame_work_ms: avg,
             p99_frame_work_ms: p99,
             max_frame_work_ms: max,

@@ -93,8 +93,10 @@ fn print_summary(summary: &PipelineSummary) {
     );
     println!("Elapsed:           {:.2} s", summary.metrics.elapsed_secs);
     println!(
-        "Frames Encoded:    {} (repeated static frames: {})",
-        summary.metrics.encoded_frames, summary.metrics.repeated_frames
+        "Frames Encoded:    {} (repeated static: {}, dropped slots: {})",
+        summary.metrics.encoded_frames,
+        summary.metrics.repeated_frames,
+        summary.metrics.dropped_frames
     );
     println!(
         "Frame Work Time:   avg={:.3} ms  p99={:.3} ms  max={:.3} ms  (budget={:.2} ms)",
@@ -472,6 +474,7 @@ fn cmd_verify_border(args: &[String]) -> Result<()> {
                 capture_cursor: false,
                 hide_capture_border: false,
                 include_secondary_windows: false,
+                ..Default::default()
             },
         )?;
         let start = std::time::Instant::now();
@@ -505,6 +508,7 @@ fn cmd_verify_border(args: &[String]) -> Result<()> {
                 capture_cursor: false,
                 hide_capture_border: true,
                 include_secondary_windows: false,
+                ..Default::default()
             },
         )?;
         let start = std::time::Instant::now();

@@ -91,6 +91,15 @@ fn create_dedicated_dupl_device(consumer_device: &ID3D11Device) -> Result<(ID3D1
         dupl_device.ok_or_else(|| anyhow!("Dedicated DXGI D3D11 device was null"))?;
     let dupl_context =
         dupl_context.ok_or_else(|| anyhow!("Dedicated DXGI D3D11 context was null"))?;
+    if let Ok(dupl_dxgi) = dupl_device.cast::<IDXGIDevice>() {
+        unsafe {
+            for prio in [7i32, 5, 2] {
+                if dupl_dxgi.SetGPUThreadPriority(prio).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
     Ok((dupl_device, dupl_context, adapter))
 }
 
