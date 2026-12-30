@@ -302,6 +302,10 @@ impl AutoRecorder {
         self.worker.is_some()
     }
 
+    pub fn active_file_path(&self) -> Option<&Path> {
+        self.active_file_path.as_deref()
+    }
+
     pub fn prepare_clip(
         &self,
         replay: &SharedReplayBuffer,

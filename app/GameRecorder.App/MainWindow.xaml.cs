@@ -43,6 +43,20 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => EnableDarkTitleBar();
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
+        Activated += (_, _) => UpdateLibraryFocusState();
+        Deactivated += (_, _) => UpdateLibraryFocusState();
+        StateChanged += (_, _) => UpdateLibraryFocusState();
+        IsVisibleChanged += (_, _) => UpdateLibraryFocusState();
+    }
+
+    private void UpdateLibraryFocusState()
+    {
+        bool focusedAndVisible = !_isShuttingDown
+            && IsActive
+            && IsVisible
+            && WindowState != WindowState.Minimized
+            && LibraryViewHost.Visibility == Visibility.Visible;
+        LibraryViewHost.SetWindowFocused(focusedAndVisible);
     }
 
     private void EnableDarkTitleBar()
@@ -63,6 +77,7 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
+        UpdateLibraryFocusState();
         try
         {
             _engineConnected = await _client.EnsureEngineRunningAsync(_lifecycleCts.Token);
@@ -98,6 +113,7 @@ public partial class MainWindow : Window
     {
         _isShuttingDown = true;
         _statusTimer.Stop();
+        LibraryViewHost.SetWindowFocused(false);
         try { _lifecycleCts.Cancel(); } catch { }
         ViewerViewHost.StopPlayback();
         // Intentionally does NOT stop afterimage-engine.exe: background capture stays alive in system tray.
@@ -219,6 +235,7 @@ public partial class MainWindow : Window
         StorageFillBar.Width = Math.Max(2, st.Storage.UsedRatio * 154.0);
         SidebarDriveFreeText.Text = st.Storage.DriveFreeSummary;
         LibraryViewHost.SetOutputFolder(st.Storage.OutputDir);
+        LibraryViewHost.UpdateLiveRecordingStatus(st);
 
         var bannerMsg = st.Storage.Warning ?? st.LastWarning ?? st.LastNotification;
         if (!string.IsNullOrWhiteSpace(bannerMsg) && bannerMsg != _lastSeenBannerMsg)
@@ -255,6 +272,7 @@ public partial class MainWindow : Window
         ViewerViewHost.Visibility = pageTag == "viewer" ? Visibility.Visible : Visibility.Collapsed;
         PlaytimeViewHost.Visibility = pageTag == "playtime" ? Visibility.Visible : Visibility.Collapsed;
         SettingsViewHost.Visibility = pageTag == "settings" ? Visibility.Visible : Visibility.Collapsed;
+        UpdateLibraryFocusState();
 
         switch (pageTag)
         {
@@ -286,11 +304,27 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (_lastStatus?.IsRecording == true)
+            bool wasRecording = _lastStatus?.IsRecording == true;
+            if (wasRecording)
                 await _client.StopRecordingAsync();
             else
                 await _client.StartDesktopRecordingAsync();
+
             await RefreshStatusOnceAsync();
+
+            // When starting manual desktop recording, CaptureWorker initializes on the next engine tick (~20-100ms).
+            // Poll briefly so the live slot appears immediately without waiting for the 350ms timer.
+            if (!wasRecording)
+            {
+                for (int i = 0; i < 6 && !_isShuttingDown && _lastStatus?.IsRecording != true; i++)
+                {
+                    await Task.Delay(100, _lifecycleCts.Token);
+                    await RefreshStatusOnceAsync();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception ex)
         {

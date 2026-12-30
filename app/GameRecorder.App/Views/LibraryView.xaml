@@ -1,7 +1,459 @@
 <UserControl x:Class="GameRecorder.App.Views.LibraryView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:GameRecorder.App.Views"
              Background="Transparent">
+    <UserControl.Resources>
+        <DataTemplate x:Key="StandardRecordingCardTemplate">
+            <Border Width="252" Margin="0,0,10,10"
+                    Background="{StaticResource BgSurfaceBrush}"
+                    BorderBrush="#1C212E"
+                    BorderThickness="1" CornerRadius="6" ClipToBounds="True">
+                <StackPanel>
+                    <!-- 16:9 Thumbnail -->
+                    <Grid Height="136" Background="#07080B" Cursor="Hand" ClipToBounds="True"
+                          MouseLeftButtonUp="Card_OpenViewer">
+                        <Image Source="{Binding ThumbnailImage}" Stretch="UniformToFill"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                               RenderOptions.BitmapScalingMode="HighQuality" />
+                        <TextBlock Text="VIDEO" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="#282E3E" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ThumbnailImage}" Value="{x:Null}">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+
+                        <!-- Kind Badge -->
+                        <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6"
+                                CornerRadius="3" Padding="5,1.5" Background="{Binding KindBadgeBrush}">
+                            <TextBlock Text="{Binding Entry.KindLabel}" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
+                        </Border>
+
+                        <!-- Pinned Indicator -->
+                        <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="6"
+                                CornerRadius="3" Padding="5,1.5" Background="#CC1B202C"
+                                BorderBrush="{StaticResource AmberBrush}" BorderThickness="1"
+                                Visibility="{Binding PinnedVisibility}">
+                            <TextBlock Text="PIN" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AmberBrush}" />
+                        </Border>
+
+                        <!-- Duration Badge -->
+                        <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="6"
+                                CornerRadius="3" Padding="5,1.5" Background="#DD090A0E">
+                            <TextBlock Text="{Binding Entry.FormattedDuration}" FontSize="10.5" FontWeight="SemiBold" Foreground="#FFFFFF" />
+                        </Border>
+                    </Grid>
+
+                    <!-- Compact Metadata & Unobtrusive Actions -->
+                    <StackPanel Margin="9,7,9,8">
+                        <DockPanel LastChildFill="True">
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding Entry.FormattedDate}"
+                                       FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}"
+                                       VerticalAlignment="Center" Margin="6,0,0,0" />
+                            <TextBlock Text="{Binding DisplayGameName}" FontSize="12" FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding DisplayGameName}" />
+                        </DockPanel>
+                        <DockPanel Margin="0,2,0,6" LastChildFill="True">
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding Entry.FormattedSize}"
+                                       FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}"
+                                       VerticalAlignment="Center" Margin="6,0,0,0" />
+                            <TextBlock Text="{Binding Entry.FileName}" FontSize="10.5"
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Entry.FilePath}" />
+                        </DockPanel>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" Content="Play" Style="{StaticResource PrimaryButtonStyle}"
+                                    Padding="8,3" FontSize="11.5" Margin="0,0,4,0"
+                                    Click="PlayTrim_Click" Tag="{Binding Entry}" />
+                            <Button Grid.Column="1" Content="{Binding PinButtonText}" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="6,3" FontSize="11" Margin="0,0,2,0"
+                                    Click="Pin_Click" Tag="{Binding Entry}" ToolTip="Pin so auto-cleanup keeps it" />
+                            <Button Grid.Column="2" Content="Dir" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="6,3" FontSize="11" Margin="0,0,2,0"
+                                    Click="RevealFile_Click" Tag="{Binding Entry}" ToolTip="Show in file manager" />
+                            <Button Grid.Column="3" Content="Delete" Style="{StaticResource GhostButtonStyle}"
+                                    Padding="6,3" FontSize="11"
+                                    Click="Delete_Click" Tag="{Binding Entry}" ToolTip="Delete recording" />
+                        </Grid>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+
+        <DataTemplate x:Key="LiveRecordingCardTemplate">
+            <Border Width="252" Margin="0,0,10,10"
+                    Background="{StaticResource BgSurfaceBrush}"
+                    BorderBrush="{StaticResource CrimsonBrightBrush}"
+                    BorderThickness="1" CornerRadius="6" ClipToBounds="True"
+                    AutomationProperties.AutomationId="LiveRecordingCard"
+                    AutomationProperties.Name="{Binding LiveAutomationName}"
+                    AutomationProperties.ItemStatus="{Binding LiveAutomationStatus}">
+                <StackPanel>
+                    <!-- 16:9 Live Recording Thumbnail -->
+                    <Grid Height="136" Background="#07080B" ClipToBounds="True">
+                        <!-- Subtle Crimson Ambient Glow -->
+                        <Border x:Name="LiveBackdropGlow" Opacity="0.45" IsHitTestVisible="False">
+                            <Border.Background>
+                                <RadialGradientBrush Center="0.5,0.48" GradientOrigin="0.5,0.48" RadiusX="0.62" RadiusY="0.72">
+                                    <GradientStop Color="#44EF4444" Offset="0.0" />
+                                    <GradientStop Color="#1CDC2626" Offset="0.48" />
+                                    <GradientStop Color="#0007080B" Offset="1.0" />
+                                </RadialGradientBrush>
+                            </Border.Background>
+                        </Border>
+
+                        <!-- Centered Afterimage Echo Frames Icon & Status Label -->
+                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
+                            <Viewbox Width="54" Height="54" Stretch="Uniform">
+                                <Canvas Width="512" Height="512">
+                                    <!-- Sleek Beveled Dark Tile (Echo Frames) -->
+                                    <Rectangle Width="464" Height="464" Canvas.Left="24" Canvas.Top="24"
+                                               RadiusX="108" RadiusY="108" StrokeThickness="12">
+                                        <Rectangle.Fill>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="0.3,1">
+                                                <GradientStop Color="#1E2538" Offset="0" />
+                                                <GradientStop Color="#0B0E17" Offset="1" />
+                                            </LinearGradientBrush>
+                                        </Rectangle.Fill>
+                                        <Rectangle.Stroke>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                <GradientStop Color="#EF4444" Offset="0" />
+                                                <GradientStop Color="#B91C1C" Offset="0.55" />
+                                                <GradientStop Color="#5C1D24" Offset="1" />
+                                            </LinearGradientBrush>
+                                        </Rectangle.Stroke>
+                                    </Rectangle>
+                                    <!-- Ghost Frame 1 (Farthest Trail) -->
+                                    <Rectangle x:Name="EchoGhost1" Width="256" Height="196" Canvas.Left="82" Canvas.Top="88"
+                                               RadiusX="34" RadiusY="34" Fill="#1494A3B8" Stroke="#7094A3B8" StrokeThickness="12">
+                                        <Rectangle.RenderTransform>
+                                            <TranslateTransform X="0" Y="0" />
+                                        </Rectangle.RenderTransform>
+                                    </Rectangle>
+                                    <!-- Ghost Frame 2 (Mid Trail) -->
+                                    <Rectangle x:Name="EchoGhost2" Width="256" Height="196" Canvas.Left="130" Canvas.Top="140"
+                                               RadiusX="34" RadiusY="34" Fill="#1FCBD5E1" Stroke="#B8CBD5E1" StrokeThickness="13">
+                                        <Rectangle.RenderTransform>
+                                            <TranslateTransform X="0" Y="0" />
+                                        </Rectangle.RenderTransform>
+                                    </Rectangle>
+                                    <!-- Lead Capture Frame -->
+                                    <Rectangle x:Name="EchoLeadFrame" Width="256" Height="196" Canvas.Left="180" Canvas.Top="196"
+                                               RadiusX="34" RadiusY="34" Fill="#0E121E" StrokeThickness="16">
+                                        <Rectangle.Stroke>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                <GradientStop Color="#FFFFFF" Offset="0" />
+                                                <GradientStop Color="#DCE4F0" Offset="1" />
+                                            </LinearGradientBrush>
+                                        </Rectangle.Stroke>
+                                        <Rectangle.RenderTransform>
+                                            <TranslateTransform X="0" Y="0" />
+                                        </Rectangle.RenderTransform>
+                                    </Rectangle>
+                                    <!-- Viewfinder Corner Brackets -->
+                                    <Path Data="M 208 242 L 208 224 L 226 224 M 408 242 L 408 224 L 390 224 M 208 346 L 208 364 L 226 364 M 408 346 L 408 364 L 390 364"
+                                          Stroke="#6894A3B8" StrokeThickness="6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    <!-- Glowing Crimson Record Dot -->
+                                    <Ellipse x:Name="EchoRecordDot" Width="96" Height="96" Canvas.Left="260" Canvas.Top="246"
+                                             Fill="#EF4444" RenderTransformOrigin="0.5,0.5">
+                                        <Ellipse.RenderTransform>
+                                            <ScaleTransform ScaleX="1" ScaleY="1" />
+                                        </Ellipse.RenderTransform>
+                                    </Ellipse>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock Text="{Binding LiveCenterLabel}" FontSize="11" FontWeight="SemiBold"
+                                       Foreground="#E5E7EB" HorizontalAlignment="Center" Margin="0,6,0,0" />
+                        </StackPanel>
+
+                        <!-- Top-Left Crimson RECORDING Badge -->
+                        <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6"
+                                CornerRadius="3" Padding="5,1.5" Background="{StaticResource CrimsonBrush}">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse x:Name="LiveBadgeDot" Width="5.5" Height="5.5" Fill="#FFFFFF"
+                                         Margin="0,0,4,0" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding LiveBadgeText}" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Bottom-Right Live Elapsed Timer -->
+                        <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="6"
+                                CornerRadius="3" Padding="5,1.5" Background="#DD090A0E">
+                            <TextBlock Text="{Binding LiveElapsedText}" FontSize="10.5" FontWeight="SemiBold" Foreground="#FFFFFF" />
+                        </Border>
+                    </Grid>
+
+                    <!-- Compact Metadata & Non-Interactive Recording Footer -->
+                    <StackPanel Margin="9,7,9,8">
+                        <DockPanel LastChildFill="True">
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding LiveStatusText}"
+                                       FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource CrimsonBrightBrush}"
+                                       VerticalAlignment="Center" Margin="6,0,0,0" />
+                            <TextBlock Text="{Binding DisplayGameName}" FontSize="12" FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding DisplayGameName}" />
+                        </DockPanel>
+                        <DockPanel Margin="0,2,0,6" LastChildFill="True">
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding LiveResolutionText}"
+                                       FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}"
+                                       VerticalAlignment="Center" Margin="6,0,0,0" />
+                            <TextBlock Text="{Binding LiveSubtitleText}" FontSize="10.5"
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding ActiveFilePath}" />
+                        </DockPanel>
+
+                        <Border Background="{StaticResource CrimsonGlowBgBrush}"
+                                BorderBrush="#5C1D24" BorderThickness="1" CornerRadius="4"
+                                Padding="8,3" IsHitTestVisible="False">
+                            <TextBlock Text="{Binding LiveFooterText}" FontSize="11" FontWeight="Medium"
+                                       Foreground="#FCA5A5" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsAnimationActive}" Value="True">
+                    <DataTrigger.EnterActions>
+                        <BeginStoryboard x:Name="EchoFramesPulseStoryboard">
+                            <Storyboard RepeatBehavior="Forever">
+                                <!-- Ambient Crimson Glow Breathing -->
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="LiveBackdropGlow"
+                                                               Storyboard.TargetProperty="Opacity"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="0.35" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.9" Value="0.72">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="0.35">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+
+                                <!-- Top-Left Badge Dot Pulse -->
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="LiveBadgeDot"
+                                                               Storyboard.TargetProperty="Opacity"
+                                                               Duration="0:0:1.2">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="1.0" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.6" Value="0.28">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.2" Value="1.0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+
+                                <!-- Ghost Frame 1 Echo Pulse & Subtle Drift -->
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost1"
+                                                               Storyboard.TargetProperty="Opacity"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="0.45" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.35" Value="1.0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.95" Value="0.48">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="0.45" />
+                                </DoubleAnimationUsingKeyFrames>
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost1"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="-7" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.35" Value="2">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="-7">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost1"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="-7" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.35" Value="2">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="-7">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+
+                                <!-- Ghost Frame 2 Echo Pulse & Subtle Drift (Phase-Shifted) -->
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost2"
+                                                               Storyboard.TargetProperty="Opacity"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="0.55" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.30" Value="0.60" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.65" Value="1.0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.25" Value="0.58">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="0.55" />
+                                </DoubleAnimationUsingKeyFrames>
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost2"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="-3" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.65" Value="3">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="-3">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoGhost2"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="-3" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.65" Value="3">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="-3">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+
+                                <!-- Lead Capture Frame Subtle Forward Emphasis -->
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoLeadFrame"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="0" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.95" Value="4">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoLeadFrame"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="0" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.95" Value="4">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+
+                                <!-- Crimson Record Dot Breathing Scale & Opacity -->
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoRecordDot"
+                                                               Storyboard.TargetProperty="Opacity"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="1.0" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.9" Value="0.45">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="1.0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoRecordDot"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="1.0" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.9" Value="1.14">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="1.0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+                                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="EchoRecordDot"
+                                                               Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                               Duration="0:0:1.8">
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.0" Value="1.0" />
+                                    <EasingDoubleKeyFrame KeyTime="0:0:0.9" Value="1.14">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                    <EasingDoubleKeyFrame KeyTime="0:0:1.8" Value="1.0">
+                                        <EasingDoubleKeyFrame.EasingFunction>
+                                            <CubicEase EasingMode="EaseInOut" />
+                                        </EasingDoubleKeyFrame.EasingFunction>
+                                    </EasingDoubleKeyFrame>
+                                </DoubleAnimationUsingKeyFrames>
+                            </Storyboard>
+                        </BeginStoryboard>
+                    </DataTrigger.EnterActions>
+                    <DataTrigger.ExitActions>
+                        <StopStoryboard BeginStoryboardName="EchoFramesPulseStoryboard" />
+                    </DataTrigger.ExitActions>
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
+
+        <local:RecordingCardTemplateSelector x:Key="RecordingCardTemplateSelector"
+                                             StandardTemplate="{StaticResource StandardRecordingCardTemplate}"
+                                             LiveTemplate="{StaticResource LiveRecordingCardTemplate}" />
+    </UserControl.Resources>
+
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -81,103 +533,13 @@
                     </StackPanel>
                 </Border>
 
-                <ItemsControl x:Name="RecordingsList">
+                <ItemsControl x:Name="RecordingsList"
+                              ItemTemplateSelector="{StaticResource RecordingCardTemplateSelector}">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>
                             <WrapPanel Orientation="Horizontal" />
                         </ItemsPanelTemplate>
                     </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Border Width="252" Margin="0,0,10,10"
-                                    Background="{StaticResource BgSurfaceBrush}"
-                                    BorderBrush="#1C212E"
-                                    BorderThickness="1" CornerRadius="6" ClipToBounds="True">
-                                <StackPanel>
-                                    <!-- 16:9 Thumbnail -->
-                                    <Grid Height="136" Background="#07080B" Cursor="Hand" ClipToBounds="True"
-                                          MouseLeftButtonUp="Card_OpenViewer">
-                                        <Image Source="{Binding ThumbnailImage}" Stretch="UniformToFill"
-                                               HorizontalAlignment="Center" VerticalAlignment="Center"
-                                               RenderOptions.BitmapScalingMode="HighQuality" />
-                                        <TextBlock Text="VIDEO" FontSize="11" FontWeight="SemiBold"
-                                                   Foreground="#282E3E" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Visibility" Value="Collapsed" />
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding ThumbnailImage}" Value="{x:Null}">
-                                                            <Setter Property="Visibility" Value="Visible" />
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-
-                                        <!-- Kind Badge -->
-                                        <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6"
-                                                CornerRadius="3" Padding="5,1.5" Background="{Binding KindBadgeBrush}">
-                                            <TextBlock Text="{Binding Entry.KindLabel}" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
-                                        </Border>
-
-                                        <!-- Pinned Indicator -->
-                                        <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="6"
-                                                CornerRadius="3" Padding="5,1.5" Background="#CC1B202C"
-                                                BorderBrush="{StaticResource AmberBrush}" BorderThickness="1"
-                                                Visibility="{Binding PinnedVisibility}">
-                                            <TextBlock Text="PIN" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AmberBrush}" />
-                                        </Border>
-
-                                        <!-- Duration Badge -->
-                                        <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="6"
-                                                CornerRadius="3" Padding="5,1.5" Background="#DD090A0E">
-                                            <TextBlock Text="{Binding Entry.FormattedDuration}" FontSize="10.5" FontWeight="SemiBold" Foreground="#FFFFFF" />
-                                        </Border>
-                                    </Grid>
-
-                                    <!-- Compact Metadata & Unobtrusive Actions -->
-                                    <StackPanel Margin="9,7,9,8">
-                                        <DockPanel LastChildFill="True">
-                                            <TextBlock DockPanel.Dock="Right" Text="{Binding Entry.FormattedDate}"
-                                                       FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}"
-                                                       VerticalAlignment="Center" Margin="6,0,0,0" />
-                                            <TextBlock Text="{Binding DisplayGameName}" FontSize="12" FontWeight="SemiBold"
-                                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding DisplayGameName}" />
-                                        </DockPanel>
-                                        <DockPanel Margin="0,2,0,6" LastChildFill="True">
-                                            <TextBlock DockPanel.Dock="Right" Text="{Binding Entry.FormattedSize}"
-                                                       FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}"
-                                                       VerticalAlignment="Center" Margin="6,0,0,0" />
-                                            <TextBlock Text="{Binding Entry.FileName}" FontSize="10.5"
-                                                       Foreground="{StaticResource TextMutedBrush}"
-                                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Entry.FilePath}" />
-                                        </DockPanel>
-
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <Button Grid.Column="0" Content="Play" Style="{StaticResource PrimaryButtonStyle}"
-                                                    Padding="8,3" FontSize="11.5" Margin="0,0,4,0"
-                                                    Click="PlayTrim_Click" Tag="{Binding Entry}" />
-                                            <Button Grid.Column="1" Content="{Binding PinButtonText}" Style="{StaticResource GhostButtonStyle}"
-                                                    Padding="6,3" FontSize="11" Margin="0,0,2,0"
-                                                    Click="Pin_Click" Tag="{Binding Entry}" ToolTip="Pin so auto-cleanup keeps it" />
-                                            <Button Grid.Column="2" Content="Dir" Style="{StaticResource GhostButtonStyle}"
-                                                    Padding="6,3" FontSize="11" Margin="0,0,2,0"
-                                                    Click="RevealFile_Click" Tag="{Binding Entry}" ToolTip="Show in file manager" />
-                                            <Button Grid.Column="3" Content="Delete" Style="{StaticResource GhostButtonStyle}"
-                                                    Padding="6,3" FontSize="11"
-                                                    Click="Delete_Click" Tag="{Binding Entry}" ToolTip="Delete recording" />
-                                        </Grid>
-                                    </StackPanel>
-                                </StackPanel>
-                            </Border>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
                 </ItemsControl>
             </StackPanel>
         </ScrollViewer>

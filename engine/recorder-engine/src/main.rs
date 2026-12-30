@@ -22,7 +22,7 @@ use recorder_engine::{
 };
 use recorder_ffmpeg::{
     export_trimmed_mp4, generate_clip_thumbnail_bmp, generate_thumbnail_bmp, probe_media_file,
-    FfmpegHwDevice,
+    FfmpegHwDevice, MediaFileInfo,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -97,13 +97,36 @@ fn spawn_thumbnail_job(
         });
 }
 
-fn sync_disk_folder_into_db(db: &RecorderDb, output_base: &Path) {
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    raw.strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .to_ascii_lowercase()
+}
+
+fn sync_disk_folder_into_db(
+    db: &RecorderDb,
+    output_base: &Path,
+    active_file_path: Option<&Path>,
+) {
+    sync_disk_folder_into_db_with_probe(db, output_base, active_file_path, probe_media_file);
+}
+
+fn sync_disk_folder_into_db_with_probe<F>(
+    db: &RecorderDb,
+    output_base: &Path,
+    active_file_path: Option<&Path>,
+    mut probe_fn: F,
+) where
+    F: FnMut(&Path) -> Result<MediaFileInfo>,
+{
     let _ = db.prune_missing_files();
+    let active_key = active_file_path.map(normalize_path_key);
     let existing: HashSet<String> = db
         .list_recordings(None)
         .unwrap_or_default()
         .into_iter()
-        .map(|r| r.file_path.to_ascii_lowercase())
+        .map(|r| normalize_path_key(Path::new(&r.file_path)))
         .collect();
 
     let scan_dirs = [
@@ -128,7 +151,10 @@ fn sync_disk_folder_into_db(db: &RecorderDb, output_base: &Path) {
             if !matches!(ext.as_str(), "mkv" | "mp4") {
                 continue;
             }
-            let key = path.to_string_lossy().to_ascii_lowercase();
+            let key = normalize_path_key(&path);
+            if active_key.as_deref() == Some(key.as_str()) {
+                continue;
+            }
             if existing.contains(&key) {
                 continue;
             }
@@ -139,7 +165,7 @@ fn sync_disk_folder_into_db(db: &RecorderDb, output_base: &Path) {
             if meta.len() < 4096 {
                 continue;
             }
-            let Ok(info) = probe_media_file(&path) else {
+            let Ok(info) = probe_fn(&path) else {
                 continue;
             };
             let stem = path
@@ -455,14 +481,25 @@ fn handle_ipc_call(
                 .get("scan_disk")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let active_path = auto.active_file_path().map(Path::to_path_buf);
             if scan_disk {
-                sync_disk_folder_into_db(auto.db(), &auto.config().storage.resolved_output_dir());
+                sync_disk_folder_into_db(
+                    auto.db(),
+                    &auto.config().storage.resolved_output_dir(),
+                    active_path.as_deref(),
+                );
             }
+            let active_key = active_path.as_deref().map(normalize_path_key);
             let kind_filter = params.get("kind").and_then(|v| v.as_str()).map(RecordingKind::parse);
             match auto.db().list_recordings(kind_filter) {
                 Ok(recs) => {
                     let thumb_dir = default_thumbnails_dir();
                     for rec in &recs {
+                        if active_key.as_deref()
+                            == Some(normalize_path_key(Path::new(&rec.file_path)).as_str())
+                        {
+                            continue;
+                        }
                         let expected_name = hash_path_for_thumb(Path::new(&rec.file_path), rec.kind);
                         let needs_thumb = match rec.thumbnail_path.as_ref() {
                             Some(p) => {
@@ -791,7 +828,7 @@ fn main() -> Result<()> {
 
     let cfg = RecorderConfig::load_default().unwrap_or_default();
     let db = RecorderDb::open(&default_database_path())?;
-    sync_disk_folder_into_db(&db, &cfg.storage.resolved_output_dir());
+    sync_disk_folder_into_db(&db, &cfg.storage.resolved_output_dir(), None);
 
     let replay = SharedReplayBuffer::new(
         cfg.video.fps,
@@ -1020,4 +1057,69 @@ fn main() -> Result<()> {
 
     let _ = auto.stop_all_recording();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn sync_disk_folder_skips_active_file_path_case_insensitively() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("afterimage_sync_test_{}", nanos));
+        let sess_dir = sessions_dir(&tmp_root);
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let db_path = tmp_root.join("test.db");
+        let db = RecorderDb::open(&db_path).unwrap();
+
+        let active_path = sess_dir.join("Desktop_2026-12-30_10-00-00_01.mkv");
+        let finished_path = sess_dir.join("RimWorld_2026-12-30_09-50-00_01.mkv");
+        std::fs::write(&active_path, vec![0u8; 8192]).unwrap();
+        std::fs::write(&finished_path, vec![0u8; 8192]).unwrap();
+
+        // Pass active path with altered ASCII casing to verify case-insensitive matching.
+        let active_upper = PathBuf::from(active_path.to_string_lossy().to_ascii_uppercase());
+        let mut probed: Vec<PathBuf> = Vec::new();
+
+        sync_disk_folder_into_db_with_probe(
+            &db,
+            &tmp_root,
+            Some(active_upper.as_path()),
+            |p| {
+                probed.push(p.to_path_buf());
+                Ok(MediaFileInfo {
+                    duration_secs: 12.5,
+                    fps: 60.0,
+                    width: 1920,
+                    height: 1080,
+                    audio_tracks: 2,
+                    video_codec: "hevc".to_string(),
+                    audio_titles: vec!["Master Mix".to_string(), "Game".to_string()],
+                })
+            },
+        );
+
+        let rows = db.list_recordings(None).unwrap();
+        assert_eq!(rows.len(), 1, "Only the finished recording should be synced into DB");
+        assert!(
+            rows[0]
+                .file_path
+                .eq_ignore_ascii_case(&finished_path.to_string_lossy()),
+            "Unexpected synced path: {}",
+            rows[0].file_path
+        );
+        assert_eq!(probed.len(), 1, "Active file must never be probed while recording");
+        assert!(
+            probed[0]
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&finished_path.to_string_lossy())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
 }

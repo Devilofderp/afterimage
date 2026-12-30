@@ -1,7 +1,5 @@
 using System.Collections.Concurrent;
-using System.ComponentModel;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -12,52 +10,53 @@ using GameRecorder.App.Services;
 
 namespace GameRecorder.App.Views;
 
+public sealed class RecordingCardTemplateSelector : DataTemplateSelector
+{
+    public DataTemplate? StandardTemplate { get; set; }
+    public DataTemplate? LiveTemplate { get; set; }
+
+    public override DataTemplate? SelectTemplate(object item, DependencyObject container)
+    {
+        if (item is RecordingCardVm vm && vm.IsLiveRecording)
+            return LiveTemplate ?? StandardTemplate;
+        return StandardTemplate;
+    }
+}
+
 public partial class LibraryView : UserControl
 {
     private readonly GameArtworkService _artwork = GameArtworkService.Shared;
     private readonly ConcurrentDictionary<string, (long Ticks, ImageSource Image)> _bitmapCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LibraryLiveSlotCoordinator _coordinator;
     private EngineClient? _client;
-    private List<RecordingEntryDto> _allEntries = new();
-    private List<RecordingCardVm> _visibleCards = new();
     private string _outputFolder = "";
     private bool _suppressFilterEvents;
-    private int _renderGeneration;
+    private List<string> _lastGameFilterOptions = new() { "All Games" };
 
     public event Action<RecordingEntryDto>? OpenInViewerRequested;
-
-    public sealed class RecordingCardVm : INotifyPropertyChanged
-    {
-        private ImageSource? _thumbnailImage;
-
-        public required RecordingEntryDto Entry { get; init; }
-        public string DisplayGameName => RecordingOrdering.NormalizeGameName(Entry.GameName);
-        public ImageSource? ThumbnailImage
-        {
-            get => _thumbnailImage;
-            set
-            {
-                if (!ReferenceEquals(_thumbnailImage, value))
-                {
-                    _thumbnailImage = value;
-                    OnPropertyChanged();
-                }
-            }
-        }
-        public Brush KindBadgeBrush { get; init; } = Brushes.Crimson;
-        public Visibility PinnedVisibility { get; init; } = Visibility.Collapsed;
-        public string PinButtonText => Entry.Pinned ? "Unpin" : "Pin";
-
-        public event PropertyChangedEventHandler? PropertyChanged;
-
-        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-    }
 
     public LibraryView()
     {
         InitializeComponent();
-        GameFilterCombo.ItemsSource = new[] { "All Games" };
+
+        var clipBrush = TryFindResource("CrimsonBrush") as Brush ?? Brushes.Crimson;
+        var sessBrush = new SolidColorBrush(Color.FromRgb(45, 56, 78));
+        sessBrush.Freeze();
+
+        _coordinator = new LibraryLiveSlotCoordinator(
+            fetchRecordingsAsync: FetchRecordingsCoreAsync,
+            tryGetCachedArtworkPath: game => _artwork.TryGetCachedArtworkPath(game),
+            resolveArtworkAsync: game => _artwork.ResolveArtworkAsync(game),
+            loadBitmap: LoadBitmapCached,
+            runOnUiThread: RunOnUiThread,
+            clipBadgeBrush: clipBrush,
+            sessionBadgeBrush: sessBrush);
+        _coordinator.StateChanged += OnCoordinatorStateChanged;
+
+        RecordingsList.ItemsSource = _coordinator.VisibleCards;
+        GameFilterCombo.ItemsSource = _lastGameFilterOptions;
         GameFilterCombo.SelectedIndex = 0;
+        Unloaded += (_, _) => _coordinator.CancelPendingWork();
     }
 
     public void AttachClient(EngineClient client)
@@ -70,14 +69,28 @@ public partial class LibraryView : UserControl
         _outputFolder = folder;
     }
 
+    public void UpdateLiveRecordingStatus(EngineStatusDto status)
+    {
+        _coordinator.UpdateLiveRecordingStatus(status);
+    }
+
+    public void SetWindowFocused(bool isFocused)
+    {
+        _coordinator.SetWindowFocused(isFocused);
+    }
+
+    public void SetWindowFocusState(bool isWindowFocused, bool isMinimized, bool isLibraryVisible)
+    {
+        _coordinator.SetFocusState(isWindowFocused, isMinimized, isLibraryVisible);
+    }
+
     public async Task RefreshAsync(bool scanDisk = true)
     {
         if (_client == null) return;
         try
         {
-            _allEntries = await _client.ListRecordingsAsync(null, scanDisk);
-            UpdateGameFilterList();
-            ApplyFilters();
+            var entries = await _client.ListRecordingsAsync(null, scanDisk);
+            _coordinator.SetEntries(entries);
         }
         catch
         {
@@ -85,18 +98,41 @@ public partial class LibraryView : UserControl
         }
     }
 
-    private void UpdateGameFilterList()
+    private Task<List<RecordingEntryDto>> FetchRecordingsCoreAsync(bool scanDisk, CancellationToken ct)
     {
+        if (_client == null)
+            return Task.FromResult(new List<RecordingEntryDto>());
+        return _client.ListRecordingsAsync(null, scanDisk, ct);
+    }
+
+    private void RunOnUiThread(Action action)
+    {
+        if (Dispatcher.CheckAccess())
+            action();
+        else
+            _ = Dispatcher.InvokeAsync(action);
+    }
+
+    private void OnCoordinatorStateChanged()
+    {
+        UpdateGameFilterListIfNeeded();
+        EmptyStateCard.Visibility = _coordinator.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
+        CountSummaryText.Text = _coordinator.CountSummary;
+    }
+
+    private void UpdateGameFilterListIfNeeded()
+    {
+        var games = _coordinator.GetAvailableGameFilterOptions();
+        if (games.SequenceEqual(_lastGameFilterOptions, StringComparer.OrdinalIgnoreCase))
+            return;
+
         _suppressFilterEvents = true;
         var prev = GameFilterCombo.SelectedItem as string ?? "All Games";
-        var games = _allEntries
-            .Select(e => RecordingOrdering.NormalizeGameName(e.GameName))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        games.Insert(0, "All Games");
+        _lastGameFilterOptions = games;
         GameFilterCombo.ItemsSource = games;
-        GameFilterCombo.SelectedItem = games.Contains(prev) ? prev : "All Games";
+        GameFilterCombo.SelectedItem = games.Contains(prev, StringComparer.OrdinalIgnoreCase)
+            ? games.First(g => string.Equals(g, prev, StringComparison.OrdinalIgnoreCase))
+            : "All Games";
         _suppressFilterEvents = false;
     }
 
@@ -107,89 +143,11 @@ public partial class LibraryView : UserControl
         bool clipsOnly = FilterClips.IsChecked == true;
         bool sessionsOnly = FilterSessions.IsChecked == true;
 
-        var sorted = RecordingOrdering.FilterAndSortNewestFirst(
-            _allEntries,
+        _coordinator.SetFilters(
             sessionsOnly: sessionsOnly,
             clipsOnly: clipsOnly,
             selectedGame: selectedGame,
             searchQuery: query);
-
-        var clipBrush = (Brush)FindResource("CrimsonBrush");
-        var sessBrush = new SolidColorBrush(Color.FromRgb(45, 56, 78));
-        int gen = Interlocked.Increment(ref _renderGeneration);
-
-        var gamesToResolve = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var cards = new List<RecordingCardVm>(sorted.Count);
-
-        foreach (var e in sorted)
-        {
-            ImageSource? img = null;
-            if (GameArtworkService.ShouldUseGameCoverArtwork(e))
-            {
-                var cachedCover = _artwork.TryGetCachedArtworkPath(e.GameName);
-                if (cachedCover != null)
-                {
-                    img = LoadBitmapCached(cachedCover, decodePixelWidth: 504);
-                }
-                else
-                {
-                    gamesToResolve.Add(e.GameName);
-                }
-            }
-
-            // Clips always use their midpoint video-frame thumbnail; Sessions fall back to video-frame thumbnail until/unless cover resolves.
-            img ??= LoadBitmapCached(e.ValidThumbnailPath, decodePixelWidth: 320);
-
-            cards.Add(new RecordingCardVm
-            {
-                Entry = e,
-                ThumbnailImage = img,
-                KindBadgeBrush = e.IsClip ? clipBrush : sessBrush,
-                PinnedVisibility = e.Pinned ? Visibility.Visible : Visibility.Collapsed,
-            });
-        }
-
-        _visibleCards = cards;
-        RecordingsList.ItemsSource = cards;
-        EmptyStateCard.Visibility = cards.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        CountSummaryText.Text = $"{cards.Count} item{(cards.Count == 1 ? "" : "s")}";
-
-        if (gamesToResolve.Count > 0)
-        {
-            _ = ResolveSessionCoversInBackgroundAsync(gamesToResolve, gen);
-        }
-    }
-
-    private async Task ResolveSessionCoversInBackgroundAsync(HashSet<string> gameNames, int expectedGeneration)
-    {
-        var tasks = gameNames.Select(async gameName =>
-        {
-            var artPath = await _artwork.ResolveArtworkAsync(gameName).ConfigureAwait(false);
-            if (artPath == null || Volatile.Read(ref _renderGeneration) != expectedGeneration)
-                return;
-
-            var bmp = LoadBitmapCached(artPath, decodePixelWidth: 504);
-            if (bmp == null)
-                return;
-
-            var targetNorm = GameArtworkService.NormalizeTitle(gameName);
-            await Dispatcher.InvokeAsync(() =>
-            {
-                if (Volatile.Read(ref _renderGeneration) != expectedGeneration)
-                    return;
-
-                foreach (var card in _visibleCards)
-                {
-                    if (GameArtworkService.ShouldUseGameCoverArtwork(card.Entry) &&
-                        string.Equals(GameArtworkService.NormalizeTitle(card.Entry.GameName), targetNorm, StringComparison.OrdinalIgnoreCase))
-                    {
-                        card.ThumbnailImage = bmp;
-                    }
-                }
-            });
-        });
-
-        await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
     private ImageSource? LoadBitmapCached(string? path, int decodePixelWidth)
@@ -249,7 +207,7 @@ public partial class LibraryView : UserControl
 
     private void Card_OpenViewer(object sender, MouseButtonEventArgs e)
     {
-        if (sender is FrameworkElement fe && fe.DataContext is RecordingCardVm vm)
+        if (sender is FrameworkElement fe && fe.DataContext is RecordingCardVm vm && !vm.IsLiveRecording)
         {
             OpenInViewerRequested?.Invoke(vm.Entry);
         }
